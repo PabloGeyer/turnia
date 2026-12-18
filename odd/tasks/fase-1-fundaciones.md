@@ -18,7 +18,7 @@ Plan general: `docs/PLAN.md`. Visión: `README.md`.
 
 | ID | Specs | Tarea | Ruta | Commit |
 |---|---|---|---|---|
-| T1 | S1, S2 | Scaffold del monorepo: pnpm, Turborepo, TypeScript estricto, Biome, Vitest; `apps/web`, `apps/worker`, `packages/{core,db,ai}` que compilan; hooks locales (lint + gitleaks en pre-commit) | inline | — |
+| T1 | S1, S2 | Scaffold del monorepo: pnpm, Turborepo, TypeScript estricto, Biome, Vitest; `apps/web`, `apps/worker`, `packages/{core,db,ai}` que compilan; hooks locales (lint + gitleaks en pre-commit) | inline | e4141ce |
 | T2 | S8 | Pipeline de CI en GitHub Actions: lint, typecheck, tests, build; gitleaks (secretos), `pnpm audit` (dependencias), Semgrep (análisis estático); Dependabot | inline + verify (Risk: item 5, CI) | — |
 | T3 | S8 | Protección de `main`: PR obligatorio y checks de T2 requeridos para mergear | inline; depende de decisión del usuario (repo privado en GitHub Free no aplica protección) | — |
 | T4 | S2, S3 | `packages/db`: Postgres y Redis con docker compose local, Drizzle, esquema usuario / negocio / membresía, migraciones; tests con Postgres de servicio en CI | inline | — |
