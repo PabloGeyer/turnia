@@ -1,0 +1,36 @@
+# Fase 1 — Fundaciones
+
+Base técnica de Turnia: monorepo, base de datos multi-tenant, autenticación, negocios con selector, worker, CI y deploy.
+Plan general: `docs/PLAN.md`. Visión: `README.md`.
+
+## Specs
+
+- **S1** — Repositorio: "Monorepo pnpm/Turborepo (Recomendado)" — "apps/web (Next.js), apps/worker (BullMQ + webhooks), packages/core (motores, esquemas, IA)."
+- **S2** — Stack (README): "Backend y frontend | TypeScript (Node.js + Next.js)", "Base de datos | PostgreSQL", "Colas y tareas programadas | Redis + BullMQ".
+- **S3** — Modelo de datos (README): "Todo cuelga del **negocio**, no del usuario. Esto permite varios negocios por cuenta y, más adelante, varios usuarios por negocio (por ejemplo, dos barberos o una secretaria)."
+- **S4** — Varios negocios (README): "Un mismo comerciante puede tener varios negocios (por ejemplo, una peluquería y un consultorio) y pasar de uno a otro con un selector. Cada negocio es independiente".
+- **S5** — Privacidad (README): "Los datos de cada negocio están aislados (arquitectura **multi-tenant**)."
+- **S6** — Cuentas (README, Etapa 1): "cuentas con varios negocios".
+- **S8** — Seguridad y CI: "antes de seguir tnene en cuenta de ir trabajando con n codigo seguro usando el CL para que se ejecuntan todas las pruebas antes aprobar el merge por ejmeplo" → todo cambio entra por pull request a `main`, y el merge requiere que pasen lint, typecheck, tests, build y los chequeos de seguridad (secretos, dependencias, análisis estático).
+- **S7** — Despliegue: "Docker; Railway / Fly.io para empezar" (README); hosting: "lo que mas me recomiendes" → recomendado VPS Hetzner + Coolify/Dokploy (`docs/PLAN.md`).
+
+## Tasks
+
+| ID | Specs | Tarea | Ruta | Commit |
+|---|---|---|---|---|
+| T1 | S1, S2 | Scaffold del monorepo: pnpm, Turborepo, TypeScript estricto, Biome, Vitest; `apps/web`, `apps/worker`, `packages/{core,db,ai}` que compilan; hooks locales (lint + gitleaks en pre-commit) | inline | — |
+| T2 | S8 | Pipeline de CI en GitHub Actions: lint, typecheck, tests, build; gitleaks (secretos), `pnpm audit` (dependencias), Semgrep (análisis estático); Dependabot | inline + verify (Risk: item 5, CI) | — |
+| T3 | S8 | Protección de `main`: PR obligatorio y checks de T2 requeridos para mergear | inline; depende de decisión del usuario (repo privado en GitHub Free no aplica protección) | — |
+| T4 | S2, S3 | `packages/db`: Postgres y Redis con docker compose local, Drizzle, esquema usuario / negocio / membresía, migraciones; tests con Postgres de servicio en CI | inline | — |
+| T5 | S5 | Aislamiento multi-tenant: `negocio_id` + políticas RLS y tests que prueben que un negocio no lee datos de otro | inline + verify (Risk: item 2, seguridad) | — |
+| T6 | S6 | Autenticación con Better Auth en `apps/web` (registro, login, sesión, rate limit) | inline + verify (Risk: item 2, seguridad) | — |
+| T7 | S3, S4, S6 | Crear negocios, listarlos y selector de negocio activo en el panel | inline | — |
+| T8 | S1, S2 | `apps/worker`: proceso BullMQ con conexión a Redis, cola de ejemplo y healthcheck | inline | — |
+| T9 | S7 | Dockerfiles de web y worker; deploy en VPS con Coolify/Dokploy (requiere cuenta y acceso del usuario) | inline; bloqueada por acceso | — |
+
+## Log
+
+- **L1** — Pedido original: "Lee el Redmi y vamos planteando el proyecto. Hazme todas las preguntas que necesitas para hacer el plan de desarrolo herramientas t lo que sea, lo que esta en le redmi es la idea que tengo del proyecto"
+- **L2** — Respuestas: rubro "Peluquería / barbería"; "Solo yo, full-time"; "Validar con pilotos reales"; stack "Lo domino"; WhatsApp "Tech Provider de Meta desde el inicio"; Meta "Nada todavía"; Mercado Pago "OAuth (marketplace)"; pilotos "Todavía ninguno"; entidad "Nada todavía" → luego "Lo tengo que pensar"; IA "deepSeek"; presupuesto "Menos de USD 50"; MVP "Sí: MVP núcleo + MVP+ (Recomendado)"; hosting "lo que mas me recomiendes"; repo "Monorepo pnpm/Turborepo (Recomendado)".
+- **L3** — Aprobación para guardar el plan y armar las tareas de la Fase 1: "dale".
+- **L4** — Requisito nuevo: "antes de seguir tnene en cuenta de ir trabajando con n codigo seguro usando el CL para que se ejecuntan todas las pruebas antes aprobar el merge por ejmeplo". Se agrega S8; el CI pasa a ser la T2 (desde el inicio) y se agrega la protección de `main` (T3). Evidencia: `origin` = github.com/PabloGeyer/turnia, repo privado, rama por defecto `main`.
