@@ -1,0 +1,16 @@
+# Local git hooks. CI runs the same checks and is the real gate.
+pre-commit:
+  parallel: true
+  commands:
+    biome:
+      glob: "*.{js,ts,tsx,json,jsonc}"
+      run: pnpm biome check --no-errors-on-unmatched {staged_files}
+    gitleaks:
+      run: |
+        if command -v gitleaks >/dev/null 2>&1; then
+          gitleaks git --staged --redact --no-banner
+        elif command -v docker >/dev/null 2>&1; then
+          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/gitleaks/gitleaks:v8.30.1 git --staged --redact --no-banner
+        else
+          echo "gitleaks unavailable (no binary, no docker); CI will scan for secrets."
+        fi
