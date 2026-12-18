@@ -1,0 +1,14 @@
+# Local git hooks. CI runs the same checks and is the real gate.
+pre-commit:
+  parallel: true
+  commands:
+    biome:
+      glob: "*.{js,ts,tsx,json,jsonc}"
+      run: pnpm biome check --no-errors-on-unmatched {staged_files}
+    gitleaks:
+      run: |
+        if command -v gitleaks >/dev/null 2>&1; then
+          gitleaks git --staged --redact --no-banner
+        else
+          echo "gitleaks not installed locally; CI will scan for secrets."
+        fi

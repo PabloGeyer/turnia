@@ -1,0 +1,24 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+# Supply-chain hardening: ignore versions published less than 3 days ago.
+minimumReleaseAge: 4320
+
+catalog:
+  "@biomejs/biome": 2.6.11
+  "@types/node": 26.6.12
+  "@types/react": ^19.2.0
+  "@types/react-dom": ^19.2.0
+  lefthook: 2.3.3
+  next: 16.5.1
+  react: 19.3.1
+  react-dom: 19.3.1
+  tsx: 4.23.16
+  turbo: 2.11.14
+  typescript: 7.0.2
+  vitest: 5.1.2
+
+allowBuilds:
+  esbuild: true
+  lefthook: true
