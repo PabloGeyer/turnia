@@ -9,6 +9,8 @@ pre-commit:
       run: |
         if command -v gitleaks >/dev/null 2>&1; then
           gitleaks git --staged --redact --no-banner
+        elif command -v docker >/dev/null 2>&1; then
+          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/gitleaks/gitleaks:v8.30.1 git --staged --redact --no-banner
         else
-          echo "gitleaks not installed locally; CI will scan for secrets."
+          echo "gitleaks unavailable (no binary, no docker); CI will scan for secrets."
         fi
