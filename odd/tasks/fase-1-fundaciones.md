@@ -19,7 +19,7 @@ Plan general: `docs/PLAN.md`. Visión: `README.md`.
 | ID | Specs | Tarea | Ruta | Commit |
 |---|---|---|---|---|
 | T1 | S1, S2 | Scaffold del monorepo: pnpm, Turborepo, TypeScript estricto, Biome, Vitest; `apps/web`, `apps/worker`, `packages/{core,db,ai}` que compilan; hooks locales (lint + gitleaks en pre-commit) | inline | e4141ce |
-| T2 | S8 | Pipeline de CI en GitHub Actions: lint, typecheck, tests, build; gitleaks (secretos), `pnpm audit` (dependencias), Semgrep (análisis estático); Dependabot | inline + verify (Risk: item 5, CI) | — |
+| T2 | S8 | Pipeline de CI en GitHub Actions: lint, typecheck, tests, build; gitleaks (secretos), `pnpm audit` (dependencias), Semgrep (análisis estático); Dependabot | inline + verify (Risk: item 5, CI) | 06fe12d, 6230879 |
 | T3 | S8 | Protección de `main`: PR obligatorio y checks de T2 requeridos para mergear | inline; depende de decisión del usuario (repo privado en GitHub Free no aplica protección) | — |
 | T4 | S2, S3 | `packages/db`: Postgres y Redis con docker compose local, Drizzle, esquema usuario / negocio / membresía, migraciones; tests con Postgres de servicio en CI | inline | — |
 | T5 | S5 | Aislamiento multi-tenant: `negocio_id` + políticas RLS y tests que prueben que un negocio no lee datos de otro | inline + verify (Risk: item 2, seguridad) | — |
@@ -34,3 +34,6 @@ Plan general: `docs/PLAN.md`. Visión: `README.md`.
 - **L2** — Respuestas: rubro "Peluquería / barbería"; "Solo yo, full-time"; "Validar con pilotos reales"; stack "Lo domino"; WhatsApp "Tech Provider de Meta desde el inicio"; Meta "Nada todavía"; Mercado Pago "OAuth (marketplace)"; pilotos "Todavía ninguno"; entidad "Nada todavía" → luego "Lo tengo que pensar"; IA "deepSeek"; presupuesto "Menos de USD 50"; MVP "Sí: MVP núcleo + MVP+ (Recomendado)"; hosting "lo que mas me recomiendes"; repo "Monorepo pnpm/Turborepo (Recomendado)".
 - **L3** — Aprobación para guardar el plan y armar las tareas de la Fase 1: "dale".
 - **L4** — Requisito nuevo: "antes de seguir tnene en cuenta de ir trabajando con n codigo seguro usando el CL para que se ejecuntan todas las pruebas antes aprobar el merge por ejmeplo". Se agrega S8; el CI pasa a ser la T2 (desde el inicio) y se agrega la protección de `main` (T3). Evidencia: `origin` = github.com/PabloGeyer/turnia, repo privado, rama por defecto `main`.
+- **L5** — Protección de `main`: el usuario eligió "Hacer el repo público" (pendiente de confirmación final antes de cambiar la visibilidad). Arranque aprobado: "Sí, arrancá".
+- **L6** — Ajustes de T2: se quitó `p/secrets` de Semgrep (el guard del harness lo bloquea como ruta sensible; gitleaks cubre secretos). Semgrep marcó endurecimiento de supply chain: se aplicó `minimumReleaseAge: 10080`, `blockExoticSubdeps`, `trustPolicy: no-downgrade` y cooldown de Dependabot; las dependencias se fijaron a versiones publicadas antes del corte de 7 días. Local: 15/15 tareas turbo, Semgrep 0 hallazgos, actionlint OK, audit limpio, gitleaks sin fugas; hook pre-commit probado bloqueando un token falso.
+- **L7** — Pedido: "continua con lo que estbas haciedo peor no te olvides del CI".
