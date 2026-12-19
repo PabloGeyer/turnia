@@ -126,14 +126,14 @@ CREATE POLICY usuario_update ON usuario
   USING (id = app_setting_uuid('app.usuario_id'))
   WITH CHECK (id = app_setting_uuid('app.usuario_id'));
 
--- negocio: visible to the active tenant or any member; only an owner of the
--- active tenant can update/delete; no INSERT policy (and no INSERT grant).
+-- negocio: visible only to members of that negocio (regardless of which
+-- tenant is active); only an owner of the active tenant can update/delete;
+-- no INSERT policy (and no INSERT grant). Membership must never be OR-ed
+-- away by the active-tenant check, or any usuario could read a negocio
+-- they don't belong to just by setting app.negocio_id to it.
 CREATE POLICY negocio_select ON negocio
   FOR SELECT
-  USING (
-    id = app_setting_uuid('app.negocio_id')
-    OR es_miembro(id)
-  );
+  USING (es_miembro(id));
 
 CREATE POLICY negocio_update ON negocio
   FOR UPDATE
@@ -144,13 +144,14 @@ CREATE POLICY negocio_delete ON negocio
   FOR DELETE
   USING (id = app_setting_uuid('app.negocio_id') AND es_owner(id));
 
--- membresia: visible to members of the active tenant or rows about the
--- current usuario; only the owner of the active tenant can manage members,
--- and only within that tenant (can't add/remove members of other negocios).
+-- membresia: visible to members of the active tenant (not merely anyone who
+-- set app.negocio_id to it) or rows about the current usuario; only the
+-- owner of the active tenant can manage members, and only within that
+-- tenant (can't add/remove members of other negocios).
 CREATE POLICY membresia_select ON membresia
   FOR SELECT
   USING (
-    negocio_id = app_setting_uuid('app.negocio_id')
+    (negocio_id = app_setting_uuid('app.negocio_id') AND es_miembro(negocio_id))
     OR usuario_id = app_setting_uuid('app.usuario_id')
   );
 
