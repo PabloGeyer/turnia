@@ -71,6 +71,13 @@
       "when": 1797715129474,
       "tag": "0009_feriados_ar_2026_2027",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797715596286,
+      "tag": "0010_turnos_guards",
+      "breakpoints": true
     }
   ]
 }
