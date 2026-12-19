@@ -36,6 +36,13 @@
       "when": 1797644085878,
       "tag": "0004_auth_roles_rls",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797709545083,
+      "tag": "0005_membresia_conserva_owner",
+      "breakpoints": true
     }
   ]
 }

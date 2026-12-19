@@ -26,8 +26,26 @@ variables en el entorno de ejecución.
 | `AUTH_CLIENT_IP_HEADER` | Sí | Header que el proxy inverso sobreescribe con la IP real del cliente (ver "Rate limiting" abajo). En desarrollo/test, si falta, el rate limit usa una clave fija en vez de confiar en `X-Forwarded-For`. |
 | `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` | No | Credenciales de Google OAuth (T6b). Si falta cualquiera de las dos, el login con Google queda deshabilitado y el botón no se muestra. |
 
-`DATABASE_URL` (ver `packages/db/README.md`) también aplica acá si algún código
-de `apps/web` usa `@turnia/db` fuera del servidor de auth.
+`DATABASE_URL` (ver `packages/db/README.md`) es la conexión de la aplicación
+(`src/server/db.ts`): en producción tiene que apuntar al rol de login con
+`turnia_app`, nunca al superusuario ni al rol de auth.
+
+## Negocios y negocio activo (T7)
+
+- `/panel`: si el usuario no tiene negocios, muestra el formulario para crear
+  el primero. Si tiene, muestra el negocio activo y, con más de uno, un
+  selector para cambiarlo.
+- `/panel/negocios/nuevo`: crear otro negocio. Quien lo crea queda como dueño
+  y pasa a ser el negocio activo.
+
+El negocio activo se guarda en la cookie `turnia_negocio` (`httpOnly`,
+`SameSite=Lax`, `Secure` en producción). Es solo una preferencia, no un
+permiso: en cada request se leen los negocios del usuario (con RLS) y la
+cookie se respeta únicamente si nombra uno de ellos; si no, se usa el primero.
+La acción de cambiar de negocio ignora cualquier id al que el usuario no
+pertenezca. Los errores de creación viajan en la URL como código
+(`?error=nombre|rubro|general`) y la página solo muestra mensajes conocidos:
+un texto arbitrario en `?error=` se ignora.
 
 ## Autenticación
 
