@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDb, getDatabaseUrl } from "./client.js";
+import { tolerateForcedTermination } from "./test-utils.js";
 
 const adminUrl = getDatabaseUrl();
 const testDbName = `turnia_test_${randomUUID().replace(/-/g, "")}`;
@@ -15,7 +16,7 @@ function withDatabase(url: string, dbName: string): string {
 let adminPool: Pool;
 
 beforeAll(async () => {
-  adminPool = new Pool({ connectionString: adminUrl });
+  adminPool = tolerateForcedTermination(new Pool({ connectionString: adminUrl }));
   await adminPool.query(`create database "${testDbName}"`);
 }, 30_000);
 

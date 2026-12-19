@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import path from "node:path";
 import { MemoryEmailSender } from "@turnia/core";
 import { createDb, getDatabaseUrl } from "@turnia/db";
+import { tolerateForcedTermination } from "@turnia/db/testing";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Pool } from "pg";
@@ -49,11 +50,11 @@ let emailSender: MemoryEmailSender;
 let auth: ReturnType<typeof createAuth>;
 
 beforeAll(async () => {
-  adminPool = new Pool({ connectionString: adminUrl });
+  adminPool = tolerateForcedTermination(new Pool({ connectionString: adminUrl }));
   await adminPool.query(`create database "${testDbName}"`);
 
   dbUrl = withDatabase(adminUrl, testDbName);
-  adminDbPool = new Pool({ connectionString: dbUrl });
+  adminDbPool = tolerateForcedTermination(new Pool({ connectionString: dbUrl }));
   await migrate(drizzle(adminDbPool), { migrationsFolder });
 
   await adminDbPool.query(
@@ -67,10 +68,12 @@ beforeAll(async () => {
 
   const { db, pool } = createDb(withCredentials(dbUrl, authLoginRole, authLoginPassword));
   authPool = pool;
-  appPool = new Pool({
-    connectionString: withCredentials(dbUrl, appLoginRole, appLoginPassword),
-    max: 1,
-  });
+  appPool = tolerateForcedTermination(
+    new Pool({
+      connectionString: withCredentials(dbUrl, appLoginRole, appLoginPassword),
+      max: 1,
+    }),
+  );
 
   emailSender = new MemoryEmailSender();
   auth = createAuth({
