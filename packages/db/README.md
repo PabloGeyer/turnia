@@ -87,7 +87,7 @@ Instantes en `timestamptz` (UTC), franjas en hora local del negocio
 | `profesional_servicio` | Qué servicios hace cada profesional. |
 | `franja_horaria` | `dia_semana` 0 (domingo) – 6, `desde` < `hasta` (`time`); `profesional_id` nulo = horario del negocio. |
 | `bloqueo` | `inicio` < `fin` (`timestamptz`), opcionalmente de un profesional. |
-| `feriado` | Global (`fecha` PK). |
+| `feriado` | Global (`fecha` PK). La migración `0009` carga los feriados nacionales de Argentina 2026 y 2027 (`nacional` para inamovibles y trasladables en su fecha efectiva, `puente` para los días no laborables turísticos). **2027 es provisorio**: cuando se publique el decreto de puentes y traslados, agregar una migración nueva (el `INSERT ... ON CONFLICT` actualiza nombre y tipo). |
 | `turno` | `inicio`/`fin` visibles, `ocupado_hasta` = `fin` + margen, `estado` (`reservado`, `cancelado`, `completado`, `ausente`), snapshots de `precio` y `sena_monto`. |
 
 **Sin doble reserva.** `turno_sin_doble_reserva` es una exclusion constraint
