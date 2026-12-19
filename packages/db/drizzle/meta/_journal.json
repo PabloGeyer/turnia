@@ -22,6 +22,20 @@
       "when": 1797641795913,
       "tag": "0002_rls_select_requires_membership",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797644077570,
+      "tag": "0003_tricky_senator_kelly",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797644085878,
+      "tag": "0004_auth_roles_rls",
+      "breakpoints": true
     }
   ]
 }

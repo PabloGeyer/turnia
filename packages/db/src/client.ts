@@ -13,6 +13,22 @@ export function getDatabaseUrl(): string {
   return DEFAULT_LOCAL_DATABASE_URL;
 }
 
+/**
+ * Connection string for the auth server (Better Auth), which runs as the
+ * `turnia_auth` role (see packages/db/README.md) instead of `turnia_app`.
+ * In development/test it is acceptable to fall back to the local migrator
+ * superuser URL, which already has unrestricted access; production must set
+ * AUTH_DATABASE_URL to a login role granted `turnia_auth` explicitly.
+ */
+export function getAuthDatabaseUrl(): string {
+  const url = process.env.AUTH_DATABASE_URL;
+  if (url) return url;
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("AUTH_DATABASE_URL must be set in production");
+  }
+  return getDatabaseUrl();
+}
+
 const RESET_TENANT_GUCS_SQL =
   "select set_config('app.usuario_id', '', false), set_config('app.negocio_id', '', false)";
 
@@ -21,6 +37,13 @@ export function createDb(
   poolOptions: Omit<PoolConfig, "connectionString"> = {},
 ) {
   const pool = new Pool({ ...poolOptions, connectionString });
+  // node-postgres pools crash the process on an unhandled 'error' event from
+  // an idle client (e.g. the server terminating a connection with FATAL
+  // 57P01). Logging and swallowing it here is required, not optional: without
+  // a listener, EventEmitter re-throws as an uncaught exception.
+  pool.on("error", (err) => {
+    console.error("[@turnia/db] unexpected idle client error", err.message);
+  });
   // Defense in depth: withTenant/withUsuario only ever set these GUCs
   // transaction-local (set_config(..., true)), which Postgres resets on
   // commit/rollback. This hook additionally clears them session-wide when a
