@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDb, getDatabaseUrl } from "./client.js";
 import * as schema from "./schema.js";
 import { assertUuid, withTenant, withUsuario } from "./tenant.js";
+import { tolerateForcedTermination } from "./test-utils.js";
 
 const migrationsFolder = path.join(path.dirname(fileURLToPath(import.meta.url)), "../drizzle");
 const adminUrl = getDatabaseUrl();
@@ -43,11 +44,11 @@ let negocioA = "";
 let negocioB = "";
 
 beforeAll(async () => {
-  adminPool = new Pool({ connectionString: adminUrl });
+  adminPool = tolerateForcedTermination(new Pool({ connectionString: adminUrl }));
   await adminPool.query(`create database "${testDbName}"`);
 
   dbUrl = withDatabase(adminUrl, testDbName);
-  adminDbPool = new Pool({ connectionString: dbUrl });
+  adminDbPool = tolerateForcedTermination(new Pool({ connectionString: dbUrl }));
   adminDb = drizzle(adminDbPool, { schema });
   await migrate(adminDb, { migrationsFolder });
 
@@ -56,10 +57,12 @@ beforeAll(async () => {
   );
   await adminDbPool.query(`grant turnia_app to "${appRoleName}"`);
 
-  appPool = new Pool({
-    connectionString: withCredentials(dbUrl, appRoleName, appRolePassword),
-    max: 1,
-  });
+  appPool = tolerateForcedTermination(
+    new Pool({
+      connectionString: withCredentials(dbUrl, appRoleName, appRolePassword),
+      max: 1,
+    }),
+  );
   appDb = drizzle(appPool, { schema });
 
   const [aliceRow] = await adminDb

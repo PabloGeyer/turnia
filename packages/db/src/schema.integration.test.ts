@@ -8,6 +8,7 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getDatabaseUrl } from "./client.js";
 import * as schema from "./schema.js";
+import { tolerateForcedTermination } from "./test-utils.js";
 
 const migrationsFolder = path.join(path.dirname(fileURLToPath(import.meta.url)), "../drizzle");
 const adminUrl = getDatabaseUrl();
@@ -24,10 +25,12 @@ let pool: Pool;
 let db: ReturnType<typeof drizzle<typeof schema>>;
 
 beforeAll(async () => {
-  adminPool = new Pool({ connectionString: adminUrl });
+  adminPool = tolerateForcedTermination(new Pool({ connectionString: adminUrl }));
   await adminPool.query(`create database "${testDbName}"`);
 
-  pool = new Pool({ connectionString: withDatabase(adminUrl, testDbName) });
+  pool = tolerateForcedTermination(
+    new Pool({ connectionString: withDatabase(adminUrl, testDbName) }),
+  );
   db = drizzle(pool, { schema });
   await migrate(db, { migrationsFolder });
 }, 30_000);
