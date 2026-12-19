@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import path from "node:path";
 import { MemoryEmailSender } from "@turnia/core";
 import { createDb, getDatabaseUrl } from "@turnia/db";
@@ -8,6 +8,7 @@ import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createAuth } from "./config";
+import { maskSignInEmailErrors } from "./mask-sign-in-errors";
 
 const migrationsFolder = path.join(process.cwd(), "../../packages/db/drizzle");
 const adminUrl = getDatabaseUrl();
@@ -17,6 +18,12 @@ const authLoginRole = `turnia_test_auth_login_${randomUUID().replace(/-/g, "").s
 const authLoginPassword = randomBytes(24).toString("hex");
 const appLoginRole = `turnia_test_app_login_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
 const appLoginPassword = randomBytes(24).toString("hex");
+const TEST_ISOLATION_IP_HEADER = "x-test-isolation-ip";
+
+/** A syntactically valid, never-reused IPv4 address (Better Auth rejects non-IP header values). */
+function freshTestIp(): string {
+  return `10.${randomInt(1, 255)}.${randomInt(0, 255)}.${randomInt(1, 255)}`;
+}
 
 function withDatabase(url: string, dbName: string): string {
   const parsed = new URL(url);
@@ -48,6 +55,13 @@ let dbUrl = "";
 
 let emailSender: MemoryEmailSender;
 let auth: ReturnType<typeof createAuth>;
+let authDb: ReturnType<typeof createDb>["db"];
+/**
+ * Same db/emailSender as `auth`, but a much higher rate limit, so the
+ * deliberately rate-limit-exhausting tests elsewhere in this file (same
+ * fixed test-mode IP key, shared in-memory storage) don't 429 these.
+ */
+let authHighRateLimit: ReturnType<typeof createAuth>;
 
 beforeAll(async () => {
   adminPool = tolerateForcedTermination(new Pool({ connectionString: adminUrl }));
@@ -67,6 +81,7 @@ beforeAll(async () => {
   await adminDbPool.query(`grant turnia_app to "${appLoginRole}"`);
 
   const { db, pool } = createDb(withCredentials(dbUrl, authLoginRole, authLoginPassword));
+  authDb = db;
   authPool = pool;
   appPool = tolerateForcedTermination(
     new Pool({
@@ -82,6 +97,20 @@ beforeAll(async () => {
     baseURL: "http://localhost:3000",
     emailSender,
     rateLimit: { window: 60, max: 3 },
+  });
+  authHighRateLimit = createAuth({
+    db,
+    secret: "test-secret-not-for-production",
+    baseURL: "http://localhost:3000",
+    emailSender,
+    // Better Auth hardcodes a special rate-limit rule for /sign-in* and
+    // /sign-up* (max 3 per 10s) that ignores this `rateLimit.max`
+    // altogether, so a higher top-level max alone would not stop these
+    // tests from sharing the same exhausted fixed-IP bucket as the
+    // deliberately rate-limit-exhausting tests. clientIpHeader lets each
+    // call below carry its own fresh, never-reused key instead.
+    rateLimit: { window: 60, max: 1000 },
+    clientIpHeader: TEST_ISOLATION_IP_HEADER,
   });
 }, 30_000);
 
@@ -110,6 +139,34 @@ async function usuarioCount(): Promise<number> {
 
 async function signUp(email: string, password = "test-password-aaaaaaaaaa") {
   return auth.api.signUpEmail({ body: { email, password, name: "Ana" } });
+}
+
+/** Goes through the real HTTP surface: auth.handler + the route's own response masking. */
+async function handleRequest(
+  authInstance: ReturnType<typeof createAuth>,
+  path: string,
+  body: Record<string, unknown>,
+  extraHeaders: Record<string, string> = {},
+) {
+  const request = new Request(`http://localhost:3000/api/auth${path}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      [TEST_ISOLATION_IP_HEADER]: freshTestIp(),
+      ...extraHeaders,
+    },
+    body: JSON.stringify(body),
+  });
+  const response = await authInstance.handler(request);
+  return maskSignInEmailErrors(request, response);
+}
+
+async function signInThroughHandler(
+  email: string,
+  password: string,
+  extraHeaders: Record<string, string> = {},
+) {
+  return handleRequest(authHighRateLimit, "/sign-in/email", { email, password }, extraHeaders);
 }
 
 describe("Better Auth sobre usuario (T6)", () => {
@@ -280,24 +337,31 @@ describe("Better Auth sobre usuario (T6)", () => {
     ).rejects.toThrow();
   });
 
-  it("limita intentos de login fallidos repetidos con 429", async () => {
+  it("limita intentos de login fallidos repetidos con 429 (sin header de IP de confianza configurado)", async () => {
     // Rate limiting runs in the HTTP router (auth.handler), not when calling
     // auth.api.* in-process, so this goes through the real request path.
     const email = `ratelimit-${randomUUID()}@turnia.test`;
     await signUp(email);
 
-    const attempt = () =>
+    // Blocker 2 (spoofed X-Forwarded-For): a distinct, single-value XFF on
+    // every attempt must NOT let the client pick its own rate-limit bucket.
+    // `auth` has no clientIpHeader configured, so x-forwarded-for is never
+    // trusted and every attempt falls back to the same fixed test-mode key.
+    const attempt = (i: number) =>
       auth.handler(
         new Request("http://localhost:3000/api/auth/sign-in/email", {
           method: "POST",
-          headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.42" },
+          headers: {
+            "content-type": "application/json",
+            "x-forwarded-for": `203.0.113.${i}`,
+          },
           body: JSON.stringify({ email, password: "test-password-ffffffffff" }),
         }),
       );
 
     let sawTooManyRequests = false;
     for (let i = 0; i < 6; i++) {
-      const response = await attempt();
+      const response = await attempt(i);
       if (response.status === 429) {
         sawTooManyRequests = true;
         break;
@@ -330,5 +394,164 @@ describe("Better Auth sobre usuario (T6)", () => {
       expect(table.tableowner).not.toBe("turnia_auth");
       expect(table.tableowner).not.toBe(authLoginRole);
     }
+  });
+});
+
+describe("Blocker 1 (S9): no enumeración de cuentas a través del handler público", () => {
+  it("email desconocido, contraseña incorrecta y email sin verificar con contraseña correcta dan la misma respuesta", async () => {
+    const unverifiedEmail = `sin-verificar-handler-${randomUUID()}@turnia.test`;
+    await signUp(unverifiedEmail);
+    emailSender.clear();
+
+    const verifiedEmail = `verificada-handler-${randomUUID()}@turnia.test`;
+    await signUp(verifiedEmail);
+    const verificationUrl = emailSender
+      .findLatest(verifiedEmail)
+      ?.text.match(/https?:\/\/\S+/)?.[0];
+    if (!verificationUrl) throw new Error("no verification url captured");
+    await auth.api.verifyEmail({ query: { token: extractToken(verificationUrl) } });
+
+    const unknownResponse = await signInThroughHandler(
+      `no-existe-handler-${randomUUID()}@turnia.test`,
+      "test-password-cccccccccc",
+    );
+    const wrongPasswordResponse = await signInThroughHandler(
+      verifiedEmail,
+      "test-password-bbbbbbbbbb",
+    );
+    const unverifiedResponse = await signInThroughHandler(
+      unverifiedEmail,
+      "test-password-aaaaaaaaaa",
+    );
+
+    expect(unknownResponse.status).toBe(401);
+    expect(wrongPasswordResponse.status).toBe(401);
+    expect(unverifiedResponse.status).toBe(401);
+
+    const [unknownBody, wrongPasswordBody, unverifiedBody] = await Promise.all([
+      unknownResponse.json(),
+      wrongPasswordResponse.json(),
+      unverifiedResponse.json(),
+    ]);
+    expect(unknownBody).toEqual(wrongPasswordBody);
+    expect(unknownBody).toEqual(unverifiedBody);
+    expect(unknownBody.code).toBe("INVALID_EMAIL_OR_PASSWORD");
+  });
+
+  it("sign-in con email sin verificar y contraseña correcta reenvía el email de verificación", async () => {
+    const email = `reenvio-${randomUUID()}@turnia.test`;
+    await signUp(email);
+    emailSender.clear();
+
+    await signInThroughHandler(email, "test-password-aaaaaaaaaa");
+
+    expect(emailSender.findLatest(email)).toBeTruthy();
+  });
+
+  it("signup de un email existente responde igual (forma/estado) que uno nuevo, a través del handler", async () => {
+    const newEmail = `nuevo-handler-${randomUUID()}@turnia.test`;
+    const existingEmail = `existente-handler-${randomUUID()}@turnia.test`;
+    await signUp(existingEmail);
+
+    const newResponse = await handleRequest(authHighRateLimit, "/sign-up/email", {
+      email: newEmail,
+      password: "test-password-aaaaaaaaaa",
+      name: "Ana",
+    });
+    const existingResponse = await handleRequest(authHighRateLimit, "/sign-up/email", {
+      email: existingEmail,
+      password: "test-password-aaaaaaaaaa",
+      name: "Ana",
+    });
+
+    expect(newResponse.status).toBe(existingResponse.status);
+    const [newBody, existingBody] = await Promise.all([
+      newResponse.json(),
+      existingResponse.json(),
+    ]);
+    expect(Object.keys(newBody).sort()).toEqual(Object.keys(existingBody).sort());
+  });
+
+  it("link mágico responde igual para un email conocido y uno desconocido, a través del handler", async () => {
+    const knownEmail = `magic-handler-${randomUUID()}@turnia.test`;
+    await signUp(knownEmail);
+    emailSender.clear();
+
+    const knownResponse = await handleRequest(authHighRateLimit, "/sign-in/magic-link", {
+      email: knownEmail,
+    });
+    const unknownResponse = await handleRequest(authHighRateLimit, "/sign-in/magic-link", {
+      email: `no-existe-magic-${randomUUID()}@turnia.test`,
+    });
+
+    expect(knownResponse.status).toBe(unknownResponse.status);
+    const [knownBody, unknownBody] = await Promise.all([
+      knownResponse.json(),
+      unknownResponse.json(),
+    ]);
+    expect(knownBody).toEqual(unknownBody);
+  });
+
+  it("recuperar contraseña responde igual para un email conocido y uno desconocido, a través del handler", async () => {
+    const knownEmail = `reset-handler-${randomUUID()}@turnia.test`;
+    await signUp(knownEmail);
+    emailSender.clear();
+
+    const knownResponse = await handleRequest(authHighRateLimit, "/request-password-reset", {
+      email: knownEmail,
+    });
+    const unknownResponse = await handleRequest(authHighRateLimit, "/request-password-reset", {
+      email: `no-existe-reset-${randomUUID()}@turnia.test`,
+    });
+
+    expect(knownResponse.status).toBe(unknownResponse.status);
+    const [knownBody, unknownBody] = await Promise.all([
+      knownResponse.json(),
+      unknownResponse.json(),
+    ]);
+    expect(knownBody).toEqual(unknownBody);
+  });
+});
+
+describe("Blocker 2 (S9): rate limit por IP real, no por header spoofeable", () => {
+  it("con un header de IP de confianza configurado, valores distintos de ese header se limitan de forma independiente", async () => {
+    const trustedHeader = "x-test-client-ip";
+    // Reuses the same db/pool as `auth` (no new Postgres connection): only
+    // the rate-limit config differs between the two instances.
+    const authWithTrustedHeader = createAuth({
+      db: authDb,
+      secret: "test-secret-not-for-production",
+      baseURL: "http://localhost:3000",
+      emailSender,
+      rateLimit: { window: 60, max: 3 },
+      clientIpHeader: trustedHeader,
+    });
+
+    const email = `ratelimit-trusted-${randomUUID()}@turnia.test`;
+    await auth.api.signUpEmail({
+      body: { email, password: "test-password-aaaaaaaaaa", name: "Ana" },
+    });
+
+    const attempt = (ip: string) =>
+      authWithTrustedHeader.handler(
+        new Request("http://localhost:3000/api/auth/sign-in/email", {
+          method: "POST",
+          headers: { "content-type": "application/json", [trustedHeader]: ip },
+          body: JSON.stringify({ email, password: "test-password-ffffffffff" }),
+        }),
+      );
+
+    // Client A: 3 failed attempts (at the limit, not over it yet).
+    for (let i = 0; i < 3; i++) {
+      const response = await attempt("198.51.100.10");
+      expect(response.status).not.toBe(429);
+    }
+    // Client B, a different trusted-header value: still has its own budget.
+    const clientBFirstAttempt = await attempt("198.51.100.20");
+    expect(clientBFirstAttempt.status).not.toBe(429);
+
+    // Client A is now over its own limit.
+    const clientAOverLimit = await attempt("198.51.100.10");
+    expect(clientAOverLimit.status).toBe(429);
   });
 });

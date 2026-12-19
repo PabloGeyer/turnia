@@ -17,6 +17,14 @@ export interface CreateAuthOptions {
   googleClientSecret?: string | undefined;
   rateLimit?: { window?: number; max?: number } | undefined;
   /**
+   * Header the reverse proxy overwrites with the real client IP (e.g.
+   * "x-real-ip"). Required in production (see instance.ts); outside
+   * production, omitting it makes the rate limiter key deterministic
+   * instead of trusting a client-supplied header (see `advanced.ipAddress`
+   * below).
+   */
+  clientIpHeader?: string | undefined;
+  /**
    * Extra plugins appended after the built-in ones (magic link). Used by
    * `instance.ts` to add `nextCookies()`, which needs a live Next.js
    * request context (next/headers) that tests don't have.
@@ -81,6 +89,20 @@ export function createAuth(options: CreateAuthOptions) {
     // table in @turnia/db follows.
     advanced: {
       database: { generateId: "uuid" },
+      // Next.js route handlers have no socket IP, so the rate limiter can
+      // only key on a header. Better Auth's default list is
+      // ["x-forwarded-for"], which any direct client can set to an
+      // arbitrary single value and pick its own rate-limit bucket. Trusting
+      // only `clientIpHeader` (never "x-forwarded-for") closes that: a
+      // client can still send that header, but the deployment's reverse
+      // proxy must overwrite it before the request reaches Next.js (see
+      // apps/web/README.md). With no header configured (dev/test without
+      // AUTH_CLIENT_IP_HEADER), nothing is trusted and Better Auth falls
+      // back to a fixed key (127.0.0.1) in test/dev, or a single shared
+      // "untrusted" bucket otherwise — never a client-chosen value.
+      ipAddress: {
+        ipAddressHeaders: options.clientIpHeader ? [options.clientIpHeader] : [],
+      },
     },
     user: {
       modelName: "usuario",
@@ -97,6 +119,11 @@ export function createAuth(options: CreateAuthOptions) {
     },
     emailVerification: {
       sendOnSignUp: true,
+      // Sign-in with the right password but an unverified email silently
+      // resends the verification email (Better Auth's built-in behavior)
+      // before responding, so a legitimate user can still recover; this
+      // request already went through the normal per-IP rate limiter above.
+      sendOnSignIn: true,
       autoSignInAfterVerification: true,
       sendVerificationEmail: async ({ user, url }) => {
         await options.emailSender.sendEmail({ to: user.email, ...verificationEmail(url) });
