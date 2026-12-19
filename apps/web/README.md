@@ -1,0 +1,102 @@
+# @turnia/web
+
+Next.js (App Router): servidor de autenticación (Better Auth) sobre `usuario`
+(ver `packages/db/README.md`, sección "Autenticación"). Las páginas del panel
+viven en una rama posterior (`feat/auth-3-ui`).
+
+## Desarrollo local
+
+```sh
+docker compose up -d --wait
+pnpm --filter @turnia/web dev
+```
+
+No se usan archivos `.env*` (bloqueados por el harness); configurar las
+variables en el entorno de ejecución.
+
+## Variables de entorno
+
+| Variable | Obligatoria en producción | Descripción |
+|---|---|---|
+| `BETTER_AUTH_SECRET` | Sí | Secreto de Better Auth (firma de sesiones/tokens). En desarrollo/test se usa un valor fijo marcado como no-secreto si falta. Generar con `openssl rand -base64 32`. |
+| `BETTER_AUTH_URL` | No | URL pública de la app (default `http://localhost:3000`). |
+| `BETTER_AUTH_TRUSTED_ORIGINS` | No | Lista separada por comas de orígenes confiables adicionales. |
+| `AUTH_DATABASE_URL` | Sí | Conexión de Postgres del servidor de auth, con el rol `turnia_auth` (ver `packages/db/README.md`). En desarrollo/test cae a `DATABASE_URL` (el superusuario local) si falta. |
+| `RESEND_API_KEY` + `EMAIL_FROM` | Sí (las dos) | Credenciales de Resend para enviar emails reales. Si faltan en desarrollo/test, los emails se loguean por consola en vez de enviarse. |
+| `AUTH_CLIENT_IP_HEADER` | Sí | Header que el proxy inverso sobreescribe con la IP real del cliente (ver "Rate limiting" abajo). En desarrollo/test, si falta, el rate limit usa una clave fija en vez de confiar en `X-Forwarded-For`. |
+| `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` | No | Credenciales de Google OAuth (T6b). Si falta cualquiera de las dos, el login con Google queda deshabilitado. |
+
+`DATABASE_URL` (ver `packages/db/README.md`) también aplica acá si algún código
+de `apps/web` usa `@turnia/db` fuera del servidor de auth.
+
+## Autenticación
+
+Implementada con [Better Auth](https://www.better-auth.com) sobre la tabla
+`usuario` existente:
+
+- Email + contraseña (mínimo 10 caracteres, hash scrypt por defecto de Better Auth).
+- Link mágico por email.
+- Verificación de email obligatoria: sin sesión hasta verificar. Un intento de
+  login con contraseña correcta mientras el email sigue sin verificar reenvía
+  el email de verificación en silencio (`emailVerification.sendOnSignIn`).
+- Recuperación de contraseña por email.
+- Sesiones por cookies `httpOnly` (`Secure` en producción, `SameSite=Lax` por defecto de Better Auth).
+- Google OAuth (T6b): deshabilitado hasta tener credenciales reales.
+- Código por WhatsApp (T6c): fuera de alcance, Fase 5.
+
+### No enumeración de cuentas en el login
+
+`POST /api/auth/sign-in/email` da siempre la misma respuesta (401,
+`{code: "INVALID_EMAIL_OR_PASSWORD"}`) para un email desconocido, una
+contraseña incorrecta y un email conocido pero sin verificar con la
+contraseña correcta. Better Auth distingue estos dos últimos casos con
+códigos y estados HTTP distintos (`401 INVALID_EMAIL_OR_PASSWORD` vs.
+`403 EMAIL_NOT_VERIFIED`); como no hay forma soportada de cambiar el estado
+HTTP de un error ya lanzado desde `hooks.after` (cambia el cuerpo, no el
+estado, que el dispatcher de Better Auth ya capturó antes de correr el hook),
+`src/app/api/auth/[...all]/route.ts` envuelve la respuesta del handler y
+reescribe únicamente ese caso, por el campo estructurado `code` (nunca por
+coincidencia de texto del mensaje). Ver
+`src/server/auth/mask-sign-in-errors.ts`.
+
+### Rate limiting
+
+Las rutas de Better Auth corren en Next.js Route Handlers, que no exponen la
+IP del socket; el rate limiter solo puede leerla de un header. Por defecto,
+Better Auth confía en `X-Forwarded-For` con un único valor, que cualquier
+cliente puede setear directamente para elegir su propio balde de rate limit
+(verificado: 10 intentos fallidos con valores de XFF distintos nunca daban
+429). `advanced.ipAddress.ipAddressHeaders` queda configurado para confiar
+**únicamente** en el header de `AUTH_CLIENT_IP_HEADER` (nunca en
+`X-Forwarded-For`):
+
+- **En producción, es obligatorio.** El proxy inverso (Traefik/Coolify) tiene
+  que sobreescribir ese header con la IP real antes de reenviar la petición a
+  Next.js; si el cliente puede setearlo libremente, vuelve a ser spoofeable.
+  Con Traefik (como usa Coolify), un middleware de `headers` que fuerza
+  `X-Real-Ip` (o el header elegido) al valor que ve el proxy cumple esto; no
+  alcanza con reenviar el `X-Forwarded-For` del cliente tal cual.
+- **Fuera de producción**, si falta la variable, no se confía en
+  `X-Forwarded-For`: el rate limiter cae a una clave fija (determinística,
+  para tests) en vez de a un header que el cliente controla.
+
+Almacenamiento en memoria (una sola instancia de Next.js hoy, así que no hace
+falta coordinar estado entre procesos; revisar `storage: "database"` cuando
+haya más de una instancia). Better Auth además aplica un límite especial fijo
+(3 intentos cada 10 segundos) a `/sign-in*` y `/sign-up*` que no se puede
+subir vía la opción `rateLimit.max` de nivel superior; solo lo reemplazan
+`rateLimit.customRules` por ruta, que hoy no se usan. No hay, en esta versión
+de Better Auth, una forma económica de limitar por email además de por IP
+(la clave del limiter es siempre `ip|ruta`, no el cuerpo de la petición); si
+hiciera falta esa capa extra, habría que agregar un contador aparte (Redis o
+una tabla) por fuera del rate limiter de Better Auth.
+
+## Tests
+
+Tests de integración (Vitest) contra un Postgres real, con el mismo patrón de
+base temporal que `packages/db` (ver ahí). Requieren Postgres levantado:
+
+```sh
+docker compose up -d --wait
+pnpm --filter @turnia/web test
+```
