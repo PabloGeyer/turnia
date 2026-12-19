@@ -12,6 +12,7 @@ trustPolicy: no-downgrade
 catalog:
   "@biomejs/biome": 2.6.10
   "@types/node": 26.6.12
+  better-auth: 1.7.30
   "@types/pg": 8.23.1
   "@types/react": 19.3.3
   "@types/react-dom": 19.3.0
