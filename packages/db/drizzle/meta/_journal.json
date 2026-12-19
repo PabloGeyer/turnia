@@ -8,6 +8,13 @@
       "when": 1797638456270,
       "tag": "0000_exotic_strong_guy",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797639347228,
+      "tag": "0001_rls_multi_tenant",
+      "breakpoints": true
     }
   ]
 }
