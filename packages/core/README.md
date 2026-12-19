@@ -30,3 +30,21 @@ ocupados ese día y, en empate, al de menor id.
 Zona horaria IANA (por defecto `America/Argentina/Buenos_Aires`) vía `Intl`, correcta con
 DST: las horas inexistentes no se ofrecen y una hora repetida se ofrece una vez (primera
 ocurrencia). Entradas inválidas lanzan `DisponibilidadError`.
+
+## Seña (`turnos/sena.ts`)
+
+Reglas puras, montos en pesos enteros (S10, S3). Config del negocio: `{ tipo: "ninguna" }`,
+`{ tipo: "fija", monto }` o `{ tipo: "porcentaje", porcentaje }` (1–100); cada servicio
+puede `"heredar"` (por defecto) o definir la suya, incluso `ninguna`.
+
+```ts
+import { calcularSena, senaReembolsable } from "@turnia/core";
+
+calcularSena(7000, { tipo: "fija", monto: 3000 }); // 3000
+calcularSena(7000, { tipo: "fija", monto: 3000 }, { tipo: "porcentaje", porcentaje: 10 }); // 700
+senaReembolsable({ inicioTurno, canceladoEn, reembolsableHastaHoras: 24 });
+```
+
+Porcentaje: redondeo a pesos enteros, mitad hacia arriba. Fija: se limita al precio.
+Precio 0 → 0. Reembolso: cancelar al menos N h antes (por defecto 24) — exactamente N h
+cuenta como reembolsable; después queda no reembolsable. Entradas inválidas lanzan `SenaError`.
