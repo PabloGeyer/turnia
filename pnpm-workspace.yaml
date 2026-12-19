@@ -12,10 +12,14 @@ trustPolicy: no-downgrade
 catalog:
   "@biomejs/biome": 2.6.10
   "@types/node": 26.6.12
+  "@types/pg": 8.23.1
   "@types/react": 19.3.3
   "@types/react-dom": 19.3.0
+  drizzle-kit: 0.31.11
+  drizzle-orm: 0.45.4
   lefthook: 2.3.2
   next: 16.5.1
+  pg: 8.23.1
   react: 19.3.1
   react-dom: 19.3.1
   tsx: 4.23.15
