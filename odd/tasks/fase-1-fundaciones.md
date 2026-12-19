@@ -12,6 +12,7 @@ Plan general: `docs/PLAN.md`. Visión: `README.md`.
 - **S5** — Privacidad (README): "Los datos de cada negocio están aislados (arquitectura **multi-tenant**)."
 - **S6** — Cuentas (README, Etapa 1): "cuentas con varios negocios".
 - **S8** — Seguridad y CI: "antes de seguir tnene en cuenta de ir trabajando con n codigo seguro usando el CL para que se ejecuntan todas las pruebas antes aprobar el merge por ejmeplo" → todo cambio entra por pull request a `main`, y el merge requiere que pasen lint, typecheck, tests, build y los chequeos de seguridad (secretos, dependencias, análisis estático).
+- **S9** — Autenticación (respuestas del usuario): login con "Email + contraseña", "Link mágico por email", "Google" y "Código por WhatsApp"; envío de emails con "Resend (Recomendado)"; verificación de email: "Sí (Recomendado)" (obligatoria antes de usar la cuenta).
 - **S7** — Despliegue: "Docker; Railway / Fly.io para empezar" (README); hosting: "lo que mas me recomiendes" → recomendado VPS Hetzner + Coolify/Dokploy (`docs/PLAN.md`).
 
 ## Tasks
@@ -23,7 +24,9 @@ Plan general: `docs/PLAN.md`. Visión: `README.md`.
 | T3 | S8 | Protección de `main`: PR obligatorio y checks de T2 requeridos para mergear | inline (configuración de GitHub, sin código) | settings 2026-12-18 |
 | T4 | S2, S3 | `packages/db`: Postgres y Redis con docker compose local, Drizzle, esquema usuario / negocio / membresía, migraciones; tests con Postgres de servicio en CI | worker (context backstop) | 6996486 |
 | T5 | S5 | Aislamiento multi-tenant: `negocio_id` + políticas RLS y tests que prueben que un negocio no lee datos de otro | worker + verify (Risk: item 2, seguridad) | 241b01f (#3), cabc050 (#4) |
-| T6 | S6 | Autenticación con Better Auth en `apps/web` (registro, login, sesión, rate limit) | inline + verify (Risk: item 2, seguridad) | — |
+| T6 | S6, S9 | Autenticación con Better Auth en `apps/web`: email + contraseña, link mágico, verificación de email obligatoria, recuperación de contraseña, sesiones, rate limit; adaptador de email (consola en desarrollo, Resend si hay API key); Google habilitado solo si hay credenciales | worker + verify (Risk: item 2, seguridad) | — |
+| T6b | S9 | Activar Google OAuth con credenciales reales y probarlo de punta a punta | inline; bloqueada por credenciales de Google del usuario | — |
+| T6c | S9 | Login con código por WhatsApp | Fase 5; bloqueada por WhatsApp Business | — |
 | T7 | S3, S4, S6 | Crear negocios, listarlos y selector de negocio activo en el panel | inline | — |
 | T8 | S1, S2 | `apps/worker`: proceso BullMQ con conexión a Redis, cola de ejemplo y healthcheck | inline | — |
 | T9 | S7 | Dockerfiles de web y worker; deploy en VPS con Coolify/Dokploy (requiere cuenta y acceso del usuario) | inline; bloqueada por acceso | — |
@@ -46,3 +49,4 @@ Plan general: `docs/PLAN.md`. Visión: `README.md`.
 - **L14** — El PR #3 se mergeó (00:28, por el usuario) con 6fb1299, antes de la corrección: `main` quedó con las políticas SELECT vulnerables (sin despliegue ni datos reales). Corrección en `fix/rls-select-membership`: la `0001` queda igual que en `main` y la migración nueva `0002_rls_select_requires_membership` reemplaza `negocio_select` y `membresia_select`. RED: sin la 0002 falla el test de regresión (21/22); GREEN 22/22, 15/15 tareas, Semgrep 0 hallazgos.
 - **L15** — PR #4 (cabc050): CI en verde (run 50423383211). Verificador independiente: S5 **MET**: 0001 idéntica a `main`, cadena Drizzle consistente; camino de actualización 0001→0002 cierra la lectura cruzada (reproducida antes, 0 filas después); instalación desde cero con las políticas verificadas; 22/22 tests; Semgrep 0 hallazgos.
 - **L16** — CI del PR #4 falló en `quality` (run 50423763906): carrera real entre los dos archivos de tests de integración que migran en paralelo bases distintas del mismo cluster; el `CREATE ROLE turnia_app` de la 0001 (chequear-y-crear) choca con `duplicate key ... pg_authid_rolname_index` cuando el rol aún no existe. Reproducido en local (2/3 corridas con el rol borrado). Corrección sin tocar la 0001 (ya en `main`): `globalSetup` de Vitest crea el rol una vez antes de los archivos de test. GREEN 5/5 desde rol inexistente.
+- **L17** — PR #4 mergeado (5293dc2) tras "listo". Respuestas para T6: login "Email + contraseña, Link mágico por email, Google, Código por WhatsApp"; emails "Resend (Recomendado)"; verificación "Sí (Recomendado)". Sin dominio todavía: Resend queda detrás de un adaptador (consola en desarrollo). Google requiere credenciales (T6b); WhatsApp pasa a la Fase 5 (T6c).

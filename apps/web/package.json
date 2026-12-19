@@ -12,12 +12,17 @@
   },
   "dependencies": {
     "@turnia/core": "workspace:*",
+    "@turnia/db": "workspace:*",
+    "better-auth": "catalog:",
     "next": "catalog:",
+    "pg": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",
+    "@types/pg": "catalog:",
+    "drizzle-orm": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
     "typescript": "catalog:",

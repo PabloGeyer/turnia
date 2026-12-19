@@ -50,6 +50,43 @@ GRANT turnia_app TO turnia_app_login;
 `DATABASE_URL` en producción debe apuntar a ese rol de login, no al superusuario
 de las migraciones.
 
+## Autenticación (Better Auth, T6)
+
+Better Auth (en `apps/web`) necesita leer `usuario` por email y gestionar sus
+propias tablas (`session`, `account`, `verification`) sin contexto de tenant
+(no hay `app.usuario_id` / `app.negocio_id` seteado durante login, signup,
+verificación, etc.), así que no puede usar las políticas de `turnia_app`. La
+migración `0003_tricky_senator_kelly.sql` agrega esas tablas y las columnas
+que le faltaban a `usuario` (`email_verified`, `image`, `updated_at`); la
+migración `0004_auth_roles_rls.sql` crea un rol separado, `turnia_auth`
+(`NOLOGIN NOSUPERUSER NOBYPASSRLS`), con:
+
+- `SELECT`/`INSERT`/`UPDATE` en `usuario` (sin `DELETE`: borrar cuentas no es
+  parte de T6) a través de políticas RLS permisivas `TO turnia_auth USING
+  (true)`, que se suman (OR) a las políticas existentes de `turnia_app` sin
+  tocarlas.
+- `SELECT`/`INSERT`/`UPDATE`/`DELETE` en `session`, `account` y
+  `verification`, con RLS `ENABLE` + `FORCE` y una única política `FOR ALL TO
+  turnia_auth USING (true)` en cada una. `turnia_app` no tiene ningún GRANT en
+  esas tres tablas (ni falta: sin política pública tampoco podría leerlas vía
+  RLS), así que no puede ver sesiones, tokens ni cuentas de ningún usuario.
+
+Como con `turnia_app`, `turnia_auth` no tiene login ni contraseña propios: se
+crea un rol de login fuera de las migraciones y se le hace `GRANT turnia_auth
+TO <rol_de_login>`:
+
+```sql
+CREATE ROLE turnia_auth_login LOGIN PASSWORD '<secreto, fuera del repo>';
+GRANT turnia_auth TO turnia_auth_login;
+```
+
+El servidor de auth usa su propia variable de entorno, `AUTH_DATABASE_URL`
+(ver `apps/web/README.md`), apuntando a ese rol de login; en producción es
+obligatoria (igual que `DATABASE_URL` para `turnia_app`). En desarrollo/test
+se puede usar la misma URL del superusuario de las migraciones sin crear un
+rol de login dedicado, porque ese superusuario ya tiene acceso sin
+restricciones.
+
 ## Migraciones
 
 ```sh
