@@ -6,7 +6,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { getDatabaseUrl } from "./client.js";
+import { createDb, getDatabaseUrl } from "./client.js";
 import * as schema from "./schema.js";
 import { assertUuid, withTenant, withUsuario } from "./tenant.js";
 
@@ -35,6 +35,7 @@ let adminDb: ReturnType<typeof drizzle<typeof schema>>;
 let appPool: Pool;
 let appDb: ReturnType<typeof drizzle<typeof schema>>;
 
+let dbUrl = "";
 let alice = "";
 let bob = "";
 let staff = "";
@@ -45,7 +46,7 @@ beforeAll(async () => {
   adminPool = new Pool({ connectionString: adminUrl });
   await adminPool.query(`create database "${testDbName}"`);
 
-  const dbUrl = withDatabase(adminUrl, testDbName);
+  dbUrl = withDatabase(adminUrl, testDbName);
   adminDbPool = new Pool({ connectionString: dbUrl });
   adminDb = drizzle(adminDbPool, { schema });
   await migrate(adminDb, { migrationsFolder });
@@ -121,6 +122,39 @@ describe("multi-tenant row level security", () => {
         .where(eq(schema.membresia.negocioId, negocioB));
       expect(membresias).toHaveLength(0);
     });
+  });
+
+  it("a non-member cannot read negocio/membresia of a business by only setting app.negocio_id to it (S5)", async () => {
+    await withTenant(appDb, { usuarioId: alice, negocioId: negocioB }, async (tx) => {
+      const negocios = await tx
+        .select()
+        .from(schema.negocio)
+        .where(eq(schema.negocio.id, negocioB));
+      expect(negocios).toHaveLength(0);
+      const membresias = await tx
+        .select()
+        .from(schema.membresia)
+        .where(eq(schema.membresia.negocioId, negocioB));
+      expect(membresias).toHaveLength(0);
+    });
+  });
+
+  it("a non-member with active tenant B still cannot UPDATE or DELETE B (S5, write side)", async () => {
+    await withTenant(appDb, { usuarioId: alice, negocioId: negocioB }, async (tx) => {
+      const updateResult = await tx.execute(
+        sql`update negocio set nombre = 'hijacked-by-non-member' where id = ${negocioB}`,
+      );
+      expect(updateResult.rowCount).toBe(0);
+
+      const deleteResult = await tx.execute(sql`delete from negocio where id = ${negocioB}`);
+      expect(deleteResult.rowCount).toBe(0);
+    });
+
+    const [untouchedNegocio] = await adminDb
+      .select()
+      .from(schema.negocio)
+      .where(eq(schema.negocio.id, negocioB));
+    expect(untouchedNegocio?.nombre).toBe("Barbería B");
   });
 
   it("tenant A cannot UPDATE or DELETE negocio/membresia rows of tenant B, and B is unchanged", async () => {
@@ -285,6 +319,25 @@ describe("multi-tenant row level security", () => {
 
     const negocios = await appPool.query("select * from negocio");
     expect(negocios.rowCount).toBe(0);
+  });
+
+  it("a session-level set_config on one checkout does not leak to the next checkout from the pool", async () => {
+    const { pool: singleClientPool } = createDb(
+      withCredentials(dbUrl, appRoleName, appRolePassword),
+      {
+        max: 1,
+      },
+    );
+    try {
+      await singleClientPool.query("select set_config('app.negocio_id', $1, false)", [negocioA]);
+
+      const leaked = await singleClientPool.query(
+        "select nullif(current_setting('app.negocio_id', true), '') as value",
+      );
+      expect(leaked.rows[0]?.value).toBeNull();
+    } finally {
+      await singleClientPool.end();
+    }
   });
 
   it("rejects non-UUID ids before reaching SQL", async () => {

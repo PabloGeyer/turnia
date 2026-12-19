@@ -62,6 +62,15 @@ pnpm --filter @turnia/db db:migrate
 
 Las migraciones SQL generadas viven en `packages/db/drizzle/` y se commitean.
 
+**Las migraciones deben aplicarse únicamente a través del migrador de Drizzle**
+(`pnpm --filter @turnia/db db:migrate`, que usa `drizzle-orm/node-postgres/migrator`
+y la tabla de control `drizzle.__drizzle_migrations`), nunca ejecutando el SQL
+crudo directamente contra la base. El SQL de las migraciones personalizadas
+(como `0001_rls_multi_tenant.sql`) no es re-ejecutable de forma segura:
+`CREATE POLICY`, por ejemplo, no es idempotente (falla si la política ya
+existe) y no usa `CREATE OR REPLACE` ni un `DO $$ ... $$` de verificación como sí
+hace la creación del rol.
+
 ## Tests
 
 Tests de integración (Vitest) contra un Postgres real. Cada corrida crea una base de datos
