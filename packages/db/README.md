@@ -50,6 +50,26 @@ GRANT turnia_app TO turnia_app_login;
 `DATABASE_URL` en producción debe apuntar a ese rol de login, no al superusuario
 de las migraciones.
 
+## Negocios (T7)
+
+`src/negocios.ts` expone las operaciones de negocio a nivel usuario (sin negocio
+activo), siempre bajo `withUsuario`:
+
+- `crearNegocio(db, usuarioId, { nombre, rubro })`: recorta espacios y valida
+  (`nombre` 1–80 caracteres, `rubro` 1–60, sin caracteres de control); si algo
+  no cumple lanza `NegocioInvalidoError` con `campo` y no guarda nada. Crea el
+  negocio con `crear_negocio()` y devuelve su id; quien lo crea queda `owner`.
+- `listarNegocios(db, usuarioId)`: los negocios a los que pertenece el usuario,
+  con su `rol`, del más viejo al más nuevo.
+
+La migración `0005_membresia_conserva_owner.sql` garantiza que un negocio nunca
+quede sin dueño: borrar o degradar a `staff` al último `owner` falla al hacer
+commit (`check_violation`). Traspasar la propiedad dentro de una transacción
+(agregar el nuevo dueño y quitar el anterior, en cualquier orden) y borrar el
+negocio entero siguen permitidos. Consecuencia: un usuario que es el único
+dueño de un negocio no puede borrarse (la cascada a `membresia` se rechaza)
+hasta borrar o traspasar ese negocio.
+
 ## Autenticación (Better Auth, T6)
 
 Better Auth (en `apps/web`) necesita leer `usuario` por email y gestionar sus
