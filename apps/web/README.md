@@ -1,6 +1,6 @@
 # @turnia/web
 
-Next.js (App Router): servidor de autenticación (Better Auth) sobre `usuario`
+Next.js (App Router): panel del comerciante y autenticación (Better Auth) sobre `usuario`
 (ver `packages/db/README.md`, sección "Autenticación"). Las páginas del panel
 viven en una rama posterior (`feat/auth-3-ui`).
 
@@ -24,7 +24,7 @@ variables en el entorno de ejecución.
 | `AUTH_DATABASE_URL` | Sí | Conexión de Postgres del servidor de auth, con el rol `turnia_auth` (ver `packages/db/README.md`). En desarrollo/test cae a `DATABASE_URL` (el superusuario local) si falta. |
 | `RESEND_API_KEY` + `EMAIL_FROM` | Sí (las dos) | Credenciales de Resend para enviar emails reales. Si faltan en desarrollo/test, los emails se loguean por consola en vez de enviarse. |
 | `AUTH_CLIENT_IP_HEADER` | Sí | Header que el proxy inverso sobreescribe con la IP real del cliente (ver "Rate limiting" abajo). En desarrollo/test, si falta, el rate limit usa una clave fija en vez de confiar en `X-Forwarded-For`. |
-| `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` | No | Credenciales de Google OAuth (T6b). Si falta cualquiera de las dos, el login con Google queda deshabilitado. |
+| `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` | No | Credenciales de Google OAuth (T6b). Si falta cualquiera de las dos, el login con Google queda deshabilitado y el botón no se muestra. |
 
 `DATABASE_URL` (ver `packages/db/README.md`) también aplica acá si algún código
 de `apps/web` usa `@turnia/db` fuera del servidor de auth.
@@ -43,6 +43,12 @@ Implementada con [Better Auth](https://www.better-auth.com) sobre la tabla
 - Sesiones por cookies `httpOnly` (`Secure` en producción, `SameSite=Lax` por defecto de Better Auth).
 - Google OAuth (T6b): deshabilitado hasta tener credenciales reales.
 - Código por WhatsApp (T6c): fuera de alcance, Fase 5.
+
+Páginas: `/registro`, `/ingresar`, `/verificar-email`, `/olvide-contrasena`,
+`/restablecer-contrasena`, y `/panel` (protegida del lado del servidor:
+redirige a `/ingresar` sin sesión verificada). Los formularios de login y
+recuperación de contraseña dan siempre el mismo mensaje genérico, para no
+revelar si un email está registrado.
 
 ### No enumeración de cuentas en el login
 
