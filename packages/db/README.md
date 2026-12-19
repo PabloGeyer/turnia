@@ -72,6 +72,60 @@ paralelo no pueden dejarlo en cero: el segundo espera al primero y falla. Consec
 dueño de un negocio no puede borrarse (la cascada a `membresia` se rechaza)
 hasta borrar o traspasar ese negocio.
 
+## Turnos (Fase 2)
+
+Esquema del motor de turnos (migraciones `0006`–`0008`). Todas las tablas
+cuelgan de `negocio_id` con RLS `ENABLE` + `FORCE`, salvo `feriado` (global).
+Instantes en `timestamptz` (UTC), franjas en hora local del negocio
+(`config_turnos.zona_horaria`), montos en pesos enteros.
+
+| Tabla | Contenido |
+|---|---|
+| `config_turnos` | 1:1 con `negocio`: zona horaria, anticipación mín. (minutos) y máx. (días), `atiende_feriados`, seña global (`sena_tipo` `ninguna`/`fija`/`porcentaje` + `sena_valor`) y `sena_reembolsable_hasta_horas`. |
+| `servicio` | `duracion_min` (> 0, múltiplo de 5), `precio`, `margen_min` (0 por defecto) y seña propia (`heredar`/`ninguna`/`fija`/`porcentaje`). |
+| `profesional` | `usuario_id` opcional (login futuro del staff; debe ser miembro del mismo negocio). |
+| `profesional_servicio` | Qué servicios hace cada profesional. |
+| `franja_horaria` | `dia_semana` 0 (domingo) – 6, `desde` < `hasta` (`time`); `profesional_id` nulo = horario del negocio. |
+| `bloqueo` | `inicio` < `fin` (`timestamptz`), opcionalmente de un profesional. |
+| `feriado` | Global (`fecha` PK). |
+| `turno` | `inicio`/`fin` visibles, `ocupado_hasta` = `fin` + margen, `estado` (`reservado`, `cancelado`, `completado`, `ausente`), snapshots de `precio` y `sena_monto`. |
+
+**Sin doble reserva.** `turno_sin_doble_reserva` es una exclusion constraint
+(`btree_gist`): dos turnos activos (`reservado`, `completado`, `ausente`) del
+mismo `profesional_id` no pueden solapar en `[inicio, ocupado_hasta)`. Los
+rangos son semiabiertos (turnos contiguos son válidos) y un turno `cancelado`
+libera el horario. Una violación es SQLSTATE `23P01`. Con inserciones
+concurrentes exactamente una gana; la otra espera al commit de la primera y
+falla con `23P01`, o, si ambas se esperan entre sí, Postgres aborta una como
+víctima de deadlock (`40P01`): quien reserve debe tratar ambos códigos como
+"horario ocupado" (T5). `franja_horaria_sin_solape` aplica lo mismo a las
+franjas del mismo (negocio, profesional o negocio, día).
+
+**`btree_gist`.** `0007_turnos_constraints.sql` hace `CREATE EXTENSION IF NOT
+EXISTS btree_gist`. La extensión es *trusted* desde PostgreSQL 13: el rol
+que migra debe ser superusuario o dueño de la base con `CREATE` sobre ella, y
+el Postgres administrado debe permitir `btree_gist`. La FK
+`profesional.usuario_id -> membresia` usa `ON DELETE SET NULL (columna)`
+(PostgreSQL 15+; CI y docker compose usan 17).
+
+**Referencias entre negocios.** `servicio` y `profesional` tienen
+`UNIQUE (id, negocio_id)` y las tablas hijas (`profesional_servicio`,
+`franja_horaria`, `bloqueo`, `turno`) usan FKs compuestas `(…_id, negocio_id)`:
+una fila nunca puede apuntar al profesional o servicio de otro negocio, ni
+siquiera con el rol dueño de las tablas.
+
+**Permisos de `turnia_app`** (`0008_turnos_rls.sql`):
+
+- Lectura: cualquier miembro (owner o staff) del negocio activo.
+- Configuración (`config_turnos`, `servicio`, `profesional`,
+  `profesional_servicio`, `franja_horaria`, `bloqueo`): escritura solo para
+  owners del negocio activo (`es_owner`); el staff no puede cambiarla.
+- `turno`: cualquier miembro puede `INSERT` y `UPDATE` (el staff reserva);
+  no hay `DELETE`: cancelar es `UPDATE estado = 'cancelado'`.
+- `feriado`: solo `SELECT`; se escribe únicamente desde migraciones/seed.
+
+Tests: `src/turnos.integration.test.ts`.
+
 ## Autenticación (Better Auth, T6)
 
 Better Auth (en `apps/web`) necesita leer `usuario` por email y gestionar sus
