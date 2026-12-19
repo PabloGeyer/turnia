@@ -44,6 +44,7 @@ let adminDbPool: Pool;
 let adminDb: Db;
 let appPool: Pool;
 let appDb: Db;
+let appUrl = "";
 
 async function nuevoUsuario(nombre: string): Promise<string> {
   const [row] = await adminDb
@@ -74,6 +75,7 @@ beforeAll(async () => {
   await adminPool.query(`create database "${testDbName}"`);
 
   const dbUrl = withDatabase(adminUrl, testDbName);
+  appUrl = withCredentials(dbUrl, appRoleName, appRolePassword);
   adminDbPool = tolerateForcedTermination(new Pool({ connectionString: dbUrl }));
   adminDb = drizzle(adminDbPool, { schema });
   await migrate(adminDb, { migrationsFolder });
@@ -230,6 +232,63 @@ describe("a negocio always keeps an owner", () => {
 
     expect(await membresiaDe(ines, negocioId)).toBeUndefined();
     expect(await membresiaDe(juan, negocioId)).toMatchObject({ rol: "owner" });
+  });
+
+  it("two owners demoting each other concurrently cannot leave the negocio without owners", async () => {
+    const olga = await nuevoUsuario("Olga");
+    const pepe = await nuevoUsuario("Pepe");
+    const negocioId = await crearNegocio(appDb, olga, { nombre: "Carrera", rubro: "spa" });
+    await withTenant(appDb, { usuarioId: olga, negocioId }, (tx) =>
+      tx.insert(schema.membresia).values({ usuarioId: pepe, negocioId, rol: "owner" }),
+    );
+
+    const pool = tolerateForcedTermination(new Pool({ connectionString: appUrl, max: 2 }));
+    const s1 = await pool.connect();
+    const s2 = await pool.connect();
+    const demote = (actor: string, target: string): [string, string[]][] => [
+      ["begin", []],
+      [
+        "select set_config('app.usuario_id', $1, true), set_config('app.negocio_id', $2, true)",
+        [actor, negocioId],
+      ],
+      // Immediate checks widen the race window on purpose: each session
+      // checks before the other one has committed.
+      ["set constraints all immediate", []],
+      [
+        "update membresia set rol = 'staff' where usuario_id = $1 and negocio_id = $2",
+        [target, negocioId],
+      ],
+    ];
+    try {
+      for (const [q, params] of demote(olga, pepe)) await s1.query(q, params);
+
+      // s2 runs concurrently; with the fix its check waits for s1's commit.
+      const s2Done = (async () => {
+        for (const [q, params] of demote(pepe, olga)) await s2.query(q, params);
+        await s2.query("commit");
+      })();
+      const s2Outcome = s2Done.then(
+        () => "committed" as const,
+        async (e: { code?: string }) => {
+          await s2.query("rollback").catch(() => {});
+          return e.code;
+        },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await s1.query("commit");
+
+      expect(await s2Outcome).toBe("23514");
+    } finally {
+      s1.release();
+      s2.release();
+      await pool.end();
+    }
+
+    const owners = await adminDb
+      .select()
+      .from(schema.membresia)
+      .where(and(eq(schema.membresia.negocioId, negocioId), eq(schema.membresia.rol, "owner")));
+    expect(owners.map((o) => o.usuarioId)).toEqual([olga]);
   });
 
   it("a usuario who is the only owner of a negocio cannot be deleted", async () => {

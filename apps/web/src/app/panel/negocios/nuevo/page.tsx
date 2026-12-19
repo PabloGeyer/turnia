@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { mensajeErrorNegocio } from "@/server/negocios/activo";
 import { requireUsuarioVerificado } from "@/server/negocios/panel";
 import { NegocioForm } from "../../negocio-form";
 
@@ -8,7 +9,7 @@ export default async function NuevoNegocioPage({
   searchParams: Promise<{ error?: string }>;
 }) {
   await requireUsuarioVerificado();
-  const { error } = await searchParams;
+  const error = mensajeErrorNegocio((await searchParams).error);
 
   return (
     <main>

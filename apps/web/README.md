@@ -43,7 +43,9 @@ El negocio activo se guarda en la cookie `turnia_negocio` (`httpOnly`,
 permiso: en cada request se leen los negocios del usuario (con RLS) y la
 cookie se respeta únicamente si nombra uno de ellos; si no, se usa el primero.
 La acción de cambiar de negocio ignora cualquier id al que el usuario no
-pertenezca.
+pertenezca. Los errores de creación viajan en la URL como código
+(`?error=nombre|rubro|general`) y la página solo muestra mensajes conocidos:
+un texto arbitrario en `?error=` se ignora.
 
 ## Autenticación
 

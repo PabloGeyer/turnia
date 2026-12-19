@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { mensajeErrorNegocio } from "@/server/negocios/activo";
 import { cargarPanel } from "@/server/negocios/panel";
 import { seleccionarNegocioAction } from "./actions";
 import { NegocioForm } from "./negocio-form";
@@ -8,7 +9,7 @@ export default async function PanelPage({
 }: {
   searchParams: Promise<{ error?: string }>;
 }) {
-  const { error } = await searchParams;
+  const error = mensajeErrorNegocio((await searchParams).error);
   const { usuario, negocios, activo } = await cargarPanel();
 
   if (!activo) {

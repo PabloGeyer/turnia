@@ -10,6 +10,12 @@
 --
 -- SECURITY DEFINER + row_security = off: the check must see every membership
 -- of the negocio, not only the rows the acting role can read through RLS.
+--
+-- Concurrency: without a lock, two owners demoting each other in parallel
+-- would each see the other still as owner and both commit, leaving zero
+-- owners. Locking the negocio row serializes the checks of one negocio; the
+-- function is VOLATILE, so under READ COMMITTED the count after the lock is
+-- taken sees the other transaction's committed change and fails.
 
 CREATE OR REPLACE FUNCTION membresia_conserva_owner()
 RETURNS trigger
@@ -19,7 +25,8 @@ SET search_path = pg_catalog, public
 SET row_security = off
 AS $$
 BEGIN
-  IF EXISTS (SELECT 1 FROM negocio WHERE id = OLD.negocio_id)
+  PERFORM 1 FROM negocio WHERE id = OLD.negocio_id FOR UPDATE;
+  IF FOUND
      AND NOT EXISTS (
        SELECT 1 FROM membresia WHERE negocio_id = OLD.negocio_id AND rol = 'owner'
      ) THEN

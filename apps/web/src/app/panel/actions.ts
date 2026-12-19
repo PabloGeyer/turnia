@@ -5,7 +5,7 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { getAppDb } from "@/server/db";
 import {
-  mensajeErrorNegocio,
+  codigoErrorNegocio,
   NEGOCIO_ACTIVO_COOKIE,
   negocioActivoCookieOptions,
   puedeSeleccionar,
@@ -24,7 +24,7 @@ export async function crearNegocioAction(formData: FormData) {
       rubro: String(formData.get("rubro") ?? ""),
     });
   } catch (error) {
-    redirect(`${volverA}?error=${encodeURIComponent(mensajeErrorNegocio(error))}`);
+    redirect(`${volverA}?error=${codigoErrorNegocio(error)}`);
   }
 
   (await cookies()).set(NEGOCIO_ACTIVO_COOKIE, negocioId, negocioActivoCookieOptions());

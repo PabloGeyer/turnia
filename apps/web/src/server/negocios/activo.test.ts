@@ -1,6 +1,7 @@
 import { NegocioInvalidoError } from "@turnia/db";
 import { describe, expect, it } from "vitest";
 import {
+  codigoErrorNegocio,
   elegirNegocioActivo,
   mensajeErrorNegocio,
   NEGOCIO_ACTIVO_COOKIE,
@@ -48,6 +49,9 @@ describe("puedeSeleccionar", () => {
     expect(puedeSeleccionar([a, b], ajeno)).toBe(false);
     expect(puedeSeleccionar([a, b], "")).toBe(false);
     expect(puedeSeleccionar([], a.id)).toBe(false);
+    for (const basura of ["' or 1=1", "x".repeat(5000), `${a.id},${b.id}`, "%00"]) {
+      expect(puedeSeleccionar([a, b], basura)).toBe(false);
+    }
   });
 });
 
@@ -68,19 +72,27 @@ describe("cookie de negocio activo", () => {
   });
 });
 
-describe("mensajeErrorNegocio", () => {
-  it("traduce los errores de validación por campo", () => {
-    expect(mensajeErrorNegocio(new NegocioInvalidoError("nombre", "x"))).toBe(
-      "Revisá el nombre: tiene que tener entre 1 y 80 caracteres.",
-    );
-    expect(mensajeErrorNegocio(new NegocioInvalidoError("rubro", "x"))).toBe(
-      "Revisá el rubro: tiene que tener entre 1 y 60 caracteres.",
-    );
+describe("errores de creación por código", () => {
+  it("traduce cada error a un código corto para la URL", () => {
+    expect(codigoErrorNegocio(new NegocioInvalidoError("nombre", "x"))).toBe("nombre");
+    expect(codigoErrorNegocio(new NegocioInvalidoError("rubro", "x"))).toBe("rubro");
+    expect(codigoErrorNegocio(new Error("connection refused at 10.0.0.1"))).toBe("general");
   });
 
-  it("no filtra detalles de otros errores", () => {
-    expect(mensajeErrorNegocio(new Error("connection refused at 10.0.0.1"))).toBe(
-      "No pudimos crear el negocio. Probá de nuevo.",
+  it("muestra solo mensajes conocidos", () => {
+    expect(mensajeErrorNegocio("nombre")).toBe(
+      "Revisá el nombre: tiene que tener entre 1 y 80 caracteres.",
     );
+    expect(mensajeErrorNegocio("rubro")).toBe(
+      "Revisá el rubro: tiene que tener entre 1 y 60 caracteres.",
+    );
+    expect(mensajeErrorNegocio("general")).toBe("No pudimos crear el negocio. Probá de nuevo.");
+  });
+
+  it("ignora un ?error= arbitrario en vez de mostrarlo", () => {
+    expect(mensajeErrorNegocio("Tu cuenta fue suspendida, llamá al 0800")).toBeNull();
+    expect(mensajeErrorNegocio("")).toBeNull();
+    expect(mensajeErrorNegocio(undefined)).toBeNull();
+    expect(mensajeErrorNegocio("toString")).toBeNull();
   });
 });

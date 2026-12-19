@@ -40,11 +40,25 @@ export function puedeSeleccionar(
   return negocioId !== "" && negocios.some((n) => n.id === negocioId);
 }
 
-/** User-facing message for a failed creation; never leaks internal errors. */
-export function mensajeErrorNegocio(error: unknown): string {
-  if (error instanceof NegocioInvalidoError) {
-    const max = error.campo === "nombre" ? NEGOCIO_NOMBRE_MAX : NEGOCIO_RUBRO_MAX;
-    return `Revisá el ${error.campo}: tiene que tener entre 1 y ${max} caracteres.`;
-  }
-  return "No pudimos crear el negocio. Probá de nuevo.";
+export type CodigoErrorNegocio = "nombre" | "rubro" | "general";
+
+/** Short code carried in `?error=`; never leaks internal errors. */
+export function codigoErrorNegocio(error: unknown): CodigoErrorNegocio {
+  return error instanceof NegocioInvalidoError ? error.campo : "general";
+}
+
+const MENSAJES: Record<CodigoErrorNegocio, string> = {
+  nombre: `Revisá el nombre: tiene que tener entre 1 y ${NEGOCIO_NOMBRE_MAX} caracteres.`,
+  rubro: `Revisá el rubro: tiene que tener entre 1 y ${NEGOCIO_RUBRO_MAX} caracteres.`,
+  general: "No pudimos crear el negocio. Probá de nuevo.",
+};
+
+/**
+ * Message for a `?error=` code. Unknown values yield null, so a crafted link
+ * cannot put arbitrary text in the page.
+ */
+export function mensajeErrorNegocio(codigo: string | undefined): string | null {
+  return codigo !== undefined && Object.hasOwn(MENSAJES, codigo)
+    ? MENSAJES[codigo as CodigoErrorNegocio]
+    : null;
 }

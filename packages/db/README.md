@@ -66,7 +66,9 @@ La migración `0005_membresia_conserva_owner.sql` garantiza que un negocio nunca
 quede sin dueño: borrar o degradar a `staff` al último `owner` falla al hacer
 commit (`check_violation`). Traspasar la propiedad dentro de una transacción
 (agregar el nuevo dueño y quitar el anterior, en cualquier orden) y borrar el
-negocio entero siguen permitidos. Consecuencia: un usuario que es el único
+negocio entero siguen permitidos. El trigger bloquea la fila del negocio
+(`FOR UPDATE`) antes de contar dueños, así dos dueños que se degradan en
+paralelo no pueden dejarlo en cero: el segundo espera al primero y falla. Consecuencia: un usuario que es el único
 dueño de un negocio no puede borrarse (la cascada a `membresia` se rechaza)
 hasta borrar o traspasar ese negocio.
 
