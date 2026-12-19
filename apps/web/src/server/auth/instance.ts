@@ -23,6 +23,15 @@ function getTrustedOrigins(): string[] | undefined {
   return origins ? origins.split(",").map((origin) => origin.trim()) : undefined;
 }
 
+function getClientIpHeader(): string | undefined {
+  const header = process.env.AUTH_CLIENT_IP_HEADER;
+  if (header) return header;
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("AUTH_CLIENT_IP_HEADER must be set in production");
+  }
+  return undefined;
+}
+
 let cached: ReturnType<typeof createAuth> | undefined;
 
 /** The Better Auth instance used by API routes and server components. */
@@ -37,6 +46,7 @@ export function getAuth() {
       emailSender: createEmailSenderFromEnv(),
       googleClientId: process.env.GOOGLE_CLIENT_ID,
       googleClientSecret: process.env.GOOGLE_CLIENT_SECRET,
+      clientIpHeader: getClientIpHeader(),
       // Writes Set-Cookie via next/headers; only works inside a Next.js
       // request context (route handler / server action), which is the only
       // place this cached instance is ever invoked at runtime.

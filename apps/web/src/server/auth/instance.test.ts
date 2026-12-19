@@ -5,6 +5,7 @@ const ENV_KEYS = [
   "AUTH_DATABASE_URL",
   "RESEND_API_KEY",
   "EMAIL_FROM",
+  "AUTH_CLIENT_IP_HEADER",
 ] as const;
 
 const originalEnv: Record<string, string | undefined> = {};
@@ -63,6 +64,17 @@ describe("getAuth production config guards (T6, S10)", () => {
     });
     const getAuth = await loadGetAuth();
     expect(() => getAuth()).toThrow(/RESEND_API_KEY/);
+  });
+
+  it("throws when AUTH_CLIENT_IP_HEADER is missing in production", async () => {
+    setEnv("production", {
+      AUTH_DATABASE_URL: "postgres://user:pass@localhost:5432/turnia",
+      BETTER_AUTH_SECRET: "a-real-secret",
+      RESEND_API_KEY: "re_key",
+      EMAIL_FROM: "no-responder@turnia.app",
+    });
+    const getAuth = await loadGetAuth();
+    expect(() => getAuth()).toThrow(/AUTH_CLIENT_IP_HEADER/);
   });
 
   it("does not throw in development without any of these set", async () => {
