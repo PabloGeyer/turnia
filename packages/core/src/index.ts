@@ -9,3 +9,5 @@ export {
   MemoryEmailSender,
   ResendEmailSender,
 } from "./email/index.js";
+
+export * from "./turnos/index.js";
