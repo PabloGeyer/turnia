@@ -24,10 +24,10 @@ Decisiones técnicas del agente (no de producto): cada negocio tiene zona horari
 
 | ID | Specs | Tarea | Ruta | Commit |
 |---|---|---|---|---|
-| T1 | S1, S4–S6, S8, S9, S11 | `packages/core/turnos`: cálculo puro de disponibilidad (franjas del negocio y del profesional, francos, bloqueos, feriados, grilla de 15 min, anticipación mín./máx., margen, turnos ocupados, zona horaria con DST) y elección de profesional para "me da igual" | worker (paralelo con T2) | — |
+| T1 | S1, S4–S6, S8, S9, S11 | `packages/core/turnos`: cálculo puro de disponibilidad (franjas del negocio y del profesional, francos, bloqueos, feriados, grilla de 15 min, anticipación mín./máx., margen, turnos ocupados, zona horaria con DST) y elección de profesional para "me da igual" | worker (paralelo con T2) | 8af22eb |
 | T2 | S1, S3, S5, S7–S12 | `packages/db`: tablas `servicio`, `profesional`, `profesional_servicio`, `franja_horaria`, `bloqueo`, `feriado`, config de turnos del negocio y `turno` con exclusion constraint (`btree_gist`, rango con margen por profesional, solo turnos activos); RLS en todas | worker (paralelo con T1) + verify (Risk: items 2 y 4) | — |
 | T3 | S9 | Feriados nacionales de Argentina (2026–2027) como datos versionados y carga en `feriado` | inline | — |
-| T4 | S10, S3 | `packages/core`: reglas de seña (fija o %, global con excepción o ninguna por servicio) y reembolso según `reembolsable_hasta_horas` | inline | — |
+| T4 | S10, S3 | `packages/core`: reglas de seña (fija o %, global con excepción o ninguna por servicio) y reembolso según `reembolsable_hasta_horas` | worker (context backstop) | 3828d77 |
 | T5 | S1, S2, S4, S10 | Reservar, reprogramar y cancelar: transacción que revalida disponibilidad, asigna profesional, guarda precio y seña como snapshot, y traduce el conflicto del exclusion constraint a un error de dominio; tests de concurrencia | worker + verify (Risk: item 4) | — |
 
 No objetivos de esta fase: UI de configuración, cobro real de la seña, recordatorios, bot.
@@ -36,3 +36,4 @@ No objetivos de esta fase: UI de configuración, cobro real de la seña, recorda
 
 - **L1** — Pedido: "Arrancar Fase 2: motor de turnos (Recomendado)" (tras cerrar la Fase 1 con #10 mergeado, d500e92).
 - **L2** — Respuestas de producto: profesional "Elige uno o \"me da igual\" (Recomendado)"; horarios "Del negocio + propios por profesional (Recomendado)"; grilla "Cada 15 minutos (Recomendado)"; servicios "Cada profesional tiene sus servicios (Recomendado)"; anticipación "Configurable; por defecto 1 h a 30 días (Recomendado)"; feriados "Feriados nacionales + bloqueos (Recomendado)"; seña "Global, con excepción por servicio (Recomendado)"; margen "Opcional por servicio, 0 por defecto (Recomendado)".
+- **L3** — T1 (8af22eb): motor puro de disponibilidad en `packages/core/src/turnos`; "me da igual" asigna al profesional libre con menos minutos reservados ese día, desempate por id; en el fin del horario de verano la hora repetida se ofrece una sola vez; consultas de hasta 366 días. T4 (3828d77): seña fija (tope en el precio) o porcentaje entero 1–100 con redondeo al peso (mitad hacia arriba), excepción por servicio; reembolsable si se cancela con al menos N horas (exactamente N cuenta). Core 74/74 sin caché.
