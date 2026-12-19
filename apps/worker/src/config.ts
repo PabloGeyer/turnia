@@ -19,3 +19,7 @@ export function getHealthPort(env: NodeJS.ProcessEnv = process.env): number {
   }
   return port;
 }
+
+export function getHealthHost(env: NodeJS.ProcessEnv = process.env): string {
+  return env.WORKER_HEALTH_HOST || "0.0.0.0";
+}

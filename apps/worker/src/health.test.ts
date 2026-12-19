@@ -9,8 +9,8 @@ afterEach(async () => {
   close = undefined;
 });
 
-async function start(checkRedis: () => Promise<void>): Promise<string> {
-  const server = createHealthServer({ checkRedis });
+async function start(checkRedis: () => Promise<void>, timeoutMs = 2000): Promise<string> {
+  const server = createHealthServer({ checkRedis, timeoutMs });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   close = () => new Promise((resolve) => server.close(() => resolve()));
   const { port } = server.address() as AddressInfo;
@@ -37,6 +37,17 @@ describe("GET /health", () => {
 
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ status: "error", redis: "down" });
+  });
+
+  it("responde 503 si checkRedis no resuelve dentro del timeout", async () => {
+    const base = await start(() => new Promise<void>(() => {}), 100);
+
+    const inicio = Date.now();
+    const res = await fetch(`${base}/health`);
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ status: "error", redis: "down" });
+    expect(Date.now() - inicio).toBeLessThan(1500);
   });
 
   it("responde 404 en cualquier otra ruta o método", async () => {

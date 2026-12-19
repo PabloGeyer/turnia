@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getHealthPort, getRedisUrl } from "./config.js";
+import { getHealthHost, getHealthPort, getRedisUrl } from "./config.js";
 
 describe("getRedisUrl", () => {
   it("usa REDIS_URL cuando está definida", () => {
@@ -32,5 +32,12 @@ describe("getHealthPort", () => {
     expect(() => getHealthPort({ WORKER_HEALTH_PORT: v })).toThrow(
       "WORKER_HEALTH_PORT must be an integer between 1 and 65535",
     );
+  });
+});
+
+describe("getHealthHost", () => {
+  it("usa 0.0.0.0 por defecto y respeta WORKER_HEALTH_HOST", () => {
+    expect(getHealthHost({})).toBe("0.0.0.0");
+    expect(getHealthHost({ WORKER_HEALTH_HOST: "127.0.0.1" })).toBe("127.0.0.1");
   });
 });

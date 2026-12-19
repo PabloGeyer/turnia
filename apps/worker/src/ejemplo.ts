@@ -16,6 +16,12 @@ export function crearConexionRedis(url: string): Redis {
   return new Redis(url, { maxRetriesPerRequest: null });
 }
 
+// Dedicated connection for health probes: fails fast instead of queueing
+// commands while Redis is unreachable.
+export function crearConexionHealth(url: string): Redis {
+  return new Redis(url, { enableOfflineQueue: false, maxRetriesPerRequest: 1 });
+}
+
 export async function procesarEjemplo(job: Job<EjemploData>): Promise<EjemploResultado> {
   const mensaje: unknown = job.data?.mensaje;
   if (typeof mensaje !== "string") {
