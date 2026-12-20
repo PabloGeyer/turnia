@@ -229,6 +229,59 @@ otro negocio falla con `23514` (no `42501`); sigue rechazado. `precio` y
 
 Tests: `src/reservas.integration.test.ts`.
 
+## Configuración (Fase 3 · T2)
+
+`src/config.ts` (exportado desde `@turnia/db`) lee y aplica la configuración completa del negocio con la
+forma `ConfigNegocio` de `@turnia/core` (identidad por `clave`, sin IDs de base). Todo corre bajo
+`withTenant`.
+
+- `leerConfig(db, ctx)` → `{ config, version }`. Cualquier miembro puede leer; quien no es miembro recibe
+  `ConfigError` `sin_acceso`. Un negocio sin `config_turnos` ni filas devuelve `configVacia()`.
+- `aplicarConfig(db, ctx, { propuesta, versionEsperada })` → `{ version, cambios, desactivados }`, en UNA
+  transacción (todo o nada):
+  1. Solo un `owner` del negocio activo (`es_owner`); si no, `solo_owner` (nunca un `42501` crudo).
+  2. `propuesta` (entrada no confiable) se valida con `ConfigNegocioSchema`; si falla,
+     `propuesta_invalida` con `mensajes` en español (`ruta: mensaje`) y no se escribe nada.
+  3. Un `pg_advisory_xact_lock` por negocio serializa los `aplicarConfig` concurrentes; si la config guardada
+     ya no tiene `versionEsperada`, `version_desactualizada` y no se escribe nada. Con la misma versión de
+     partida, exactamente un aplicar gana.
+  4. Reconcilia por `clave` `config_turnos`, `servicio`, `profesional`, `profesional_servicio`,
+     `franja_horaria` (negocio y propias) y `bloqueo`: solo se escriben las filas que difieren, así que los
+     IDs de lo que no cambia se conservan. `cambios` es `diffConfig(guardada, propuesta)`.
+- **Bajas con turnos.** Un servicio o profesional que la propuesta quita se borra solo si ningún turno lo
+  referencia; si tiene turnos (futuros o pasados: la FK de `turno` no permite borrarlo y el historial se
+  conserva) queda con `activo = false` y se informa en `desactivados` (`{ entidad, clave, nombre,
+  turnosFuturos }`). Los turnos nunca se borran ni se reescriben. Una config leída después lo muestra
+  inactivo, y volver a proponerla sin él vuelve a listarlo como baja (sigue inactivo).
+- **Errores.** Todos son `ConfigError` con `codigo` estable (`solo_owner`, `sin_acceso`,
+  `version_desactualizada`, `propuesta_invalida`, `error_base`). Cualquier error de la base se traduce a
+  `error_base` con un mensaje genérico (`traducirErrorConfig`): nunca se filtra SQL, SQLSTATE ni nombres de
+  constraints.
+
+**Versión.** `version` es el SHA-256 (32 hex) de la config canónica leída (`versionDe`): cambia cuando
+cambia CUALQUIER fila de configuración, incluso por SQL directo, y no necesita columna ni contador. Dos
+estados con el mismo contenido comparten versión (inofensivo: la versión solo evita aplicar una propuesta
+armada sobre contenido que ya no está).
+
+**Forma canónica** (`canonicalizarConfig`; la devuelve `leerConfig` y se aplica a la propuesta antes de
+diffear): colecciones ordenadas por `clave` (también `servicios` de cada profesional), días en orden de
+semana y sin días vacíos, francos en orden de semana, bloqueos de medianoche a medianoche en forma de fecha
+(`"2030-12-24"` = día completo, inclusive), sin duplicados.
+
+**Esquema (`0011_config_claves.sql`).** `servicio.clave` y `profesional.clave` (`NOT NULL`, única por
+negocio, forma de slug); las filas existentes se rellenan de forma determinista desde el nombre (sin tildes;
+los repetidos dentro de un negocio llevan `-<8 hex del id>`), y las filas nuevas sin clave reciben un valor
+aleatorio. `profesional.dias_franco` (francos semanales, 0 = domingo) y `profesional.horarios_propios`
+(las franjas propias, aunque no haya ninguna, reemplazan las del negocio). `reservas.ts` ahora respeta
+ambos al calcular la disponibilidad. La migración levanta `FORCE ROW LEVEL SECURITY` de `servicio` y
+`profesional` solo mientras rellena (corre en una transacción como dueño de las tablas) y lo restablece.
+
+**Bloqueos.** Se guardan como instantes en la zona del negocio: `"AAAA-MM-DD"` es el día completo (desde las
+00:00 hasta las 00:00 del día siguiente) y `"AAAA-MM-DDTHH:MM"` un tramo con hora. Identidad: profesional +
+desde + hasta (el motivo se actualiza). Los bloqueos que la propuesta no incluye se borran.
+
+Tests: `src/config.integration.test.ts`.
+
 ## Autenticación (Better Auth, T6)
 
 Better Auth (en `apps/web`) necesita leer `usuario` por email y gestionar sus

@@ -2,6 +2,7 @@ import {
   type Bloqueo,
   calcularDisponibilidad,
   calcularSena,
+  type DiaSemana,
   DisponibilidadError,
   elegirProfesional,
   type Franja,
@@ -89,7 +90,7 @@ const NOMBRE_CLIENTE_MAX = 100;
 const MAX_INTENTOS = 5;
 const ESTADOS_OCUPAN = ["reservado", "completado", "ausente"] as const;
 
-function sqlstateDe(error: unknown): string | undefined {
+export function sqlstateDe(error: unknown): string | undefined {
   const e = error as { code?: unknown; cause?: { code?: unknown } } | null;
   const code = e?.cause?.code ?? e?.code;
   return typeof code === "string" ? code : undefined;
@@ -260,7 +261,11 @@ async function cargarDatos(
 
   // Active professionals who perform this servicio (S7).
   const habilitados = await tx
-    .select({ id: schema.profesional.id })
+    .select({
+      id: schema.profesional.id,
+      diasFranco: schema.profesional.diasFranco,
+      horariosPropios: schema.profesional.horariosPropios,
+    })
     .from(schema.profesional)
     .innerJoin(
       schema.profesionalServicio,
@@ -360,12 +365,13 @@ async function cargarDatos(
     franjas: franjas.filter((f) => f.profesionalId === null).map(aFranja),
   };
 
-  const profesionales: Profesional[] = ids.map((id) => {
+  const profesionales: Profesional[] = habilitados.map(({ id, diasFranco, horariosPropios }) => {
     const propias = franjas.filter((f) => f.profesionalId === id).map(aFranja);
-    // Own franjas replace the negocio's; no own rows means "follow the negocio" (S5).
-    return propias.length > 0
-      ? { id, servicioIds: [q.servicioId], franjas: propias }
-      : { id, servicioIds: [q.servicioId] };
+    // Own franjas replace the negocio's (S5); "horarios propios" with none means the professional
+    // does not work; otherwise follow the negocio. Weekly francos close whole weekdays.
+    const base: Profesional = { id, servicioIds: [q.servicioId] };
+    if (diasFranco.length > 0) base.diasFranco = diasFranco as DiaSemana[];
+    return propias.length > 0 || horariosPropios ? { ...base, franjas: propias } : base;
   });
 
   return {

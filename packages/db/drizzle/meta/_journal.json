@@ -78,6 +78,13 @@
       "when": 1797715596286,
       "tag": "0010_turnos_guards",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797794166729,
+      "tag": "0011_config_claves",
+      "breakpoints": true
     }
   ]
 }
