@@ -38,3 +38,8 @@ allowBuilds:
   msgpackr-extract: false
   esbuild: true
   lefthook: true
+# Dependency capabilities beyond builds. The Vercel AI SDK offers agent "skills";
+# we do not install them.
+permissions:
+  ai:
+    skills: false
