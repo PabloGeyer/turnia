@@ -64,6 +64,13 @@
       "when": 1797712779565,
       "tag": "0008_turnos_rls",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797715129474,
+      "tag": "0009_feriados_ar_2026_2027",
+      "breakpoints": true
     }
   ]
 }
