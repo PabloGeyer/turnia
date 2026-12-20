@@ -126,6 +126,72 @@ siquiera con el rol dueño de las tablas.
 
 Tests: `src/turnos.integration.test.ts`.
 
+## Reservas (Fase 2 · T5)
+
+`src/reservas.ts` (exportado desde `@turnia/db`) reserva, reprograma y cancela
+turnos con el motor puro de `@turnia/core`. Cada operación corre en una
+transacción `withTenant` (`{ usuarioId, negocioId }`), así que RLS limita todo
+al negocio activo: el servicio, profesional o turno de otro negocio se ve como
+inexistente. Los instantes (`ahora`, `inicio`) se inyectan; nunca se lee el reloj.
+
+- `consultarDisponibilidad(db, ctx, { servicioId, profesionalId | "cualquiera", desde, hasta, ahora })`:
+  carga config, franjas (negocio y profesional), bloqueos (los francos son
+  bloqueos de un profesional), feriados, profesionales activos que hacen el
+  servicio y turnos ocupados, y devuelve los slots libres (S2). Valida la zona
+  horaria (`zona_horaria_invalida` con el nombre de la zona).
+- `reservarTurno(db, ctx, { servicioId, profesionalId | "cualquiera", inicio, cliente, ahora })`:
+  en UNA transacción recalcula la disponibilidad de ese inicio exacto (solo se
+  reservan horarios libres), elige profesional con `elegirProfesional` (S4),
+  guarda `fin = inicio + duración`, `ocupado_hasta = fin + margen` (S11) y el
+  snapshot de `precio` y `sena_monto` con `calcularSena` (S10).
+- `cancelarTurno(db, ctx, { turnoId, ahora })`: `estado = 'cancelado'`,
+  `cancelado_at = ahora`; devuelve `{ turno, reembolsable, reembolso }` según
+  `sena_reembolsable_hasta_horas` (exactamente N horas antes es reembolsable).
+- `reprogramarTurno(db, ctx, { turnoId, nuevoInicio, profesionalId?, ahora })`:
+  cancela el original y reserva el nuevo en la misma transacción; si la reserva
+  falla no cambia nada. **Regla:** el turno nuevo conserva el `precio` y la
+  `sena_monto` del original (no se recalculan con el precio actual), el servicio
+  y los datos del cliente; sin `profesionalId` sigue con el mismo profesional.
+  No evalúa reembolso: la seña pasa al turno nuevo.
+
+**Feriados y puentes (S9, S13).** Solo los feriados `nacional` cierran (salvo
+`atiende_feriados`). `puente` y `no_laborable` NO cierran: el negocio los cierra
+con un `bloqueo` explícito.
+
+**Errores de dominio.** Todos son `ReservaError` con `codigo` estable:
+`horario_ocupado` (`HorarioOcupadoError`), `horario_no_disponible`,
+`servicio_no_disponible`, `profesional_no_disponible` (inexistente, inactivo, de
+otro negocio o que no hace el servicio), `cliente_invalido`, `datos_invalidos`,
+`zona_horaria_invalida`, `turno_no_encontrado`, `turno_ya_cancelado`,
+`turno_no_cancelable`, `turno_pasado`. `23P01` (exclusion constraint) y `40P01`
+(deadlock entre inserciones solapadas concurrentes) se traducen a
+`HorarioOcupadoError`; nunca se filtra un SQLSTATE crudo. El deadlock (y, con
+"cualquiera", perder la carrera por un profesional) se reintenta hasta 5 veces
+en una transacción nueva.
+
+**Guards en la base (`0010_turnos_guards.sql`).** Un trigger `BEFORE INSERT OR
+UPDATE` en `turno` (SECURITY INVOKER, `search_path` fijado) hace que ni un bug
+de la app ni el staff con acceso directo como `turnia_app` puedan saltearse las
+reglas. Se eligió INVOKER porque todas las tablas tienen `FORCE ROW LEVEL
+SECURITY`: una función definer seguiría sujeta a las políticas y sumaría
+superficie de escalamiento; `turnia_app` ya lee `servicio`/`profesional`/
+`profesional_servicio` de su negocio. Violaciones: `23514` con `CONSTRAINT`:
+
+- INSERT: `turno_duracion_servicio` (`fin - inicio` = duración del servicio),
+  `turno_margen_servicio` (`ocupado_hasta = fin + margen`),
+  `turno_servicio_activo`, `turno_profesional_activo`,
+  `turno_profesional_servicio` (el profesional hace el servicio).
+- UPDATE: `turno_inmutable`: solo `estado` y `cancelado_at` pueden cambiar
+  (precio, seña, servicio, profesional, horario, cliente y negocio quedan
+  congelados). Reprogramar es cancelar + insertar.
+- `CHECK turno_sena_le_precio_check`: `sena_monto <= precio`.
+
+Como el trigger corre antes que el `WITH CHECK` de RLS, un INSERT de turno hacia
+otro negocio falla con `23514` (no `42501`); sigue rechazado. `precio` y
+`sena_monto` no se comparan con el servicio al insertar (son snapshots).
+
+Tests: `src/reservas.integration.test.ts`.
+
 ## Autenticación (Better Auth, T6)
 
 Better Auth (en `apps/web`) necesita leer `usuario` por email y gestionar sus

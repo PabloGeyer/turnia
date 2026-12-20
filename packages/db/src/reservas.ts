@@ -1,0 +1,713 @@
+import {
+  type Bloqueo,
+  calcularDisponibilidad,
+  calcularSena,
+  DisponibilidadError,
+  elegirProfesional,
+  type Franja,
+  type NegocioConfig,
+  type Profesional,
+  type SenaConfig,
+  type SenaOverride,
+  type Servicio,
+  type Slot,
+  senaReembolsable,
+  type TurnoOcupado,
+} from "@turnia/core";
+import { and, eq, gt, gte, inArray, isNull, lt, lte, or } from "drizzle-orm";
+import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+import * as schema from "./schema.js";
+import { assertUuid, withTenant } from "./tenant.js";
+
+type Db = NodePgDatabase<typeof schema>;
+
+/** Active tenant: the usuario (member) acting on a negocio. Every operation runs under RLS for it. */
+export interface TenantContext {
+  usuarioId: string;
+  negocioId: string;
+}
+
+export type Turno = typeof schema.turno.$inferSelect;
+
+// ---------------------------------------------------------------------------
+// Domain errors
+// ---------------------------------------------------------------------------
+
+export type ReservaCodigo =
+  /** Another booking already occupies the professional at that time (exclusion constraint / lost race). */
+  | "horario_ocupado"
+  /** The start time is not offered: outside the franjas, off the grid, feriado, bloqueo, anticipación. */
+  | "horario_no_disponible"
+  | "servicio_no_disponible"
+  | "profesional_no_disponible"
+  | "cliente_invalido"
+  | "datos_invalidos"
+  | "zona_horaria_invalida"
+  | "turno_no_encontrado"
+  | "turno_ya_cancelado"
+  | "turno_no_cancelable"
+  | "turno_pasado";
+
+/** Expected, recoverable failure of a reservation operation. `codigo` is stable; `message` is Spanish. */
+export class ReservaError extends Error {
+  constructor(
+    readonly codigo: ReservaCodigo,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ReservaError";
+  }
+}
+
+/**
+ * The horario is taken. Raised when the exclusion constraint rejects the insert
+ * (SQLSTATE 23P01), when two concurrent overlapping inserts deadlock (40P01, one
+ * of them is aborted as the victim) and when the recheck inside the transaction
+ * already sees another turno there. Raw 23P01/40P01 never reach the caller.
+ */
+export class HorarioOcupadoError extends ReservaError {
+  constructor(message = "El horario ya está ocupado") {
+    super("horario_ocupado", message);
+    this.name = "HorarioOcupadoError";
+  }
+}
+
+/** Internal: a HorarioOcupadoError that is worth retrying in a fresh transaction. */
+class ConflictoTransitorio extends HorarioOcupadoError {}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+const MIN_MS = 60_000;
+const DIA_MS = 86_400_000;
+const NOMBRE_CLIENTE_MAX = 100;
+const MAX_INTENTOS = 5;
+const ESTADOS_OCUPAN = ["reservado", "completado", "ausente"] as const;
+
+function sqlstateDe(error: unknown): string | undefined {
+  const e = error as { code?: unknown; cause?: { code?: unknown } } | null;
+  const code = e?.cause?.code ?? e?.code;
+  return typeof code === "string" ? code : undefined;
+}
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function validarInstante(valor: unknown, campo: string): Date {
+  if (!(valor instanceof Date) || Number.isNaN(valor.getTime())) {
+    throw new ReservaError("datos_invalidos", `${campo} debe ser un instante válido`);
+  }
+  return valor;
+}
+
+function validarFecha(valor: unknown, campo: string): string {
+  if (typeof valor !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(valor)) {
+    throw new ReservaError("datos_invalidos", `${campo} debe ser una fecha YYYY-MM-DD`);
+  }
+  return valor;
+}
+
+/** Trims and validates the client data of a turno (name and phone are free-form user input). */
+function validarCliente(cliente: { nombre: string; telefono: string }): {
+  nombre: string;
+  telefono: string;
+} {
+  const nombre = typeof cliente?.nombre === "string" ? cliente.nombre.trim() : "";
+  if (nombre.length === 0 || nombre.length > NOMBRE_CLIENTE_MAX || hasControlChars(nombre)) {
+    throw new ReservaError(
+      "cliente_invalido",
+      `El nombre del cliente es obligatorio (hasta ${NOMBRE_CLIENTE_MAX} caracteres, sin caracteres de control)`,
+    );
+  }
+  const telefono = typeof cliente?.telefono === "string" ? cliente.telefono.trim() : "";
+  const digitos = telefono.replace(/\D/g, "").length;
+  if (!/^\+?\d[\d ()-]{5,24}$/.test(telefono) || digitos < 8 || digitos > 15) {
+    throw new ReservaError(
+      "cliente_invalido",
+      "El teléfono del cliente debe tener entre 8 y 15 dígitos (puede incluir +, espacios, paréntesis y guiones)",
+    );
+  }
+  return { nombre, telefono };
+}
+
+function validarZona(zona: string): void {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: zona });
+  } catch {
+    throw new ReservaError(
+      "zona_horaria_invalida",
+      `La zona horaria del negocio no es válida: ${zona}`,
+    );
+  }
+}
+
+/** Local calendar date ("YYYY-MM-DD") of an instant in a validated IANA zone. */
+function fechaLocalDe(instante: Date, zona: string): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: zona,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(instante);
+}
+
+async function pausa(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ---------------------------------------------------------------------------
+// Loading the facts the engine needs (always inside the tenant transaction)
+// ---------------------------------------------------------------------------
+
+interface DatosDisponibilidad {
+  zona: string;
+  config: typeof schema.configTurnos.$inferSelect | undefined;
+  servicioRow: typeof schema.servicio.$inferSelect;
+  negocio: NegocioConfig;
+  servicio: Servicio;
+  profesionales: Profesional[];
+  bloqueos: Bloqueo[];
+  feriados: string[];
+  turnosOcupados: TurnoOcupado[];
+}
+
+/** `time` columns come back as "HH:MM:SS"; the engine wants "HH:MM". */
+const hhmm = (t: string): string => t.slice(0, 5);
+
+function aFranja(f: typeof schema.franjaHoraria.$inferSelect): Franja {
+  return {
+    dia: f.diaSemana as Franja["dia"],
+    desde: hhmm(f.desde),
+    hasta: hhmm(f.hasta),
+  };
+}
+
+async function cargarDatos(
+  tx: Db,
+  negocioId: string,
+  q: { servicioId: string; profesionalId: string | "cualquiera"; desde: string; hasta: string },
+): Promise<DatosDisponibilidad> {
+  const [config] = await tx
+    .select()
+    .from(schema.configTurnos)
+    .where(eq(schema.configTurnos.negocioId, negocioId));
+  const zona = config?.zonaHoraria ?? "America/Argentina/Buenos_Aires";
+  validarZona(zona);
+
+  const [servicioRow] = await tx
+    .select()
+    .from(schema.servicio)
+    .where(and(eq(schema.servicio.id, q.servicioId), eq(schema.servicio.negocioId, negocioId)));
+  if (!servicioRow?.activo) {
+    throw new ReservaError("servicio_no_disponible", "El servicio no existe o está inactivo");
+  }
+
+  // Active professionals who perform this servicio (S7).
+  const habilitados = await tx
+    .select({ id: schema.profesional.id })
+    .from(schema.profesional)
+    .innerJoin(
+      schema.profesionalServicio,
+      and(
+        eq(schema.profesionalServicio.profesionalId, schema.profesional.id),
+        eq(schema.profesionalServicio.negocioId, schema.profesional.negocioId),
+      ),
+    )
+    .where(
+      and(
+        eq(schema.profesional.negocioId, negocioId),
+        eq(schema.profesional.activo, true),
+        eq(schema.profesionalServicio.servicioId, q.servicioId),
+      ),
+    );
+  const ids = habilitados.map((p) => p.id);
+  if (q.profesionalId !== "cualquiera" && !ids.includes(q.profesionalId)) {
+    throw new ReservaError(
+      "profesional_no_disponible",
+      "El profesional no existe, está inactivo o no realiza este servicio",
+    );
+  }
+
+  const franjas = await tx
+    .select()
+    .from(schema.franjaHoraria)
+    .where(
+      and(
+        eq(schema.franjaHoraria.negocioId, negocioId),
+        ids.length > 0
+          ? or(
+              isNull(schema.franjaHoraria.profesionalId),
+              inArray(schema.franjaHoraria.profesionalId, ids),
+            )
+          : isNull(schema.franjaHoraria.profesionalId),
+      ),
+    );
+
+  // Instant window with a day of slack on both ends (zone offsets are < 1 day).
+  const desde = new Date(Date.parse(`${q.desde}T00:00:00Z`) - DIA_MS);
+  const hasta = new Date(Date.parse(`${q.hasta}T00:00:00Z`) + 2 * DIA_MS);
+
+  // Francos and vacaciones are bloqueos (of one professional or of the whole negocio).
+  const bloqueoRows = await tx
+    .select()
+    .from(schema.bloqueo)
+    .where(
+      and(
+        eq(schema.bloqueo.negocioId, negocioId),
+        gt(schema.bloqueo.fin, desde),
+        lt(schema.bloqueo.inicio, hasta),
+      ),
+    );
+
+  // Only 'nacional' feriados close the negocio (S9); 'puente' and 'no_laborable'
+  // stay open unless the negocio blocks them explicitly (S13).
+  const feriadoRows = await tx
+    .select({ fecha: schema.feriado.fecha })
+    .from(schema.feriado)
+    .where(
+      and(
+        eq(schema.feriado.tipo, "nacional"),
+        gte(schema.feriado.fecha, q.desde),
+        lte(schema.feriado.fecha, q.hasta),
+      ),
+    );
+
+  const turnoRows =
+    ids.length === 0
+      ? []
+      : await tx
+          .select({
+            profesionalId: schema.turno.profesionalId,
+            inicio: schema.turno.inicio,
+            ocupadoHasta: schema.turno.ocupadoHasta,
+          })
+          .from(schema.turno)
+          .where(
+            and(
+              eq(schema.turno.negocioId, negocioId),
+              inArray(schema.turno.profesionalId, ids),
+              inArray(schema.turno.estado, [...ESTADOS_OCUPAN]),
+              gt(schema.turno.ocupadoHasta, desde),
+              lt(schema.turno.inicio, hasta),
+            ),
+          );
+
+  const negocio: NegocioConfig = {
+    zonaHoraria: zona,
+    ...(config
+      ? {
+          anticipacionMinMin: config.anticipacionMinMinutos,
+          anticipacionMaxDias: config.anticipacionMaxDias,
+          atiendeFeriados: config.atiendeFeriados,
+        }
+      : {}),
+    franjas: franjas.filter((f) => f.profesionalId === null).map(aFranja),
+  };
+
+  const profesionales: Profesional[] = ids.map((id) => {
+    const propias = franjas.filter((f) => f.profesionalId === id).map(aFranja);
+    // Own franjas replace the negocio's; no own rows means "follow the negocio" (S5).
+    return propias.length > 0
+      ? { id, servicioIds: [q.servicioId], franjas: propias }
+      : { id, servicioIds: [q.servicioId] };
+  });
+
+  return {
+    zona,
+    config,
+    servicioRow,
+    negocio,
+    servicio: {
+      id: servicioRow.id,
+      duracionMin: servicioRow.duracionMin,
+      margenMin: servicioRow.margenMin,
+    },
+    profesionales,
+    bloqueos: bloqueoRows.map((b) => ({
+      ...(b.profesionalId ? { profesionalId: b.profesionalId } : {}),
+      inicio: b.inicio,
+      fin: b.fin,
+    })),
+    feriados: feriadoRows.map((f) => f.fecha),
+    turnosOcupados: turnoRows.map((t) => ({
+      profesionalId: t.profesionalId,
+      inicio: t.inicio,
+      fin: t.ocupadoHasta,
+    })),
+  };
+}
+
+function calcular(
+  datos: DatosDisponibilidad,
+  consulta: {
+    servicioId: string;
+    profesionalId: string | "cualquiera";
+    desde: string;
+    hasta: string;
+    ahora: Date;
+  },
+  conTurnos: boolean,
+): Slot[] {
+  try {
+    return calcularDisponibilidad({
+      negocio: datos.negocio,
+      servicios: [datos.servicio],
+      profesionales: datos.profesionales,
+      bloqueos: datos.bloqueos,
+      feriados: datos.feriados,
+      turnosOcupados: conTurnos ? datos.turnosOcupados : [],
+      consulta,
+    });
+  } catch (error) {
+    if (error instanceof DisponibilidadError) {
+      throw new ReservaError("datos_invalidos", error.message);
+    }
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// consultarDisponibilidad
+// ---------------------------------------------------------------------------
+
+export interface ConsultaDisponibilidad {
+  servicioId: string;
+  /** A professional id or "cualquiera" ("me da igual", S4). */
+  profesionalId: string | "cualquiera";
+  /** First local date of the negocio's zone, "YYYY-MM-DD", inclusive. */
+  desde: string;
+  /** Last local date, inclusive. */
+  hasta: string;
+  /** Current instant, injected. */
+  ahora: Date;
+}
+
+/**
+ * Free start times of a servicio (S2: the only times that can be booked), under
+ * the active tenant. Loads the negocio config, franjas (negocio + professional),
+ * bloqueos, feriados, the active professionals who perform the servicio and the
+ * occupied turnos, and runs the pure engine from `@turnia/core`.
+ */
+export async function consultarDisponibilidad(
+  db: Db,
+  ctx: TenantContext,
+  consulta: ConsultaDisponibilidad,
+): Promise<Slot[]> {
+  assertUuid(consulta.servicioId, "servicioId");
+  if (consulta.profesionalId !== "cualquiera") assertUuid(consulta.profesionalId, "profesionalId");
+  const desde = validarFecha(consulta.desde, "desde");
+  const hasta = validarFecha(consulta.hasta, "hasta");
+  const ahora = validarInstante(consulta.ahora, "ahora");
+  return withTenant(db, ctx, async (tx) => {
+    const datos = await cargarDatos(tx, ctx.negocioId, {
+      servicioId: consulta.servicioId,
+      profesionalId: consulta.profesionalId,
+      desde,
+      hasta,
+    });
+    return calcular(datos, { ...consulta, desde, hasta, ahora }, true);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// reservarTurno
+// ---------------------------------------------------------------------------
+
+export interface NuevaReserva {
+  servicioId: string;
+  /** A professional id or "cualquiera" (S4). */
+  profesionalId: string | "cualquiera";
+  inicio: Date;
+  cliente: { nombre: string; telefono: string };
+  ahora: Date;
+}
+
+function senaDe(config: DatosDisponibilidad["config"]): SenaConfig {
+  if (!config || config.senaTipo === "ninguna") return { tipo: "ninguna" };
+  const valor = config.senaValor ?? 0;
+  return config.senaTipo === "fija"
+    ? { tipo: "fija", monto: valor }
+    : { tipo: "porcentaje", porcentaje: valor };
+}
+
+function senaOverrideDe(s: typeof schema.servicio.$inferSelect): SenaOverride {
+  switch (s.senaTipo) {
+    case "heredar":
+      return "heredar";
+    case "ninguna":
+      return { tipo: "ninguna" };
+    case "fija":
+      return { tipo: "fija", monto: s.senaValor ?? 0 };
+    case "porcentaje":
+      return { tipo: "porcentaje", porcentaje: s.senaValor ?? 0 };
+  }
+}
+
+/**
+ * Books inside an open tenant transaction. Recomputes availability for the exact
+ * start (S2), picks the professional for "cualquiera" (S4), computes
+ * fin = inicio + duración and ocupado_hasta = fin + margen (S11) and snapshots
+ * precio and seña (S10) unless `snapshot` is given (reprogramar keeps the original).
+ */
+async function reservarEnTx(
+  tx: Db,
+  ctx: TenantContext,
+  input: NuevaReserva,
+  snapshot?: { precio: number; senaMonto: number },
+): Promise<Turno> {
+  const inicio = validarInstante(input.inicio, "inicio");
+  const ahora = validarInstante(input.ahora, "ahora");
+  const cliente = validarCliente(input.cliente);
+
+  // The zone is needed to know which local date to load; read it first.
+  const [config] = await tx
+    .select({ zonaHoraria: schema.configTurnos.zonaHoraria })
+    .from(schema.configTurnos)
+    .where(eq(schema.configTurnos.negocioId, ctx.negocioId));
+  const zonaPrevia = config?.zonaHoraria ?? "America/Argentina/Buenos_Aires";
+  validarZona(zonaPrevia);
+  const fecha = fechaLocalDe(inicio, zonaPrevia);
+
+  const datos = await cargarDatos(tx, ctx.negocioId, {
+    servicioId: input.servicioId,
+    profesionalId: input.profesionalId,
+    desde: fecha,
+    hasta: fecha,
+  });
+  const consulta = {
+    servicioId: input.servicioId,
+    profesionalId: input.profesionalId,
+    desde: fecha,
+    hasta: fecha,
+    ahora,
+  };
+  const objetivo = inicio.getTime();
+  const slot = calcular(datos, consulta, true).find((s) => s.inicio.getTime() === objetivo);
+  if (!slot) {
+    // Offered by the rules but taken by another turno → occupied; otherwise it is not offered at all.
+    const sinTurnos = calcular(datos, consulta, false).some((s) => s.inicio.getTime() === objetivo);
+    if (sinTurnos) throw new HorarioOcupadoError();
+    throw new ReservaError(
+      "horario_no_disponible",
+      "El horario no está disponible para este servicio",
+    );
+  }
+
+  const profesionalId =
+    input.profesionalId === "cualquiera"
+      ? elegirProfesional(slot, datos.turnosOcupados, datos.zona)
+      : input.profesionalId;
+
+  const { servicioRow } = datos;
+  const fin = slot.fin;
+  const ocupadoHasta = new Date(fin.getTime() + servicioRow.margenMin * MIN_MS);
+  const precio = snapshot?.precio ?? servicioRow.precio;
+  const senaMonto =
+    snapshot?.senaMonto ?? calcularSena(precio, senaDe(datos.config), senaOverrideDe(servicioRow));
+
+  try {
+    // A savepoint keeps the outer transaction usable if the constraint rejects the insert.
+    const [fila] = await tx.transaction((sp) =>
+      sp
+        .insert(schema.turno)
+        .values({
+          negocioId: ctx.negocioId,
+          profesionalId,
+          servicioId: input.servicioId,
+          clienteNombre: cliente.nombre,
+          clienteTelefono: cliente.telefono,
+          inicio,
+          fin,
+          ocupadoHasta,
+          estado: "reservado",
+          precio,
+          senaMonto,
+        })
+        .returning(),
+    );
+    if (!fila) throw new Error("el insert del turno no devolvió la fila");
+    return fila;
+  } catch (error) {
+    const code = sqlstateDe(error);
+    if (code === "23P01" || code === "40P01") {
+      // With "cualquiera" a lost race may still leave another professional free:
+      // a fresh transaction recomputes and tries the next one.
+      if (code === "40P01" || input.profesionalId === "cualquiera") {
+        throw new ConflictoTransitorio();
+      }
+      throw new HorarioOcupadoError();
+    }
+    throw error;
+  }
+}
+
+/**
+ * Runs a reservation transaction, retrying (bounded) when a concurrent insert
+ * made us the deadlock victim (40P01) or, for "cualquiera", lost the race for
+ * one professional while another may still be free. When retries run out the
+ * caller still gets a `HorarioOcupadoError`, never a raw SQLSTATE.
+ */
+async function conReintentos<T>(
+  db: Db,
+  ctx: TenantContext,
+  fn: (tx: Db) => Promise<T>,
+): Promise<T> {
+  for (let intento = 1; ; intento++) {
+    try {
+      return await withTenant(db, ctx, fn);
+    } catch (error) {
+      const transitorio = error instanceof ConflictoTransitorio || sqlstateDe(error) === "40P01";
+      if (!transitorio) throw error;
+      if (intento >= MAX_INTENTOS) throw new HorarioOcupadoError();
+      await pausa(5 + Math.floor(Math.random() * 20) * intento);
+    }
+  }
+}
+
+/**
+ * Books a turno in ONE transaction (S1, S2): recomputes availability for that
+ * exact start, so only free slots can be booked; assigns the professional for
+ * "cualquiera" with `elegirProfesional` (S4); stores `fin = inicio + duración`,
+ * `ocupado_hasta = fin + margen` (S11) and the snapshot of `precio` and
+ * `sena_monto` (S10). The exclusion constraint is the last line of defence
+ * against a race and is translated to `HorarioOcupadoError`.
+ */
+export async function reservarTurno(
+  db: Db,
+  ctx: TenantContext,
+  input: NuevaReserva,
+): Promise<Turno> {
+  assertUuid(input.servicioId, "servicioId");
+  if (input.profesionalId !== "cualquiera") assertUuid(input.profesionalId, "profesionalId");
+  return conReintentos(db, ctx, (tx) => reservarEnTx(tx, ctx, input));
+}
+
+// ---------------------------------------------------------------------------
+// cancelarTurno / reprogramarTurno
+// ---------------------------------------------------------------------------
+
+/** Locks and returns a still-active, not yet started turno of the active tenant. */
+async function turnoCancelable(tx: Db, ctx: TenantContext, turnoId: string, ahora: Date) {
+  const [turno] = await tx
+    .select()
+    .from(schema.turno)
+    .where(and(eq(schema.turno.id, turnoId), eq(schema.turno.negocioId, ctx.negocioId)))
+    .for("update");
+  if (!turno) throw new ReservaError("turno_no_encontrado", "El turno no existe");
+  if (turno.estado === "cancelado") {
+    throw new ReservaError("turno_ya_cancelado", "El turno ya está cancelado");
+  }
+  if (turno.estado !== "reservado") {
+    throw new ReservaError("turno_no_cancelable", `El turno está ${turno.estado}`);
+  }
+  if (turno.inicio.getTime() <= ahora.getTime()) {
+    throw new ReservaError("turno_pasado", "El turno ya empezó o pasó");
+  }
+  return turno;
+}
+
+async function marcarCancelado(tx: Db, turno: Turno, ahora: Date): Promise<Turno> {
+  const [fila] = await tx
+    .update(schema.turno)
+    .set({ estado: "cancelado", canceladoAt: ahora })
+    .where(and(eq(schema.turno.id, turno.id), eq(schema.turno.estado, "reservado")))
+    .returning();
+  if (!fila) throw new ReservaError("turno_ya_cancelado", "El turno ya está cancelado");
+  return fila;
+}
+
+export interface CancelacionTurno {
+  turno: Turno;
+  /** Whether the seña is refundable: cancelled at least `reembolsable_hasta_horas` before the start (S10). */
+  reembolsable: boolean;
+  /** Pesos to refund: the snapshotted seña when refundable, otherwise 0. */
+  reembolso: number;
+}
+
+/**
+ * Cancels a reservado turno that has not started: `estado = 'cancelado'`,
+ * `cancelado_at = ahora`, which frees the horario (the exclusion constraint only
+ * covers active turnos). Reports whether the seña is refundable according to the
+ * negocio's `reembolsable_hasta_horas` (exactly N hours before counts).
+ */
+export async function cancelarTurno(
+  db: Db,
+  ctx: TenantContext,
+  input: { turnoId: string; ahora: Date },
+): Promise<CancelacionTurno> {
+  assertUuid(input.turnoId, "turnoId");
+  const ahora = validarInstante(input.ahora, "ahora");
+  return withTenant(db, ctx, async (tx) => {
+    const actual = await turnoCancelable(tx, ctx, input.turnoId, ahora);
+    const [config] = await tx
+      .select({ horas: schema.configTurnos.senaReembolsableHastaHoras })
+      .from(schema.configTurnos)
+      .where(eq(schema.configTurnos.negocioId, ctx.negocioId));
+    const turno = await marcarCancelado(tx, actual, ahora);
+    const reembolsable = senaReembolsable({
+      inicioTurno: actual.inicio.getTime(),
+      canceladoEn: ahora.getTime(),
+      ...(config ? { reembolsableHastaHoras: config.horas } : {}),
+    });
+    return { turno, reembolsable, reembolso: reembolsable ? turno.senaMonto : 0 };
+  });
+}
+
+export interface ReprogramacionTurno {
+  /** The original turno, now cancelado. */
+  anterior: Turno;
+  /** The new reservado turno. */
+  nuevo: Turno;
+}
+
+/**
+ * Reschedules atomically: cancels the original and books the new time in the
+ * same transaction, so if the booking fails (occupied, not available…) nothing
+ * changes and the original stays intact. The new turno keeps the SNAPSHOT of
+ * `precio` and `sena_monto` of the original (the client agreed to that price;
+ * a later price change of the servicio does not apply), the same servicio and
+ * the same client data. The professional stays the same unless `profesionalId`
+ * (an id or "cualquiera") is given. The original is cancelled first so the new
+ * time may overlap its own old horario. This cancellation does not evaluate a
+ * refund: the seña carries over to the new turno.
+ */
+export async function reprogramarTurno(
+  db: Db,
+  ctx: TenantContext,
+  input: {
+    turnoId: string;
+    nuevoInicio: Date;
+    profesionalId?: string | "cualquiera";
+    ahora: Date;
+  },
+): Promise<ReprogramacionTurno> {
+  assertUuid(input.turnoId, "turnoId");
+  if (input.profesionalId !== undefined && input.profesionalId !== "cualquiera") {
+    assertUuid(input.profesionalId, "profesionalId");
+  }
+  const ahora = validarInstante(input.ahora, "ahora");
+  const nuevoInicio = validarInstante(input.nuevoInicio, "nuevoInicio");
+  return conReintentos(db, ctx, async (tx) => {
+    const actual = await turnoCancelable(tx, ctx, input.turnoId, ahora);
+    const anterior = await marcarCancelado(tx, actual, ahora);
+    const nuevo = await reservarEnTx(
+      tx,
+      ctx,
+      {
+        servicioId: actual.servicioId,
+        profesionalId: input.profesionalId ?? actual.profesionalId,
+        inicio: nuevoInicio,
+        cliente: { nombre: actual.clienteNombre, telefono: actual.clienteTelefono },
+        ahora,
+      },
+      { precio: actual.precio, senaMonto: actual.senaMonto },
+    );
+    return { anterior, nuevo };
+  });
+}

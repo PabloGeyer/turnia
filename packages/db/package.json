@@ -21,6 +21,7 @@
     "db:migrate": "tsx src/migrate.ts"
   },
   "dependencies": {
+    "@turnia/core": "workspace:*",
     "drizzle-orm": "catalog:",
     "pg": "catalog:"
   },
