@@ -60,6 +60,8 @@ interface Tenant {
   profesionalId: string;
   profesional2Id: string;
   servicioId: string;
+  /** Servicios que realizan ambos profesionales, por "duración/margen" en minutos. */
+  servicios: Record<string, string>;
 }
 
 async function q(text: string, params: unknown[] = []): Promise<Record<string, unknown>[]> {
@@ -93,7 +95,31 @@ async function crearTenant(): Promise<Tenant> {
     "insert into servicio (id, negocio_id, nombre, duracion_min, precio) values ($1, $2, 'Corte', 30, 7000)",
     [servicioId, negocioId],
   );
-  return { negocioId, owner, staff, profesionalId, profesional2Id, servicioId };
+  // La base ata fin/ocupado_hasta a la duración y el margen del servicio y exige
+  // que el profesional lo realice (0010): los turnos se siembran con servicios
+  // reales de cada duración/margen.
+  const servicioMargenId = randomUUID();
+  await q(
+    "insert into servicio (id, negocio_id, nombre, duracion_min, precio, margen_min) values ($1, $2, 'Color', 60, 7000, 10)",
+    [servicioMargenId, negocioId],
+  );
+  for (const profId of [profesionalId, profesional2Id]) {
+    for (const sId of [servicioId, servicioMargenId]) {
+      await q(
+        "insert into profesional_servicio (negocio_id, profesional_id, servicio_id) values ($1, $2, $3) on conflict do nothing",
+        [negocioId, profId, sId],
+      );
+    }
+  }
+  return {
+    negocioId,
+    owner,
+    staff,
+    profesionalId,
+    profesional2Id,
+    servicioId,
+    servicios: { "30/0": servicioId, "60/10": servicioMargenId },
+  };
 }
 
 interface TurnoOpts {
@@ -116,7 +142,7 @@ function turnoParams(t: Tenant, o: TurnoOpts): unknown[] {
   return [
     t.negocioId,
     o.profesionalId ?? t.profesionalId,
-    t.servicioId,
+    t.servicios[`${o.duracion ?? 30}/${o.margen ?? 0}`] ?? t.servicioId,
     at(o.inicio),
     o.duracion ?? 30,
     o.margen ?? 0,
@@ -181,10 +207,6 @@ const TENANT_TABLES = [
 /** Rows of every tenant table for a negocio, seeded through the admin connection. */
 async function sembrarTodo(t: Tenant): Promise<void> {
   await q("insert into config_turnos (negocio_id) values ($1)", [t.negocioId]);
-  await q(
-    "insert into profesional_servicio (negocio_id, profesional_id, servicio_id) values ($1, $2, $3)",
-    [t.negocioId, t.profesionalId, t.servicioId],
-  );
   await q(
     "insert into franja_horaria (negocio_id, profesional_id, dia_semana, desde, hasta) values ($1, $2, 1, '10:00', '13:00')",
     [t.negocioId, t.profesionalId],
@@ -267,12 +289,15 @@ describe("RLS: aislamiento entre negocios", () => {
             values (${b.negocioId}, ${b.profesionalId}, ${b.servicioId}, 'C', '1', ${at(0)}, ${at(30)}, ${at(30)}, 'reservado', 1, 0)`,
       ],
     ];
+    // turno: el trigger de 0010 corre antes que el WITH CHECK de RLS y, sin ver el
+    // servicio/profesional del otro negocio, rechaza con 23514 (también cerrado).
+    const esperado = (tabla: string): string => (tabla === "turno" ? "23514" : "42501");
     for (const [tabla, stmt] of inserts) {
       // Active tenant is A, row says B.
       expect(
         await sqlstate(withTenant(appDb, asOwner(a), (tx) => tx.execute(stmt))),
         `${tabla} (contexto A)`,
-      ).toBe("42501");
+      ).toBe(esperado(tabla));
       // Active tenant is B but the usuario is not a member of B.
       expect(
         await sqlstate(
@@ -281,9 +306,9 @@ describe("RLS: aislamiento entre negocios", () => {
           ),
         ),
         `${tabla} (no miembro)`,
-      ).toBe("42501");
+      ).toBe(esperado(tabla));
     }
-    expect(await q("select 1 from servicio where negocio_id = $1", [b.negocioId])).toHaveLength(1);
+    expect(await q("select 1 from servicio where negocio_id = $1", [b.negocioId])).toHaveLength(2);
     expect(await q("select 1 from turno where negocio_id = $1", [b.negocioId])).toHaveLength(0);
   });
 
@@ -330,39 +355,40 @@ describe("RLS: aislamiento entre negocios", () => {
       await sqlstate(
         withTenant(appDb, asStaff(a), (tx) => tx.execute(intento(b.profesionalId, a.servicioId))),
       ),
-    ).toBe("23503");
+    ).toBe("23514"); // el trigger de 0010 corre antes que la FK
     expect(
       await sqlstate(
         withTenant(appDb, asStaff(a), (tx) => tx.execute(intento(a.profesionalId, b.servicioId))),
       ),
-    ).toBe("23503");
-    // …and even as the table owner/superuser: the composite FKs hold regardless of RLS.
-    expect(
-      await sqlstate(
-        adminDbPool.query(INSERT_TURNO, [
-          a.negocioId,
-          b.profesionalId,
-          a.servicioId,
-          at(0),
-          30,
-          0,
-          "reservado",
-        ]),
-      ),
-    ).toBe("23503");
-    expect(
-      await sqlstate(
-        adminDbPool.query(INSERT_TURNO, [
-          a.negocioId,
-          a.profesionalId,
-          b.servicioId,
-          at(0),
-          30,
-          0,
-          "reservado",
-        ]),
-      ),
-    ).toBe("23503");
+    ).toBe("23514");
+    // …and even as the table owner/superuser (trigger disabled in a rolled-back
+    // transaction to reach the FK): the composite FKs hold regardless of RLS.
+    for (const [profesionalId, servicioId] of [
+      [b.profesionalId, a.servicioId],
+      [a.profesionalId, b.servicioId],
+    ] as const) {
+      const c = await adminDbPool.connect();
+      try {
+        await c.query("begin");
+        await c.query("alter table turno disable trigger turno_validar");
+        expect(
+          await sqlstate(
+            c.query(INSERT_TURNO, [
+              a.negocioId,
+              profesionalId,
+              servicioId,
+              at(0),
+              30,
+              0,
+              "reservado",
+            ]),
+          ),
+        ).toBe("23503");
+      } finally {
+        await c.query("rollback");
+        c.release();
+      }
+    }
     // profesional_servicio and franja_horaria obey the same rule.
     expect(
       await sqlstate(
@@ -441,7 +467,9 @@ describe("RLS: owner configura, staff reserva", () => {
         sql`insert into profesional (negocio_id, nombre) values (${a.negocioId}, 'Nuevo')`,
       );
       await tx.execute(
-        sql`insert into profesional_servicio (negocio_id, profesional_id, servicio_id) values (${a.negocioId}, ${a.profesionalId}, ${a.servicioId})`,
+        sql`insert into profesional_servicio (negocio_id, profesional_id, servicio_id)
+            select ${a.negocioId}, ${a.profesionalId}, id from servicio
+            where negocio_id = ${a.negocioId} and nombre = 'Tintura'`,
       );
       await tx.execute(
         sql`insert into franja_horaria (negocio_id, dia_semana, desde, hasta) values (${a.negocioId}, 1, '10:00', '13:00')`,
@@ -565,7 +593,7 @@ describe("RLS: owner configura, staff reserva", () => {
           ),
         ),
       ),
-    ).toBe("42501");
+    ).toBe("23514"); // sin membresía no ve el servicio: el trigger de 0010 rechaza antes que RLS
   });
 });
 
@@ -644,7 +672,7 @@ describe("exclusion constraint: doble reserva", () => {
     expect(await q("select 1 from turno where negocio_id = $1", [t.negocioId])).toHaveLength(2);
   });
 
-  it("un turno cancelado libera el horario, y reactivarlo en uso falla", async () => {
+  it("un turno cancelado libera el horario y no se puede reactivar (0010: cancelado es final)", async () => {
     const t = await crearTenant();
     const id = await turnoAdmin(t, { inicio: 0 });
     await q("update turno set estado = 'cancelado', cancelado_at = now() where id = $1", [id]);
@@ -655,7 +683,7 @@ describe("exclusion constraint: doble reserva", () => {
       await sqlstate(
         adminDbPool.query("update turno set estado = 'reservado' where id = $1", [id]),
       ),
-    ).toBe("23P01");
+    ).toBe("23514");
     expect((await q("select estado from turno where id = $1", [id]))[0]?.estado).toBe("cancelado");
   });
 
@@ -683,7 +711,7 @@ describe("exclusion constraint: doble reserva", () => {
     await turnoAdmin(t, { inicio: 70 }); // justo al terminar el margen
   });
 
-  it("un cambio de horario que solapa también se rechaza (reprogramar)", async () => {
+  it("un cambio de horario por UPDATE ya no es posible: reprogramar es cancelar + insertar (0010)", async () => {
     const t = await crearTenant();
     await turnoAdmin(t, { inicio: 0 });
     const id = await turnoAdmin(t, { inicio: 60 });
@@ -694,7 +722,7 @@ describe("exclusion constraint: doble reserva", () => {
           [id],
         ),
       ),
-    ).toBe("23P01");
+    ).toBe("23514");
   });
 
   it("CHECKs de turno: fin > inicio, ocupado_hasta >= fin, estado válido, montos no negativos", async () => {
