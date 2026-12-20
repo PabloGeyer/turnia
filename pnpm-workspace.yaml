@@ -29,6 +29,7 @@ catalog:
   turbo: 2.11.14
   typescript: 7.0.2
   vitest: 5.1.2
+  zod: 4.6.7
 
 allowBuilds:
   # Optional native msgpack addon pulled by bullmq; the pure-JS fallback is enough.
