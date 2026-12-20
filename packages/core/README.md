@@ -85,6 +85,12 @@ diffConfig(configVacia(), propuesta); // [{ grupo, tipo, entidad, clave, campo?,
 - **Bloqueos:** `desde`/`hasta` como fecha local (`2026-12-24`, día completo, inclusive) o fecha y
   hora (`2026-12-24T14:00`), `profesional?` (clave; ausente = todo el negocio), `motivo`.
 
+**Límites** (todos con mensaje en español; superarlos es un error de validación, nunca llega a la base):
+`precio` y seña `fija` ≤ 10.000.000; `duracionMin` ≤ 1440; `margenMin` ≤ 240;
+`anticipacion.minMinutos` ≤ 10080 y `maxDias` ≤ 365; `reembolsableHastaHoras` ≤ 720; `nombre` y `clave`
+≤ 80 caracteres; `motivo` ≤ 200; sin caracteres de control (NUL, saltos de línea, tabulaciones) en
+`nombre` ni `motivo`; hasta 100 servicios, 50 profesionales y 500 bloqueos.
+
 Refinamientos entre campos: claves únicas, profesionales y bloqueos que apuntan a claves
 existentes, franjas sin superposición. Los campos desconocidos se rechazan.
 

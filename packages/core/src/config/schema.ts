@@ -28,7 +28,26 @@ const horaFin = z
   .string({ error: MSG_HORA })
   .refine((v) => HORA_RE.test(v) || v === "24:00", MSG_HORA);
 
-const clave = z.string({ error: MSG_SLUG }).regex(/^[a-z0-9]+(-[a-z0-9]+)*$/, MSG_SLUG);
+const MSG_CLAVE_LARGA = "La clave no puede superar los 80 caracteres";
+const MSG_NOMBRE_LARGO = "El nombre no puede superar los 80 caracteres";
+const MSG_CONTROL = "El texto no puede tener caracteres de control";
+
+const clave = z
+  .string({ error: MSG_SLUG })
+  .regex(/^[a-z0-9]+(-[a-z0-9]+)*$/, MSG_SLUG)
+  .max(80, MSG_CLAVE_LARGA);
+
+/** Sin caracteres de control (incluye NUL, saltos de línea y tabulaciones). */
+function sinControl(v: string): boolean {
+  for (let i = 0; i < v.length; i++) {
+    const code = v.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  return true;
+}
+
+/** Tope en pesos de precios y señas fijas. */
+const MAX_PESOS = 10_000_000;
 
 function entero(msg: string, min: number) {
   return z.number({ error: msg }).int(msg).min(min, msg);
@@ -88,6 +107,7 @@ function validarValorSena(
   const problema = (message: string) => ctx.addIssue({ code: "custom", message, path: ["valor"] });
   if (tipo === "fija") {
     if (!entero || (valor as number) <= 0) problema("La seña fija necesita un monto mayor a 0");
+    else if ((valor as number) > MAX_PESOS) problema("La seña fija no puede superar $10.000.000");
   } else if (tipo === "porcentaje") {
     if (!entero || (valor as number) < 1 || (valor as number) > 100) {
       problema("La seña en porcentaje debe estar entre 1 y 100");
@@ -109,7 +129,9 @@ export const SenaNegocioSchema = z
       reembolsableHastaHoras: entero(
         "Las horas de reembolso deben ser un número entero mayor o igual a 0",
         0,
-      ).default(24),
+      )
+        .max(720, "Las horas de reembolso no pueden superar las 720")
+        .default(24),
     },
     { error: errorObjeto },
   )
@@ -132,17 +154,22 @@ export const ServicioSchema = z.strictObject(
     nombre: z
       .string({ error: "El servicio necesita un nombre" })
       .trim()
-      .min(1, "El servicio necesita un nombre"),
+      .min(1, "El servicio necesita un nombre")
+      .max(80, MSG_NOMBRE_LARGO)
+      .refine(sinControl, MSG_CONTROL),
     duracionMin: z
       .number({ error: MSG_DURACION() })
       .int(MSG_DURACION())
       .positive(MSG_DURACION())
+      .max(1440, "La duración no puede superar los 1440 minutos (24 h)")
       .refine((n) => n % 5 === 0, MSG_DURACION()),
-    precio: entero("El precio debe ser un número entero de pesos, mayor o igual a 0", 0),
-    margenMin: entero(
-      "El margen debe ser un número entero de minutos, mayor o igual a 0",
-      0,
-    ).default(0),
+    precio: entero("El precio debe ser un número entero de pesos, mayor o igual a 0", 0).max(
+      MAX_PESOS,
+      "El precio no puede superar $10.000.000",
+    ),
+    margenMin: entero("El margen debe ser un número entero de minutos, mayor o igual a 0", 0)
+      .max(240, "El margen no puede superar los 240 minutos")
+      .default(0),
     sena: SenaServicioSchema.default({ tipo: "heredar" }),
     activo: z.boolean().default(true),
   },
@@ -164,7 +191,9 @@ export const ProfesionalSchema = z.strictObject(
     nombre: z
       .string({ error: "El profesional necesita un nombre" })
       .trim()
-      .min(1, "El profesional necesita un nombre"),
+      .min(1, "El profesional necesita un nombre")
+      .max(80, MSG_NOMBRE_LARGO)
+      .refine(sinControl, MSG_CONTROL),
     servicios: z.array(clave),
     /** Si está presente (aunque vacío), reemplaza a los horarios del negocio. */
     horarios: HorariosSchema.optional(),
@@ -193,7 +222,12 @@ export const BloqueoSchema = z
       hasta: fecha,
       /** Clave de un profesional; ausente = todo el negocio. */
       profesional: clave.optional(),
-      motivo: z.string().trim().default(""),
+      motivo: z
+        .string()
+        .trim()
+        .max(200, "El motivo no puede superar los 200 caracteres")
+        .refine(sinControl, MSG_CONTROL)
+        .default(""),
     },
     { error: errorObjeto },
   )
@@ -296,20 +330,22 @@ export const ConfigNegocioSchema = z
           minMinutos: entero(
             "La anticipación mínima debe ser un número entero de minutos, mayor o igual a 0",
             0,
-          ),
+          ).max(10_080, "La anticipación mínima no puede superar los 10080 minutos (7 días)"),
           maxDias: entero(
             "La anticipación máxima debe ser un número entero de días, mayor o igual a 0",
             0,
-          ),
+          ).max(365, "La anticipación máxima no puede superar los 365 días"),
         },
         { error: errorObjeto },
       ),
       atiendeFeriados: z.boolean({ error: "«atiendeFeriados» debe ser verdadero o falso" }),
       sena: SenaNegocioSchema,
-      servicios: z.array(ServicioSchema),
-      profesionales: z.array(ProfesionalSchema),
+      servicios: z.array(ServicioSchema).max(100, "Se pueden configurar hasta 100 servicios"),
+      profesionales: z
+        .array(ProfesionalSchema)
+        .max(50, "Se pueden configurar hasta 50 profesionales"),
       horarios: HorariosSchema,
-      bloqueos: z.array(BloqueoSchema),
+      bloqueos: z.array(BloqueoSchema).max(500, "Se pueden configurar hasta 500 bloqueos"),
     },
     { error: errorObjeto },
   )

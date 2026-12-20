@@ -758,6 +758,113 @@ describe("atomicidad", () => {
   });
 });
 
+describe("límites de la propuesta", () => {
+  it("un desborde numérico, un texto enorme o con NUL es propuesta_invalida y no cambia nada", async () => {
+    const t = await crearTenant();
+    const { version } = await leerConfig(appDb, asOwner(t));
+    const antes = await foto(t.negocioId);
+    const edits: [string, (c: ConfigNegocio) => void, string][] = [
+      [
+        "precio",
+        (c) => {
+          (c.servicios[0] as { precio: number }).precio = 2 ** 40;
+        },
+        "El precio no puede superar $10.000.000",
+      ],
+      [
+        "duración",
+        (c) => {
+          (c.servicios[0] as { duracionMin: number }).duracionMin = 2 ** 31;
+        },
+        "La duración no puede superar los 1440 minutos (24 h)",
+      ],
+      [
+        "margen",
+        (c) => {
+          (c.servicios[0] as { margenMin: number }).margenMin = 100_000;
+        },
+        "El margen no puede superar los 240 minutos",
+      ],
+      [
+        "seña",
+        (c) => {
+          c.sena = { tipo: "fija", valor: 2 ** 40, reembolsableHastaHoras: 24 };
+        },
+        "La seña fija no puede superar $10.000.000",
+      ],
+      [
+        "anticipación",
+        (c) => {
+          c.anticipacion.minMinutos = 2 ** 40;
+        },
+        "La anticipación mínima no puede superar los 10080 minutos (7 días)",
+      ],
+      [
+        "días",
+        (c) => {
+          c.anticipacion.maxDias = 2 ** 31;
+        },
+        "La anticipación máxima no puede superar los 365 días",
+      ],
+      [
+        "reembolso",
+        (c) => {
+          c.sena.reembolsableHastaHoras = 2 ** 31;
+        },
+        "Las horas de reembolso no pueden superar las 720",
+      ],
+      [
+        "nombre enorme",
+        (c) => {
+          (c.servicios[0] as { nombre: string }).nombre = "x".repeat(100_000);
+        },
+        "El nombre no puede superar los 80 caracteres",
+      ],
+      [
+        "nombre con NUL",
+        (c) => {
+          (c.servicios[0] as { nombre: string }).nombre = "a\u0000b";
+        },
+        "El texto no puede tener caracteres de control",
+      ],
+      [
+        "motivo enorme",
+        (c) => {
+          c.bloqueos = [{ desde: "2030-02-01", hasta: "2030-02-01", motivo: "m".repeat(5000) }];
+        },
+        "El motivo no puede superar los 200 caracteres",
+      ],
+    ];
+    for (const [nombre, edit, mensaje] of edits) {
+      const c = ejemplo();
+      edit(c);
+      const e = await rechazo(
+        aplicarConfig(appDb, asOwner(t), { propuesta: c, versionEsperada: version }),
+      );
+      expect(e, nombre).toBeInstanceOf(ConfigError);
+      expect((e as ConfigError).codigo, nombre).toBe("propuesta_invalida");
+      expect((e as ConfigError).mensajes.join("\n"), nombre).toContain(mensaje);
+      expect((e as ConfigError).message, nombre).not.toMatch(/insert|select|violates|SQLSTATE/i);
+    }
+    expect(await foto(t.negocioId)).toBe(antes);
+  });
+
+  it("los valores máximos se aplican y se leen de vuelta", async () => {
+    const t = await crearTenant();
+    const { version } = await leerConfig(appDb, asOwner(t));
+    const c = ejemplo();
+    const s = c.servicios[0] as ConfigNegocio["servicios"][number];
+    s.precio = 10_000_000;
+    s.duracionMin = 1440;
+    s.margenMin = 240;
+    s.nombre = "ñ".repeat(80);
+    c.sena = { tipo: "fija", valor: 10_000_000, reembolsableHastaHoras: 720 };
+    c.anticipacion = { minMinutos: 10_080, maxDias: 365 };
+    await aplicarConfig(appDb, asOwner(t), { propuesta: c, versionEsperada: version });
+    expect((await leerConfig(appDb, asOwner(t))).config).toEqual(canonicalizarConfig(c));
+  });
+});
+
 describe("errores de la base", () => {
   it("traducirErrorConfig no filtra SQL ni SQLSTATE crudos", () => {
     const crudo = Object.assign(new Error('Failed query: insert into servicio ... params: "Ana"'), {
