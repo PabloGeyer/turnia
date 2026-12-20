@@ -11,8 +11,14 @@
 -- Running as the caller is enough: turnia_app reads servicio/profesional/
 -- profesional_servicio of the ACTIVE tenant, which is the only negocio a turno
 -- may belong to (turno RLS + composite FKs). If the active tenant cannot see the
--- servicio, the insert fails closed. search_path is pinned so object names
--- cannot be hijacked by a schema earlier in the caller's search_path.
+-- servicio, the insert fails closed.
+--
+-- Name resolution is hardened against a caller who creates TEMP tables named
+-- like ours (PostgreSQL searches pg_temp FIRST unless it is listed explicitly):
+-- every table is schema-qualified (public.servicio, ...) and search_path is
+-- pinned to pg_catalog, public, pg_temp, with pg_temp LAST so temporary objects
+-- can never shadow functions or operators either. Qualification alone makes the
+-- tables immune; the search_path covers the rest of the body.
 --
 -- All violations raise check_violation (23514) with a named constraint:
 --   turno_duracion_servicio   fin - inicio <> servicio.duracion_min
@@ -21,6 +27,8 @@
 --   turno_profesional_activo  profesional inactive or not visible (on INSERT)
 --   turno_profesional_servicio  profesional does not perform the servicio (INSERT)
 --   turno_inmutable           UPDATE of anything but estado / cancelado_at
+--   turno_estado_transicion   estado changes other than reservado -> cancelado
+--                             (cancelado_at required) / completado / ausente
 --
 -- precio / sena_monto are snapshots (the servicio price may change later, and a
 -- reprogrammed turno keeps the original ones), so they are NOT compared to the
@@ -30,10 +38,10 @@
 CREATE OR REPLACE FUNCTION turno_validar()
 RETURNS trigger
 LANGUAGE plpgsql
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
-  s servicio%ROWTYPE;
+  s public.servicio%ROWTYPE;
   p_activo boolean;
 BEGIN
   IF TG_OP = 'UPDATE' THEN
@@ -52,17 +60,33 @@ BEGIN
       RAISE EXCEPTION 'turno %: only estado and cancelado_at can change', OLD.id
         USING ERRCODE = 'check_violation', CONSTRAINT = 'turno_inmutable';
     END IF;
+    -- State machine: only reservado -> cancelado | completado | ausente. A
+    -- cancelado turno cannot be reactivated, and cancelado_at is set exactly
+    -- when (and only when) the turno is cancelled.
+    IF NEW.estado IS DISTINCT FROM OLD.estado THEN
+      IF OLD.estado <> 'reservado' THEN
+        RAISE EXCEPTION 'turno %: % is final', OLD.id, OLD.estado
+          USING ERRCODE = 'check_violation', CONSTRAINT = 'turno_estado_transicion';
+      END IF;
+    ELSIF NEW.cancelado_at IS DISTINCT FROM OLD.cancelado_at THEN
+      RAISE EXCEPTION 'turno %: cancelado_at changes only when cancelling', OLD.id
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'turno_estado_transicion';
+    END IF;
+    IF (NEW.estado = 'cancelado') <> (NEW.cancelado_at IS NOT NULL) THEN
+      RAISE EXCEPTION 'turno %: cancelado_at must be set exactly when estado is cancelado', OLD.id
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'turno_estado_transicion';
+    END IF;
     RETURN NEW;
   END IF;
 
-  SELECT * INTO s FROM servicio
+  SELECT * INTO s FROM public.servicio
     WHERE id = NEW.servicio_id AND negocio_id = NEW.negocio_id;
   IF NOT FOUND OR NOT s.activo THEN
     RAISE EXCEPTION 'servicio % is inactive or does not exist', NEW.servicio_id
       USING ERRCODE = 'check_violation', CONSTRAINT = 'turno_servicio_activo';
   END IF;
 
-  SELECT activo INTO p_activo FROM profesional
+  SELECT activo INTO p_activo FROM public.profesional
     WHERE id = NEW.profesional_id AND negocio_id = NEW.negocio_id;
   IF NOT FOUND OR NOT p_activo THEN
     RAISE EXCEPTION 'profesional % is inactive or does not exist', NEW.profesional_id
@@ -70,7 +94,7 @@ BEGIN
   END IF;
 
   IF NOT EXISTS (
-    SELECT 1 FROM profesional_servicio
+    SELECT 1 FROM public.profesional_servicio
     WHERE profesional_id = NEW.profesional_id
       AND servicio_id = NEW.servicio_id
       AND negocio_id = NEW.negocio_id

@@ -14,6 +14,7 @@ import {
   ReservaError,
   reprogramarTurno,
   reservarTurno,
+  traducirErrorReserva,
 } from "./reservas.js";
 import * as schema from "./schema.js";
 import { withTenant } from "./tenant.js";
@@ -1137,5 +1138,240 @@ describe("aislamiento entre negocios (S12, riesgo 2)", () => {
       ),
     ).toBe("profesional_no_disponible");
     expect(await turnosDe(a)).toEqual(antes);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fix del verificador: pg_temp, serialización por profesional, estados, errores
+// ---------------------------------------------------------------------------
+
+describe("B1: pg_temp no puede esconder las tablas del trigger (S2)", () => {
+  const ini = local(LUNES, "10:00");
+  const iso30 = (min: number) => new Date(ini.getTime() + min * 60_000).toISOString();
+
+  function insertar(t: Tenant, profesionalId: string, finMin = 30) {
+    return sql`insert into public.turno (negocio_id,profesional_id,servicio_id,cliente_nombre,cliente_telefono,inicio,fin,ocupado_hasta,precio,sena_monto)
+      values (${t.negocioId},${profesionalId},${t.corte},'H','+5491100000000',${ini.toISOString()},${iso30(finMin)},${iso30(finMin)},7000,3000)`;
+  }
+
+  it("una tabla temporal profesional no esquiva 'profesional inactivo'", async () => {
+    const t = await crearTenant();
+    await q("update profesional set activo=false where id=$1", [t.profesionalB]);
+    await expect(
+      withTenant(appDb, asStaff(t), async (tx) => {
+        await tx.execute(
+          sql`create temp table profesional on commit drop as select * from public.profesional where id=${t.profesionalB}`,
+        );
+        await tx.execute(sql`update profesional set activo=true`);
+        await tx.execute(insertar(t, t.profesionalB));
+      }),
+    ).rejects.toMatchObject({ cause: { code: "23514" } });
+    expect(await turnosDe(t)).toHaveLength(0);
+  });
+
+  it("una tabla temporal servicio no esquiva la duración real", async () => {
+    const t = await crearTenant();
+    await expect(
+      withTenant(appDb, asStaff(t), async (tx) => {
+        await tx.execute(
+          sql`create temp table servicio on commit drop as select * from public.servicio where id=${t.corte}`,
+        );
+        await tx.execute(sql`update servicio set duracion_min = 45`);
+        await tx.execute(insertar(t, t.profesionalA, 45));
+      }),
+    ).rejects.toMatchObject({ cause: { code: "23514" } });
+    expect(await turnosDe(t)).toHaveLength(0);
+  });
+
+  it("una tabla temporal profesional_servicio no habilita a un profesional no calificado", async () => {
+    const t = await crearTenant();
+    const carla = randomUUID();
+    await q("insert into profesional (id, negocio_id, nombre) values ($1, $2, 'Carla')", [
+      carla,
+      t.negocioId,
+    ]);
+    await expect(
+      withTenant(appDb, asStaff(t), async (tx) => {
+        await tx.execute(
+          sql`create temp table profesional_servicio on commit drop as select * from public.profesional_servicio where false`,
+        );
+        await tx.execute(
+          sql`insert into profesional_servicio (negocio_id, profesional_id, servicio_id) values (${t.negocioId}, ${carla}, ${t.corte})`,
+        );
+        await tx.execute(insertar(t, carla));
+      }),
+    ).rejects.toMatchObject({ cause: { code: "23514" } });
+    expect(await turnosDe(t)).toHaveLength(0);
+  });
+});
+
+describe("B2: reservas serializadas por profesional (riesgo 4)", () => {
+  // Weekdays 2030-01-07 … 2030-01-16, each round on a day nobody touched.
+  const DIAS = [
+    "2030-01-07",
+    "2030-01-08",
+    "2030-01-09",
+    "2030-01-10",
+    "2030-01-11",
+    "2030-01-14",
+    "2030-01-15",
+    "2030-01-16",
+  ];
+  const ahoraDe = (dia: string) => new Date(local(dia, "12:00").getTime() - 86_400_000);
+
+  it("8 rondas de 8 reservas paralelas del mismo horario: una gana, el resto HorarioOcupadoError, cada ronda < 3 s", async () => {
+    const t = await crearTenant();
+    for (const [i, dia] of DIAS.entries()) {
+      const inicio = local(dia, "11:00");
+      const t0 = Date.now();
+      const resultados = await Promise.allSettled(
+        Array.from({ length: 8 }, () => reservar(t, { inicio, ahora: ahoraDe(dia) })),
+      );
+      const ms = Date.now() - t0;
+      expect(ms, `ronda ${i}: ${ms} ms`).toBeLessThan(3000);
+      expect(
+        resultados.filter((r) => r.status === "fulfilled"),
+        `ronda ${i}`,
+      ).toHaveLength(1);
+      for (const r of resultados) {
+        if (r.status === "rejected") expect(r.reason).toBeInstanceOf(HorarioOcupadoError);
+      }
+    }
+  }, 60_000);
+
+  it('"cualquiera" con 2 profesionales: 8 rondas de 8 reservas paralelas, exactamente 2 ganan, cada ronda < 3 s', async () => {
+    const t = await crearTenant();
+    for (const [i, dia] of DIAS.entries()) {
+      const inicio = local(dia, "15:00");
+      const t0 = Date.now();
+      const resultados = await Promise.allSettled(
+        Array.from({ length: 8 }, () =>
+          reservar(t, { inicio, ahora: ahoraDe(dia), profesionalId: "cualquiera" }),
+        ),
+      );
+      const ms = Date.now() - t0;
+      expect(ms, `ronda ${i}: ${ms} ms`).toBeLessThan(3000);
+      const ok = resultados.filter(
+        (r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof reservar>>> =>
+          r.status === "fulfilled",
+      );
+      expect(ok, `ronda ${i}`).toHaveLength(2);
+      expect(new Set(ok.map((r) => r.value.profesionalId)).size).toBe(2);
+      for (const r of resultados) {
+        if (r.status === "rejected") expect(r.reason).toBeInstanceOf(HorarioOcupadoError);
+      }
+    }
+  }, 60_000);
+});
+
+describe("A2: máquina de estados de turno en la base", () => {
+  async function turnoEn(t: Tenant, estado = "reservado"): Promise<string> {
+    const rows = await q(
+      `insert into turno (negocio_id, profesional_id, servicio_id, cliente_nombre, cliente_telefono,
+                          inicio, fin, ocupado_hasta, precio, sena_monto, estado, cancelado_at)
+       values ($1, $2, $3, 'C', '+5491100000000', $4, $5, $5, 7000, 3000, $6::turno_estado, $7::timestamptz)
+       returning id`,
+      [
+        t.negocioId,
+        t.profesionalA,
+        t.corte,
+        local(LUNES, "10:00").toISOString(),
+        local(LUNES, "10:30").toISOString(),
+        estado,
+        estado === "cancelado" ? new Date().toISOString() : null,
+      ],
+    );
+    return String(rows[0]?.id);
+  }
+
+  const actualizar = (t: Tenant, id: string, set: string) =>
+    withTenant(appDb, asStaff(t), (tx) =>
+      tx.execute(sql.raw(`update turno set ${set} where id = '${id}'`)),
+    );
+
+  it("reservado → cancelado (con cancelado_at), completado y ausente están permitidos", async () => {
+    const t = await crearTenant();
+    for (const set of [
+      "estado = 'cancelado', cancelado_at = now()",
+      "estado = 'completado'",
+      "estado = 'ausente'",
+    ]) {
+      const id = await turnoEn(t);
+      const r = await actualizar(t, id, set);
+      expect(r.rowCount, set).toBe(1);
+      await q("delete from turno where id = $1", [id]);
+    }
+  });
+
+  it("cancelado sin cancelado_at, o cancelado_at en otro estado → 23514 (turno_estado_transicion)", async () => {
+    const t = await crearTenant();
+    const id = await turnoEn(t);
+    expect(await constraintOf(actualizar(t, id, "estado = 'cancelado'"))).toBe(
+      "turno_estado_transicion",
+    );
+    expect(
+      await constraintOf(actualizar(t, id, "estado = 'completado', cancelado_at = now()")),
+    ).toBe("turno_estado_transicion");
+    expect(await constraintOf(actualizar(t, id, "cancelado_at = now()"))).toBe(
+      "turno_estado_transicion",
+    );
+  });
+
+  it.each(["cancelado", "completado", "ausente"])(
+    "desde %s no hay vuelta atrás: ni a reservado ni a otro estado",
+    async (desde) => {
+      const t = await crearTenant();
+      const id = await turnoEn(t, desde);
+      for (const set of [
+        "estado = 'reservado'",
+        "estado = 'reservado', cancelado_at = null",
+        "estado = 'cancelado', cancelado_at = now()",
+        "estado = 'completado'",
+        "estado = 'ausente'",
+      ]) {
+        if (set.includes(`'${desde}'`) && !set.includes("reservado")) continue; // mismo estado
+        expect(await constraintOf(actualizar(t, id, set)), `${desde} → ${set}`).toBe(
+          "turno_estado_transicion",
+        );
+      }
+      expect((await q("select estado from turno where id = $1", [id]))[0]?.estado).toBe(desde);
+    },
+  );
+
+  it("un turno cancelado no se puede reactivar aunque el horario siga libre", async () => {
+    const t = await crearTenant();
+    const id = await turnoEn(t, "cancelado");
+    expect(await sqlstate(actualizar(t, id, "estado = 'reservado'"))).toBe("23514");
+  });
+});
+
+describe("A4: errores del trigger no filtran datos del cliente", () => {
+  it("un 23514 del trigger se traduce a ReservaError reserva_invalida sin texto de la consulta", () => {
+    const crudo = Object.assign(
+      new Error(
+        "Failed query: insert into turno (...) values (...) params: María Pérez,+54 9 11 5555-0000",
+      ),
+      {
+        cause: Object.assign(new Error("fin must be inicio + 30 minutes"), {
+          code: "23514",
+          constraint: "turno_duracion_servicio",
+        }),
+      },
+    );
+    const error = traducirErrorReserva(crudo);
+    expect(error).toBeInstanceOf(ReservaError);
+    expect((error as ReservaError).codigo).toBe("reserva_invalida");
+    const visible = `${(error as Error).message} ${JSON.stringify(error)} ${(error as Error).cause ?? ""}`;
+    expect(visible).not.toContain("Failed query");
+    expect(visible).not.toContain("María");
+    expect(visible).not.toContain("5555");
+    expect(visible).toContain("turno_duracion_servicio");
+  });
+
+  it("23P01 y 40P01 siguen siendo HorarioOcupadoError y otros errores pasan intactos", () => {
+    expect(traducirErrorReserva({ cause: { code: "23P01" } })).toBeInstanceOf(HorarioOcupadoError);
+    expect(traducirErrorReserva({ code: "40P01" })).toBeInstanceOf(HorarioOcupadoError);
+    const otro = new Error("boom");
+    expect(traducirErrorReserva(otro)).toBe(otro);
   });
 });

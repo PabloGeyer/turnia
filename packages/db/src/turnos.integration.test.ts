@@ -672,7 +672,7 @@ describe("exclusion constraint: doble reserva", () => {
     expect(await q("select 1 from turno where negocio_id = $1", [t.negocioId])).toHaveLength(2);
   });
 
-  it("un turno cancelado libera el horario, y reactivarlo en uso falla", async () => {
+  it("un turno cancelado libera el horario y no se puede reactivar (0010: cancelado es final)", async () => {
     const t = await crearTenant();
     const id = await turnoAdmin(t, { inicio: 0 });
     await q("update turno set estado = 'cancelado', cancelado_at = now() where id = $1", [id]);
@@ -683,7 +683,7 @@ describe("exclusion constraint: doble reserva", () => {
       await sqlstate(
         adminDbPool.query("update turno set estado = 'reservado' where id = $1", [id]),
       ),
-    ).toBe("23P01");
+    ).toBe("23514");
     expect((await q("select estado from turno where id = $1", [id]))[0]?.estado).toBe("cancelado");
   });
 

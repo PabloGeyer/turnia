@@ -186,6 +186,41 @@ superficie de escalamiento; `turnia_app` ya lee `servicio`/`profesional`/
   congelados). Reprogramar es cancelar + insertar.
 - `CHECK turno_sena_le_precio_check`: `sena_monto <= precio`.
 
+- UPDATE de estado: `turno_estado_transicion`. Solo `reservado → cancelado`
+  (con `cancelado_at`, y `cancelado_at` solo se setea al cancelar),
+  `reservado → completado` y `reservado → ausente`. `cancelado`, `completado` y
+  `ausente` son finales: un turno cancelado no se reactiva.
+
+**Resolución de nombres (pg_temp).** PostgreSQL busca `pg_temp` primero si no
+figura en el `search_path`, así que una sesión de `turnia_app` podía crear
+`TEMP TABLE profesional/servicio/profesional_servicio` y esquivar el trigger. La
+función califica todas las tablas (`public.servicio`, …) y fija
+`search_path = pg_catalog, public, pg_temp` (pg_temp al final). Endurecimiento de
+despliegue recomendado (no va en la migración porque el nombre de la base no es
+fijo y `TEMPORARY` se concede a `PUBLIC` por defecto, así que revocarlo solo a
+`turnia_app` no sirve): `REVOKE TEMPORARY ON DATABASE <base> FROM PUBLIC;` y
+volver a conceder a los roles que lo necesiten.
+
+**Concurrencia.** `reservarTurno` y `reprogramarTurno` toman, antes de leer la
+disponibilidad, un `pg_advisory_xact_lock` por profesional (para "cualquiera",
+por cada candidato, en orden de id). Sin él, dos inserciones solapadas se
+esperaban en la exclusion constraint y terminaban en deadlock (`40P01`, detectado
+tras 1 s); con él la segunda espera y ve el turno ya confirmado. `conReintentos`
+queda como red de seguridad acotada. Un `23514` del trigger (p. ej. el servicio
+cambió a mitad de la reserva) se traduce a `ReservaError` `reserva_invalida`, sin
+el texto de la consulta (que incluiría nombre y teléfono del cliente).
+
+**Límites conocidos (no implementados a propósito).**
+
+- Las reglas de horario (franjas, feriados, anticipación mín./máx., grilla) y
+  de bloqueos viven solo en el código de la app: la base solo garantiza
+  duración, margen, profesional/servicio válidos, snapshots y no solapamiento.
+  Un INSERT directo de `turnia_app` en un horario cerrado no se rechaza.
+- `ahora` lo aporta quien llama: el bot/panel debe pasar el reloj real. La base
+  no valida que `ahora` sea cierto (p. ej. cancelaciones "retroactivas").
+- Por lo anterior, el SQL directo no es un punto de entrada: solo las funciones
+  de `src/reservas.ts`.
+
 Como el trigger corre antes que el `WITH CHECK` de RLS, un INSERT de turno hacia
 otro negocio falla con `23514` (no `42501`); sigue rechazado. `precio` y
 `sena_monto` no se comparan con el servicio al insertar (son snapshots).

@@ -14,7 +14,7 @@ import {
   senaReembolsable,
   type TurnoOcupado,
 } from "@turnia/core";
-import { and, eq, gt, gte, inArray, isNull, lt, lte, or } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "./schema.js";
 import { assertUuid, withTenant } from "./tenant.js";
@@ -46,7 +46,9 @@ export type ReservaCodigo =
   | "turno_no_encontrado"
   | "turno_ya_cancelado"
   | "turno_no_cancelable"
-  | "turno_pasado";
+  | "turno_pasado"
+  /** The database guards (trigger on turno) rejected a write the app thought valid, e.g. the servicio changed mid-booking. */
+  | "reserva_invalida";
 
 /** Expected, recoverable failure of a reservation operation. `codigo` is stable; `message` is Spanish. */
 export class ReservaError extends Error {
@@ -155,6 +157,45 @@ function fechaLocalDe(instante: Date, zona: string): string {
     month: "2-digit",
     day: "2-digit",
   }).format(instante);
+}
+
+/**
+ * Maps a raw database error of a write on turno to a domain error:
+ * 23P01 (exclusion) and 40P01 (deadlock) → `HorarioOcupadoError`; 23514 (the
+ * guard trigger / CHECKs) → `ReservaError("reserva_invalida")`. The latter keeps
+ * only the constraint name: drizzle's "Failed query … params …" text carries the
+ * client's name and phone and must never reach callers or logs. Anything else
+ * is returned untouched.
+ */
+export function traducirErrorReserva(error: unknown): unknown {
+  const code = sqlstateDe(error);
+  if (code === "23P01" || code === "40P01") return new HorarioOcupadoError();
+  if (code === "23514") {
+    const e = error as { constraint?: unknown; cause?: { constraint?: unknown } };
+    const constraint = e.cause?.constraint ?? e.constraint;
+    return new ReservaError(
+      "reserva_invalida",
+      typeof constraint === "string"
+        ? `La base rechazó la reserva (${constraint})`
+        : "La base rechazó la reserva",
+    );
+  }
+  return error;
+}
+
+/**
+ * Serializes bookings per professional for the rest of the transaction
+ * (`pg_advisory_xact_lock`, so no UPDATE privilege or row policy is needed).
+ * Concurrent overlapping inserts into the exclusion constraint otherwise wait
+ * on each other and deadlock (40P01, detected after deadlock_timeout = 1 s).
+ * With the lock, the second booking waits BEFORE reading availability and then
+ * sees the first one committed. Several locks are always taken in ascending id
+ * order, so two transactions can never wait on each other.
+ */
+async function bloquearProfesionales(tx: Db, ids: readonly string[]): Promise<void> {
+  for (const id of [...ids].sort()) {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`turno:${id}`}, 0))`);
+  }
 }
 
 async function pausa(ms: number): Promise<void> {
@@ -465,6 +506,35 @@ async function reservarEnTx(
   const ahora = validarInstante(input.ahora, "ahora");
   const cliente = validarCliente(input.cliente);
 
+  // Serialize with every other booking that could take the same professional(s)
+  // BEFORE reading availability (see bloquearProfesionales).
+  if (input.profesionalId === "cualquiera") {
+    const candidatos = await tx
+      .select({ id: schema.profesional.id })
+      .from(schema.profesional)
+      .innerJoin(
+        schema.profesionalServicio,
+        and(
+          eq(schema.profesionalServicio.profesionalId, schema.profesional.id),
+          eq(schema.profesionalServicio.negocioId, schema.profesional.negocioId),
+        ),
+      )
+      .where(
+        and(
+          eq(schema.profesional.negocioId, ctx.negocioId),
+          eq(schema.profesional.activo, true),
+          eq(schema.profesionalServicio.servicioId, input.servicioId),
+        ),
+      )
+      .orderBy(asc(schema.profesional.id));
+    await bloquearProfesionales(
+      tx,
+      candidatos.map((c) => c.id),
+    );
+  } else {
+    await bloquearProfesionales(tx, [input.profesionalId]);
+  }
+
   // The zone is needed to know which local date to load; read it first.
   const [config] = await tx
     .select({ zonaHoraria: schema.configTurnos.zonaHoraria })
@@ -535,15 +605,13 @@ async function reservarEnTx(
     return fila;
   } catch (error) {
     const code = sqlstateDe(error);
-    if (code === "23P01" || code === "40P01") {
-      // With "cualquiera" a lost race may still leave another professional free:
-      // a fresh transaction recomputes and tries the next one.
-      if (code === "40P01" || input.profesionalId === "cualquiera") {
-        throw new ConflictoTransitorio();
-      }
-      throw new HorarioOcupadoError();
+    // With "cualquiera" a lost race may still leave another professional free
+    // (only possible if the advisory lock was bypassed): a fresh transaction
+    // recomputes and tries the next one.
+    if (code === "40P01" || (code === "23P01" && input.profesionalId === "cualquiera")) {
+      throw new ConflictoTransitorio();
     }
-    throw error;
+    throw traducirErrorReserva(error);
   }
 }
 
@@ -563,7 +631,7 @@ async function conReintentos<T>(
       return await withTenant(db, ctx, fn);
     } catch (error) {
       const transitorio = error instanceof ConflictoTransitorio || sqlstateDe(error) === "40P01";
-      if (!transitorio) throw error;
+      if (!transitorio) throw traducirErrorReserva(error);
       if (intento >= MAX_INTENTOS) throw new HorarioOcupadoError();
       await pausa(5 + Math.floor(Math.random() * 20) * intento);
     }
@@ -643,8 +711,21 @@ export async function cancelarTurno(
 ): Promise<CancelacionTurno> {
   assertUuid(input.turnoId, "turnoId");
   const ahora = validarInstante(input.ahora, "ahora");
+  try {
+    return await cancelarEnTx(db, ctx, input.turnoId, ahora);
+  } catch (error) {
+    throw traducirErrorReserva(error);
+  }
+}
+
+function cancelarEnTx(
+  db: Db,
+  ctx: TenantContext,
+  turnoId: string,
+  ahora: Date,
+): Promise<CancelacionTurno> {
   return withTenant(db, ctx, async (tx) => {
-    const actual = await turnoCancelable(tx, ctx, input.turnoId, ahora);
+    const actual = await turnoCancelable(tx, ctx, turnoId, ahora);
     const [config] = await tx
       .select({ horas: schema.configTurnos.senaReembolsableHastaHoras })
       .from(schema.configTurnos)
