@@ -312,6 +312,16 @@ async function esOwner(tx: Db, negocioId: string): Promise<boolean> {
   return (res.rows[0] as { ok?: boolean } | undefined)?.ok === true;
 }
 
+/** A usuario/negocio id that is not a UUID can never be a member of anything: `sin_acceso`. */
+function validarContexto(ctx: TenantContext): void {
+  try {
+    assertUuid(ctx.usuarioId, "usuarioId");
+    assertUuid(ctx.negocioId, "negocioId");
+  } catch {
+    throw new ConfigError("sin_acceso", "No tenés acceso a la configuración de este negocio");
+  }
+}
+
 export interface ConfigLeida {
   config: ConfigNegocio;
   /** Opaque token to pass back as `versionEsperada` when applying a proposal built on this config. */
@@ -324,6 +334,7 @@ export interface ConfigLeida {
  * returns `configVacia()`. Any member (owner or staff) may read; others get `sin_acceso`.
  */
 export async function leerConfig(db: Db, ctx: TenantContext): Promise<ConfigLeida> {
+  validarContexto(ctx);
   try {
     return await withTenant(db, ctx, async (tx) => {
       if (!(await esMiembro(tx, ctx.negocioId))) {
@@ -710,7 +721,7 @@ export async function aplicarConfig(
   ctx: TenantContext,
   input: PropuestaConfig,
 ): Promise<ConfigAplicada> {
-  assertUuid(ctx.negocioId, "negocioId");
+  validarContexto(ctx);
   try {
     return await withTenant(db, ctx, async (tx) => {
       if (!(await esOwner(tx, ctx.negocioId))) throw new ConfigError("solo_owner", MSG_SOLO_OWNER);

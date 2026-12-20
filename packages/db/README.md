@@ -269,18 +269,22 @@ semana y sin días vacíos, francos en orden de semana, bloqueos de medianoche a
 (`"2030-12-24"` = día completo, inclusive), sin duplicados.
 
 **Esquema (`0011_config_claves.sql`).** `servicio.clave` y `profesional.clave` (`NOT NULL`, única por
-negocio, forma de slug); las filas existentes se rellenan de forma determinista desde el nombre (sin tildes;
+negocio, forma de slug); las filas existentes se rellenan de forma determinista desde el nombre (sin tildes ni diacríticos latinos como ç, ã, õ, ü, ñ;
 los repetidos dentro de un negocio llevan `-<8 hex del id>`), y las filas nuevas sin clave reciben un valor
 aleatorio. `profesional.dias_franco` (francos semanales, 0 = domingo) y `profesional.horarios_propios`
-(las franjas propias, aunque no haya ninguna, reemplazan las del negocio). `reservas.ts` ahora respeta
-ambos al calcular la disponibilidad. La migración levanta `FORCE ROW LEVEL SECURITY` de `servicio` y
-`profesional` solo mientras rellena (corre en una transacción como dueño de las tablas) y lo restablece.
+(las franjas propias, aunque no haya ninguna, reemplazan las del negocio; la migración lo deja en `true` para
+todo profesional que ya tenía franjas propias, así `leerConfig` las muestra y un aplicar no las borra). `reservas.ts` ahora respeta
+ambos al calcular la disponibilidad. La migración levanta `FORCE ROW LEVEL SECURITY` de `servicio`,
+`profesional` y `franja_horaria` solo mientras rellena (corre en una transacción como dueño de las tablas) y lo restablece.
 
 **Bloqueos.** Se guardan como instantes en la zona del negocio: `"AAAA-MM-DD"` es el día completo (desde las
 00:00 hasta las 00:00 del día siguiente) y `"AAAA-MM-DDTHH:MM"` un tramo con hora. Identidad: profesional +
 desde + hasta (el motivo se actualiza). Los bloqueos que la propuesta no incluye se borran.
 
-Tests: `src/config.integration.test.ts`.
+Un `leerConfig`/`aplicarConfig` con un `usuarioId` o `negocioId` que no es UUID devuelve `sin_acceso`.
+
+Tests: `src/config.integration.test.ts` y `src/config.migracion.integration.test.ts` (migración sobre datos
+de la 0010: backfill, migrador dueño no superusuario, migrador sin permisos).
 
 ## Autenticación (Better Auth, T6)
 

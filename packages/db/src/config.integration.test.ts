@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -644,6 +644,117 @@ describe("aplicarConfig: bajas con turnos", () => {
     expect(await q("select 1 from profesional where negocio_id = $1", [t.negocioId])).toHaveLength(
       1,
     );
+  });
+});
+
+describe("aislamiento entre negocios (matriz)", () => {
+  const hash = async (negocioId: string) =>
+    createHash("sha256")
+      .update(await foto(negocioId))
+      .digest("hex");
+
+  it("ningún intento cruzado cambia nada: hash idéntico de ambos negocios", async () => {
+    const a = await crearTenant();
+    const b = await crearTenant();
+    const vb0 = (await leerConfig(appDb, asOwner(b))).version;
+    await aplicarConfig(appDb, asOwner(b), { propuesta: ejemplo(), versionEsperada: vb0 });
+    const va = (await leerConfig(appDb, asOwner(a))).version;
+    const vb = (await leerConfig(appDb, asOwner(b))).version;
+    const antesA = await hash(a.negocioId);
+    const antesB = await hash(b.negocioId);
+    const casos: [string, { usuarioId: string; negocioId: string }][] = [
+      ["staff A → A", { usuarioId: a.staff, negocioId: a.negocioId }],
+      ["owner B → A", { usuarioId: b.owner, negocioId: a.negocioId }],
+      ["staff B → A", { usuarioId: b.staff, negocioId: a.negocioId }],
+      ["usuario cualquiera → A", { usuarioId: randomUUID(), negocioId: a.negocioId }],
+      ["owner A → B", { usuarioId: a.owner, negocioId: b.negocioId }],
+      ["owner A → negocio inexistente", { usuarioId: a.owner, negocioId: randomUUID() }],
+    ];
+    for (const [nombre, ctx] of casos) {
+      const version = ctx.negocioId === b.negocioId ? vb : va;
+      const e = await rechazo(
+        aplicarConfig(appDb, ctx, { propuesta: completa(), versionEsperada: version }),
+      );
+      expect(e, nombre).toBeInstanceOf(ConfigError);
+      expect((e as ConfigError).codigo, nombre).toBe("solo_owner");
+      if (ctx.usuarioId === a.staff) {
+        // El staff sí puede leer su propio negocio.
+        expect((await leerConfig(appDb, ctx)).version, nombre).toBe(va);
+        continue;
+      }
+      const l = await rechazo(leerConfig(appDb, ctx));
+      expect((l as ConfigError).codigo, nombre).toBe("sin_acceso");
+    }
+    expect(await hash(a.negocioId)).toBe(antesA);
+    expect(await hash(b.negocioId)).toBe(antesB);
+  });
+
+  it("un id que no es UUID se rechaza con sin_acceso, no con un Error pelado", async () => {
+    const t = await crearTenant();
+    const { version } = await leerConfig(appDb, asOwner(t));
+    const malos = ["not-a-uuid", "'; drop table servicio;--", ""];
+    for (const malo of malos) {
+      for (const ctx of [
+        { usuarioId: t.owner, negocioId: malo },
+        { usuarioId: malo, negocioId: t.negocioId },
+      ]) {
+        for (const e of [
+          await rechazo(leerConfig(appDb, ctx)),
+          await rechazo(
+            aplicarConfig(appDb, ctx, { propuesta: ejemplo(), versionEsperada: version }),
+          ),
+        ]) {
+          expect(e).toBeInstanceOf(ConfigError);
+          expect((e as ConfigError).codigo).toBe("sin_acceso");
+          expect((e as ConfigError).message).not.toMatch(/UUID|select|insert/i);
+        }
+      }
+    }
+  });
+});
+
+describe("atomicidad", () => {
+  it("un fallo en el último paso deshace todo y no filtra texto de la base", async () => {
+    const t = await crearTenant();
+    const v0 = (await leerConfig(appDb, asOwner(t))).version;
+    const r0 = await aplicarConfig(appDb, asOwner(t), {
+      propuesta: ejemplo(),
+      versionEsperada: v0,
+    });
+    await q(
+      "create function config_test_boom() returns trigger language plpgsql as $$ begin raise exception 'BOOM secret sql text'; end $$",
+    );
+    await q(
+      "create trigger config_test_boom before insert on bloqueo for each row execute function config_test_boom()",
+    );
+    try {
+      const antes = await foto(t.negocioId);
+      const c = ejemplo();
+      (c.servicios[0] as ConfigNegocio["servicios"][number]).precio = 9999;
+      (c.profesionales[0] as ConfigNegocio["profesionales"][number]).nombre = "Otro";
+      c.horarios = { vie: [{ desde: "08:00", hasta: "09:00" }] };
+      c.servicios.push({
+        clave: "nuevo",
+        nombre: "Nuevo",
+        duracionMin: 15,
+        precio: 1,
+        margenMin: 0,
+        sena: { tipo: "heredar" },
+        activo: true,
+      });
+      c.bloqueos = [{ desde: "2030-02-01", hasta: "2030-02-01", motivo: "x" }];
+      const e = await rechazo(
+        aplicarConfig(appDb, asOwner(t), { propuesta: c, versionEsperada: r0.version }),
+      );
+      expect(e).toBeInstanceOf(ConfigError);
+      expect((e as ConfigError).codigo).toBe("error_base");
+      expect((e as ConfigError).message).not.toMatch(/BOOM|secret|insert|bloqueo/i);
+      expect(await foto(t.negocioId)).toBe(antes);
+      expect((await leerConfig(appDb, asOwner(t))).version).toBe(r0.version);
+    } finally {
+      await q("drop trigger config_test_boom on bloqueo");
+      await q("drop function config_test_boom()");
+    }
   });
 });
 
