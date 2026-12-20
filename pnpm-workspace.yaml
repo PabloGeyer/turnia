@@ -10,8 +10,10 @@ blockExoticSubdeps: true
 trustPolicy: no-downgrade
 
 catalog:
+  "@ai-sdk/openai-compatible": 3.0.105
   "@biomejs/biome": 2.6.10
   "@types/node": 26.6.12
+  ai: 7.1.5
   better-auth: 1.7.30
   bullmq: 6.7.14
   "@types/pg": 8.23.1
@@ -36,3 +38,8 @@ allowBuilds:
   msgpackr-extract: false
   esbuild: true
   lefthook: true
+# Dependency capabilities beyond builds. The Vercel AI SDK offers agent "skills";
+# we do not install them.
+permissions:
+  ai:
+    skills: false
