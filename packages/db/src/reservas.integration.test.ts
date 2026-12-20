@@ -1368,6 +1368,33 @@ describe("A4: errores del trigger no filtran datos del cliente", () => {
     expect(visible).toContain("turno_duracion_servicio");
   });
 
+  it.each(["23503", "P0001", "40001"])(
+    "cualquier otro error de la base (%s) se vuelve genérico y no filtra la consulta ni el cliente",
+    (code) => {
+      const crudo = Object.assign(
+        new Error(
+          "Failed query: insert into turno (...) values (...) params: María Pérez,+54 9 11 5555-0000",
+        ),
+        { cause: Object.assign(new Error("detalle interno"), { code }) },
+      );
+      const error = traducirErrorReserva(crudo);
+      expect(error).toBeInstanceOf(ReservaError);
+      expect((error as ReservaError).codigo).toBe("error_base");
+      const visible = `${(error as Error).message} ${JSON.stringify(error)} ${String((error as Error).cause ?? "")}`;
+      expect(visible).not.toContain("Failed query");
+      expect(visible).not.toContain("María");
+      expect(visible).not.toContain("5555");
+      expect(visible).not.toContain("detalle interno");
+    },
+  );
+
+  it("un error de drizzle sin SQLSTATE tampoco filtra la consulta", () => {
+    const crudo = new Error("Failed query: insert into turno params: María,5555");
+    const error = traducirErrorReserva(crudo);
+    expect(error).toBeInstanceOf(ReservaError);
+    expect((error as Error).message).not.toContain("María");
+  });
+
   it("23P01 y 40P01 siguen siendo HorarioOcupadoError y otros errores pasan intactos", () => {
     expect(traducirErrorReserva({ cause: { code: "23P01" } })).toBeInstanceOf(HorarioOcupadoError);
     expect(traducirErrorReserva({ code: "40P01" })).toBeInstanceOf(HorarioOcupadoError);

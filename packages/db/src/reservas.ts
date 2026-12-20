@@ -48,7 +48,9 @@ export type ReservaCodigo =
   | "turno_no_cancelable"
   | "turno_pasado"
   /** The database guards (trigger on turno) rejected a write the app thought valid, e.g. the servicio changed mid-booking. */
-  | "reserva_invalida";
+  | "reserva_invalida"
+  /** Any other database error during the write; details are withheld (they can carry client data). */
+  | "error_base";
 
 /** Expected, recoverable failure of a reservation operation. `codigo` is stable; `message` is Spanish. */
 export class ReservaError extends Error {
@@ -164,8 +166,10 @@ function fechaLocalDe(instante: Date, zona: string): string {
  * 23P01 (exclusion) and 40P01 (deadlock) → `HorarioOcupadoError`; 23514 (the
  * guard trigger / CHECKs) → `ReservaError("reserva_invalida")`. The latter keeps
  * only the constraint name: drizzle's "Failed query … params …" text carries the
- * client's name and phone and must never reach callers or logs. Anything else
- * is returned untouched.
+ * client's name and phone and must never reach callers or logs. Any other
+ * database error (a SQLSTATE, or a drizzle "Failed query" wrapper) becomes a
+ * generic `ReservaError("error_base")` without the original as cause, for the
+ * same reason. Non-database errors (domain errors, bugs) are returned untouched.
  */
 export function traducirErrorReserva(error: unknown): unknown {
   const code = sqlstateDe(error);
@@ -179,6 +183,11 @@ export function traducirErrorReserva(error: unknown): unknown {
         ? `La base rechazó la reserva (${constraint})`
         : "La base rechazó la reserva",
     );
+  }
+  if (error instanceof ReservaError) return error;
+  const message = error instanceof Error ? error.message : "";
+  if ((code !== undefined && /^[0-9A-Z]{5}$/.test(code)) || message.startsWith("Failed query")) {
+    return new ReservaError("error_base", "No pudimos guardar la reserva. Probá de nuevo.");
   }
   return error;
 }

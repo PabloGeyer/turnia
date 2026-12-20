@@ -208,7 +208,9 @@ esperaban en la exclusion constraint y terminaban en deadlock (`40P01`, detectad
 tras 1 s); con él la segunda espera y ve el turno ya confirmado. `conReintentos`
 queda como red de seguridad acotada. Un `23514` del trigger (p. ej. el servicio
 cambió a mitad de la reserva) se traduce a `ReservaError` `reserva_invalida`, sin
-el texto de la consulta (que incluiría nombre y teléfono del cliente).
+el texto de la consulta (que incluiría nombre y teléfono del cliente). Cualquier
+otro error de la base durante la escritura se vuelve `ReservaError` `error_base`
+con un mensaje genérico, por la misma razón.
 
 **Límites conocidos (no implementados a propósito).**
 
