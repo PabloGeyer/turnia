@@ -10,4 +10,5 @@ export {
   MemoryEmailSender,
   ResendEmailSender,
 } from "./email/index.js";
+export * from "./pagos/index.js";
 export * from "./turnos/index.js";
