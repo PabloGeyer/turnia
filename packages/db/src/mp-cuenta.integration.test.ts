@@ -295,10 +295,13 @@ describe("listarUltimosPagos", () => {
          values ($1,$2,$3,'C','+5491100000000',$4,$5,$5,'pendiente_sena',now() + interval '20 minutes',1000,300) returning id`,
         [t.negocioId, profesional, servicio, inicio, new Date(inicio.getTime() + 1_800_000)],
       );
-      await q(
-        "insert into pago (negocio_id, turno_id, monto, link_error) values ($1, $2, 300, $3)",
-        [t.negocioId, turno?.id, i === 21 ? "mp_no_conectado" : null],
+      const [pago] = await q(
+        "insert into pago (negocio_id, turno_id, monto) values ($1, $2, 300) returning id",
+        [t.negocioId, turno?.id],
       );
+      // El error del link lo escribe el worker con un UPDATE (un INSERT no puede traerlo).
+      if (i === 21)
+        await q("update pago set link_error = 'mp_no_conectado' where id = $1", [pago?.id]);
     }
     const lista = await listarUltimosPagos(appDb, asStaff(t));
     expect(lista).toHaveLength(20);

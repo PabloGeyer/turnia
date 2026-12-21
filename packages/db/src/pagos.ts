@@ -23,7 +23,7 @@ type Db = NodePgDatabase<typeof schema>;
  * Fase 4 (T2): pagos de seña con Mercado Pago.
  *
  * Dos contextos de base de datos:
- *   - `reservarConSena` y `registrarPreferencia` corren como `turnia_app` bajo
+ *   - `reservarConSena` corre como `turnia_app` bajo
  *     `withTenant` (un miembro del negocio activo; RLS aplica).
  *   - `confirmarPago`, `vencerPendientes`, `registrarReembolso`,
  *     `listarReembolsosPendientes` y los helpers de `webhook_evento` corren como
@@ -231,7 +231,7 @@ async function escribirPago(
 }
 
 // ---------------------------------------------------------------------------
-// reservarConSena / registrarPreferencia (turnia_app, withTenant)
+// reservarConSena (turnia_app, withTenant)
 // ---------------------------------------------------------------------------
 
 export interface ReservaConSena {
@@ -258,56 +258,20 @@ export async function reservarConSena(
   return conReintentos(db, ctx, async (tx) => {
     const turno = await reservarEnTx(tx, ctx, input, undefined, { conSena: true });
     if (turno.estado !== "pendiente_sena") return { turno, pago: null };
-    const [pago] = await tx
-      .insert(schema.pago)
-      .values({ negocioId: ctx.negocioId, turnoId: turno.id, monto: turno.senaMonto })
-      .returning();
-    if (!pago) throw new Error("el insert del pago no devolvió la fila");
+    // Raw INSERT with an explicit column list: turnia_app's column-level INSERT grant covers only
+    // (negocio_id, turno_id, monto); drizzle's `insert` would name every column (`DEFAULT`) and trip
+    // the privilege check. The pago is born `pendiente` with no preferencia, link or error.
+    const insertado = await tx.execute<{ id: string }>(
+      sql`insert into pago (negocio_id, turno_id, monto)
+          values (${ctx.negocioId}, ${turno.id}, ${turno.senaMonto})
+          returning id`,
+    );
+    const pagoId = insertado.rows[0]?.id;
+    if (!pagoId) throw new Error("el insert del pago no devolvió la fila");
+    const [pago] = await tx.select().from(schema.pago).where(eq(schema.pago.id, pagoId));
+    if (!pago) throw new Error("el pago insertado no se pudo leer");
     return { turno, pago };
   });
-}
-
-/**
- * Stores the Mercado Pago preference id of a still-pending pago (the link was created).
- * Set once: repeating the same id is a no-op; a different one is `preferencia_ya_registrada`.
- */
-export async function registrarPreferencia(
-  db: Db,
-  ctx: TenantContext,
-  input: { pagoId: string; preferenciaId: string; ahora: Date },
-): Promise<Pago> {
-  const pagoId = validarUuid(input.pagoId, "pagoId");
-  const preferenciaId = validarIdExterno(input.preferenciaId, "preferenciaId");
-  const ahora = validarAhora(input.ahora);
-  try {
-    return await withTenant(db, ctx, async (tx) => {
-      // Same lock order as everywhere else: the turno, then the pago.
-      const [previo] = await tx
-        .select({ turnoId: schema.pago.turnoId })
-        .from(schema.pago)
-        .where(and(eq(schema.pago.id, pagoId), eq(schema.pago.negocioId, ctx.negocioId)));
-      if (!previo) throw new PagoError("pago_no_encontrado", "El pago no existe");
-      await tx
-        .select({ id: schema.turno.id })
-        .from(schema.turno)
-        .where(and(eq(schema.turno.id, previo.turnoId), eq(schema.turno.negocioId, ctx.negocioId)))
-        .for("update");
-      // The turno lock above serializes every writer of its pago, so a plain read is enough
-      // (turnia_app's UPDATE policy hides finished pagos from a row lock).
-      const [pago] = await tx.select().from(schema.pago).where(eq(schema.pago.id, pagoId));
-      if (!pago) throw new PagoError("pago_no_encontrado", "El pago no existe");
-      if (pago.preferenciaId === preferenciaId) return pago;
-      if (pago.preferenciaId !== null) {
-        throw new PagoError("preferencia_ya_registrada", "El pago ya tiene una preferencia");
-      }
-      if (pago.estado !== "pendiente") {
-        throw new PagoError("pago_no_pendiente", "El pago ya no está pendiente");
-      }
-      return escribirPago(tx, pagoId, { preferenciaId, actualizadoAt: ahora });
-    });
-  } catch (error) {
-    throw traducirErrorPago(error);
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -794,7 +758,15 @@ export interface ReembolsoRegistrado {
 export type ResultadoReembolso =
   | { estado: "reembolsado"; reembolsoId: string }
   /** `error` is a short code ("mp_rechazado", "timeout"…); it is sanitized and capped at 100 characters. */
-  | { estado: "reembolso_fallido"; error: string };
+  | {
+      estado: "reembolso_fallido";
+      error: string;
+      /**
+       * Mercado Pago definitively rejected the refund (not a network, rate-limit or timeout error):
+       * counts in `reembolso_rechazos`, which rotates the idempotency key of the next attempt.
+       */
+      definitivo?: boolean;
+    };
 
 /**
  * Records the outcome of the refund request: `reembolso_pendiente → reembolsado |
@@ -864,6 +836,11 @@ export async function registrarReembolso(
           : {
               estado: "reembolso_fallido",
               reembolsoIntentos,
+              // Only a definite rejection rotates the idempotency key; a transient failure (network,
+              // rate limit, timeout) must retry with the same key so MP cannot refund twice.
+              reembolsoRechazos:
+                pago.reembolsoRechazos +
+                (pago.estado === "reembolso_pendiente" && r.definitivo ? 1 : 0),
               ultimoError: sanitizarError(r.error),
               actualizadoAt: ahora,
             },
@@ -943,6 +920,55 @@ export async function reintentarReembolsosFallidos(
         .limit(limite);
       return { reintentados, agotados };
     });
+  } catch (error) {
+    throw traducirErrorPago(error);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Links de pago que faltan (turnia_worker)
+// ---------------------------------------------------------------------------
+
+/**
+ * Pagos `pendiente` that still have neither link nor error, whose turno is `pendiente_sena` with
+ * time left and that were created at least `minAntiguedadMs` ago (the job enqueued by the web app
+ * normally finishes sooner; this finds the ones whose enqueue was lost, e.g. Redis down). Oldest
+ * first, up to `limite`. The caller enqueues `crear-link-sena` with the stable jobId of the pago, so
+ * a pago that already has a job in the queue collapses instead of duplicating.
+ */
+export async function listarPagosSinLink(
+  db: Db,
+  input: { ahora: Date; limite: number; minAntiguedadMs: number },
+): Promise<{ pagoId: string; negocioId: string }[]> {
+  const ahora = validarAhora(input.ahora);
+  const limite = validarLimite(input.limite);
+  if (!Number.isSafeInteger(input.minAntiguedadMs) || input.minAntiguedadMs < 0) {
+    throw new PagoError("datos_invalidos", "minAntiguedadMs debe ser un entero no negativo");
+  }
+  const hasta = new Date(ahora.getTime() - input.minAntiguedadMs);
+  try {
+    return await db
+      .select({ pagoId: schema.pago.id, negocioId: schema.pago.negocioId })
+      .from(schema.pago)
+      .innerJoin(
+        schema.turno,
+        and(
+          eq(schema.turno.id, schema.pago.turnoId),
+          eq(schema.turno.negocioId, schema.pago.negocioId),
+        ),
+      )
+      .where(
+        and(
+          eq(schema.pago.estado, "pendiente"),
+          isNull(schema.pago.linkPago),
+          isNull(schema.pago.linkError),
+          eq(schema.turno.estado, "pendiente_sena"),
+          gt(schema.turno.venceAt, ahora),
+          lte(schema.pago.creadoAt, hasta),
+        ),
+      )
+      .orderBy(asc(schema.pago.creadoAt), asc(schema.pago.id))
+      .limit(limite);
   } catch (error) {
     throw traducirErrorPago(error);
   }

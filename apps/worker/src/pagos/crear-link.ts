@@ -89,8 +89,14 @@ export async function crearLinkSena(
     if (error instanceof PagoError) {
       // The turno expired or was paid while MP answered: the preference simply expires unused.
       if (error.codigo === "pago_no_pendiente") return "no_pendiente";
-      // Another run saved its preference first.
-      if (error.codigo === "preferencia_ya_registrada") return "ya_tenia_link";
+      if (error.codigo === "preferencia_ya_registrada") {
+        // Another run saved its link first: a harmless duplicate. But a pago holding a preference
+        // WITHOUT a link is not "done": nothing would ever show a link, and the preference MP just
+        // created would be orphaned. Treat it as an error so the pago says why (`link_error`).
+        const actual = await leerPagoParaLink(deps.db, datos.pagoId);
+        if (actual?.link) return "ya_tenia_link";
+        throw new FalloPermanente("preferencia_huerfana");
+      }
     }
     throw error;
   }

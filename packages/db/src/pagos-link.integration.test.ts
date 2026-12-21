@@ -9,6 +9,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { getDatabaseUrl } from "./client.js";
 import {
   leerPagoParaLink,
+  listarPagosSinLink,
   marcarLinkNoDisponible,
   obtenerLinkSena,
   PagoError,
@@ -480,5 +481,172 @@ describe("leerPagoParaLink (worker): lo mínimo para crear la preferencia", () =
     expect(JSON.stringify(datos)).not.toContain(CLIENTE.nombre);
     expect(JSON.stringify(datos)).not.toContain(CLIENTE.telefono);
     expect(await leerPagoParaLink(workerDb, randomUUID())).toBeNull();
+  });
+});
+
+describe("turnia_app no puede plantar preferencia ni link al insertar o actualizar (B1, A1)", () => {
+  /** Staff rechaza el pago pendiente (puede: pendiente → rechazado) y deja el turno pendiente_sena sin pago vivo. */
+  async function liberarPago(t: Tenant, turnoId: string) {
+    await appDb.transaction(async (tx) => {
+      await tx.execute(
+        sql`select set_config('app.usuario_id', ${t.staff}, true), set_config('app.negocio_id', ${t.negocioId}, true)`,
+      );
+      await tx.execute(sql`update pago set estado = 'rechazado' where turno_id = ${turnoId}`);
+    });
+  }
+  const comoStaff = (t: Tenant, consulta: ReturnType<typeof sql>) =>
+    appDb.transaction(async (tx) => {
+      await tx.execute(
+        sql`select set_config('app.usuario_id', ${t.staff}, true), set_config('app.negocio_id', ${t.negocioId}, true)`,
+      );
+      await tx.execute(consulta);
+    });
+
+  it("la repro del verificador: insertar un pago pendiente con preferencia y link falla con 42501", async () => {
+    const t = await crearTenant();
+    const { turno } = await reservar(t);
+    await liberarPago(t, turno.id);
+
+    expect(
+      await sqlstate(
+        comoStaff(
+          t,
+          sql`insert into pago (negocio_id, turno_id, monto, preferencia_id, link_pago)
+              values (${t.negocioId}, ${turno.id}, 3000, 'evil-pref', 'https://evil.example/pay')`,
+        ),
+      ),
+    ).toBe("42501");
+    for (const columna of [
+      "link_pago",
+      "link_error",
+      "preferencia_id",
+      "mp_payment_id",
+      "estado",
+    ]) {
+      const valor =
+        columna === "link_pago"
+          ? "'https://evil.example/pay'"
+          : columna === "estado"
+            ? "'pendiente'"
+            : "'x'";
+      expect(
+        await sqlstate(
+          comoStaff(
+            t,
+            sql.raw(
+              `insert into pago (negocio_id, turno_id, monto, ${columna}) values ('${t.negocioId}', '${turno.id}', 3000, ${valor})`,
+            ),
+          ),
+        ),
+      ).toBe("42501");
+    }
+    expect(
+      (await q("select count(*)::int as n from pago where turno_id = $1", [turno.id]))[0],
+    ).toEqual({ n: 1 });
+  });
+
+  it("lo que reservarConSena necesita sigue funcionando: insertar solo negocio, turno y monto", async () => {
+    const t = await crearTenant();
+    const { turno } = await reservar(t);
+    await liberarPago(t, turno.id);
+    await comoStaff(
+      t,
+      sql`insert into pago (negocio_id, turno_id, monto) values (${t.negocioId}, ${turno.id}, 3000)`,
+    );
+    expect(await obtenerLinkSena(appDb, asStaff(t), turno.id)).toEqual({
+      estado: "pendiente",
+      link: null,
+      linkError: null,
+    });
+  });
+
+  it("guard (defensa en profundidad): ningún rol inserta un pago con preferencia, link o error (23514)", async () => {
+    const t = await crearTenant();
+    const { turno } = await reservar(t);
+    await q("update pago set estado = 'rechazado' where turno_id = $1", [turno.id]);
+    for (const columnas of [
+      "preferencia_id = 'p'",
+      "link_pago = 'https://x.example/'",
+      "link_error = 'mp_red'",
+    ]) {
+      const [columna, valor] = columnas.split(" = ") as [string, string];
+      expect(
+        await sqlstate(
+          adminDbPool.query(
+            `insert into pago (negocio_id, turno_id, monto, ${columna}) values ($1, $2, 3000, ${valor})`,
+            [t.negocioId, turno.id],
+          ),
+        ),
+      ).toBe("23514");
+    }
+  });
+
+  it("turnia_app ya no puede escribir preferencia_id (solo el worker crea preferencias): 42501", async () => {
+    const t = await crearTenant();
+    await reservar(t);
+    expect(await sqlstate(comoStaff(t, sql`update pago set preferencia_id = 'junk'`))).toBe(
+      "42501",
+    );
+  });
+});
+
+describe("listarPagosSinLink (worker): los pagos cuyo job se perdió (A2)", () => {
+  const buscar = async (ahora: Date, minAntiguedadMs = 60_000) =>
+    (await listarPagosSinLink(workerDb, { ahora, limite: 1000, minAntiguedadMs })).map(
+      (p) => p.pagoId,
+    );
+
+  it("devuelve el pago pendiente sin link ni error, con turno vigente y más viejo que el mínimo", async () => {
+    const t = await crearTenant();
+    const { pago } = await reservar(t);
+    const lista = await listarPagosSinLink(workerDb, {
+      ahora: min(AHORA, 1),
+      limite: 1000,
+      minAntiguedadMs: 0,
+    });
+    expect(lista).toContainEqual({ pagoId: pago.id, negocioId: t.negocioId });
+    // El pago nació "ahora" (reloj real, 2026): con una antigüedad mínima enorme todavía es muy reciente.
+    expect(await buscar(min(AHORA, 1), 20 * 365 * 24 * 3_600_000)).not.toContain(pago.id);
+  });
+
+  it("excluye lo que ya tiene link o error y lo que dejó de esperar la seña (plazo vencido)", async () => {
+    const t = await crearTenant();
+    const conLink = (await reservar(t, "10:00")).pago;
+    const conError = (await reservar(t, "11:00")).pago;
+    const sinNada = (await reservar(t, "12:00")).pago;
+    await registrarLinkDePago(workerDb, {
+      pagoId: conLink.id,
+      preferenciaId: pref,
+      link: LINK,
+      ahora: AHORA,
+    });
+    await marcarLinkNoDisponible(workerDb, {
+      pagoId: conError.id,
+      codigo: "mp_no_conectado",
+      ahora: AHORA,
+    });
+
+    const vigente = await buscar(min(AHORA, 5), 0);
+    expect(vigente).toContain(sinNada.id);
+    expect(vigente).not.toContain(conLink.id);
+    expect(vigente).not.toContain(conError.id);
+    // Pasado el plazo (vence_at = +30 min) ya no vale la pena crear un link.
+    expect(await buscar(min(AHORA, 31), 0)).not.toContain(sinNada.id);
+  });
+
+  it("no incluye pagos que dejaron de estar pendientes", async () => {
+    const t = await crearTenant();
+    const { pago } = await reservar(t);
+    await vencerPendientes(workerDb, { ahora: min(AHORA, 31), limite: 100 });
+    expect(await buscar(min(AHORA, 5), 0)).not.toContain(pago.id);
+  });
+
+  it("valida los parámetros", async () => {
+    for (const input of [
+      { ahora: AHORA, limite: 0, minAntiguedadMs: 0 },
+      { ahora: AHORA, limite: 10, minAntiguedadMs: -1 },
+    ]) {
+      expect(await codigoPago(listarPagosSinLink(workerDb, input))).toBe("datos_invalidos");
+    }
   });
 });

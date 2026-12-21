@@ -24,7 +24,8 @@ const porDefecto: DepsReservaConSena = {
 };
 
 /**
- * The way web code books a turno with seña: `reservarConSena` (turno `pendiente_sena` + `pago`)
+ * Entry point for booking a turno with seña (no production caller yet: the booking UI arrives with
+ * the bot in Phase 5; `obtenerLinkSena` of `@turnia/db` is its read counterpart). The way web code books: `reservarConSena` (turno `pendiente_sena` + `pago`)
  * and, when there is a seña to pay, enqueues `crear-link-sena` so the worker creates the Mercado
  * Pago link. The booking never depends on Redis: if the queue is down or slow the turno stays
  * pending, the pago shows no link and the turno follows its normal expiry (S6); the warning only

@@ -448,6 +448,9 @@ export const pago = pgTable(
     reembolsadoAt: timestamp("reembolsado_at", { withTimezone: true }),
     // Intentos de reembolso ya resueltos (reembolsado o fallido); con 5 fallos ya no se reintenta solo.
     reembolsoIntentos: integer("reembolso_intentos").notNull().default(0),
+    // Rechazos DEFINITIVOS de MP entre esos intentos: rotan la clave de idempotencia del reembolso
+    // (un error transitorio reusa la clave; un rechazo, no). Siempre <= reembolso_intentos.
+    reembolsoRechazos: integer("reembolso_rechazos").notNull().default(0),
     // Código corto y sanitizado (nunca texto del proveedor ni SQL).
     ultimoError: text("ultimo_error"),
   },
@@ -484,6 +487,10 @@ export const pago = pgTable(
         AND (${table.estado} = 'reembolsado') = (${table.reembolsoId} IS NOT NULL AND ${table.reembolsadoAt} IS NOT NULL)`,
     ),
     check("pago_reembolso_intentos_check", sql`${table.reembolsoIntentos} >= 0`),
+    check(
+      "pago_reembolso_rechazos_check",
+      sql`${table.reembolsoRechazos} >= 0 AND ${table.reembolsoRechazos} <= ${table.reembolsoIntentos}`,
+    ),
     check("pago_ultimo_error_check", sql`length(${table.ultimoError}) <= 100`),
     check(
       "pago_link_check",

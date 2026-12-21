@@ -1,7 +1,11 @@
-import { COLA_PAGOS, JOB_CREAR_LINK_SENA } from "@turnia/core";
+import { COLA_PAGOS, encolarCrearLinkSena, JOB_CREAR_LINK_SENA } from "@turnia/core";
 import { type Job, Queue, UnrecoverableError, Worker } from "bullmq";
 import type { Redis } from "ioredis";
 import { type DepsLink, ejecutarCrearLinkSena } from "./crear-link.js";
+import {
+  ejecutarEncolarLinksPendientes,
+  JOB_ENCOLAR_LINKS_PENDIENTES,
+} from "./links-pendientes.js";
 import { ejecutarProcesarPago, JOB_PROCESAR_PAGO } from "./procesar-pago.js";
 import { ejecutarReconciliar, JOB_RECONCILIAR_WEBHOOKS } from "./reconciliar.js";
 import {
@@ -31,6 +35,7 @@ export interface OpcionesSistemaPagos extends DepsPagos {
     reembolsosMs: number;
     reintentarMs: number;
     reconciliarMs: number;
+    linksPendientesMs: number;
   };
   /** Run the refund job right after a payment that must be refunded (default true). */
   dispararReembolsos?: boolean;
@@ -55,6 +60,7 @@ export function crearSistemaPagos(o: OpcionesSistemaPagos): SistemaPagos {
     reembolsosMs: 30_000,
     reintentarMs: 60_000,
     reconciliarMs: 5 * 60_000,
+    linksPendientesMs: 60_000,
   };
   const dispararReembolsos = o.dispararReembolsos ?? true;
   const deps: DepsLink = {
@@ -94,6 +100,10 @@ export function crearSistemaPagos(o: OpcionesSistemaPagos): SistemaPagos {
       }
       case JOB_CREAR_LINK_SENA:
         return { resultado: await ejecutarCrearLinkSena(deps, job) };
+      case JOB_ENCOLAR_LINKS_PENDIENTES:
+        return ejecutarEncolarLinksPendientes(deps, (payload) =>
+          encolarCrearLinkSena(queue, payload),
+        );
       case JOB_RECONCILIAR_WEBHOOKS:
         return ejecutarReconciliar(deps, encolarEvento);
       case JOB_VENCER_PENDIENTES:
@@ -124,6 +134,7 @@ export function crearSistemaPagos(o: OpcionesSistemaPagos): SistemaPagos {
         [JOB_REEMBOLSOS, intervalos.reembolsosMs],
         [JOB_REINTENTAR_REEMBOLSOS, intervalos.reintentarMs],
         [JOB_RECONCILIAR_WEBHOOKS, intervalos.reconciliarMs],
+        [JOB_ENCOLAR_LINKS_PENDIENTES, intervalos.linksPendientesMs],
       ] as const) {
         await queue.upsertJobScheduler(id, { every }, { name: id, data: {}, opts: opciones });
       }

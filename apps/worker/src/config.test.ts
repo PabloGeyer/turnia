@@ -109,6 +109,23 @@ describe("configuración de pagos (Fase 4)", () => {
     expect(() =>
       getNotificationUrl({ NODE_ENV: "production", MP_NOTIFICATION_URL: "http://x.example/w" }),
     ).toThrow("MP_NOTIFICATION_URL must be an https URL in production");
+    // En producción tiene que apuntar al endpoint del webhook (un typo dejaría los pagos sin avisar).
+    for (const mala of [
+      "https://turnia.example/",
+      "https://turnia.example/webhooks/otro",
+      "https://turnia.example/webhooks/mercadopago/extra",
+      "https://turnia.example/api",
+    ]) {
+      expect(() =>
+        getNotificationUrl({ NODE_ENV: "production", MP_NOTIFICATION_URL: mala }),
+      ).toThrow("MP_NOTIFICATION_URL must end with /webhooks/mercadopago in production");
+    }
+    expect(
+      getNotificationUrl({
+        NODE_ENV: "production",
+        MP_NOTIFICATION_URL: "https://turnia.example/prefijo/webhooks/mercadopago",
+      }),
+    ).toBe("https://turnia.example/prefijo/webhooks/mercadopago");
     expect(() => getNotificationUrl({ MP_NOTIFICATION_URL: "no es una url" })).toThrow(
       "MP_NOTIFICATION_URL must be a valid URL",
     );

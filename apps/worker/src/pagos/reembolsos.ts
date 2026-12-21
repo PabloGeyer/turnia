@@ -4,6 +4,7 @@ import {
   registrarReembolso,
   reintentarReembolsosFallidos,
 } from "@turnia/db";
+import { ErrorPagos } from "@turnia/pagos";
 import { clasificar } from "./errores.js";
 import { type DepsPagos, obtenerAccessToken } from "./tokens.js";
 
@@ -12,14 +13,16 @@ export const JOB_REINTENTAR_REEMBOLSOS = "reintentar-reembolsos";
 const LOTE_POR_DEFECTO = 50;
 
 /**
- * `X-Idempotency-Key` of a refund request: the pago plus the attempt number (`reembolso_intentos`
- * already recorded + 1). Stable within one attempt — a crash between MP's answer and the record, or
- * two runs at once, repeat the same key and MP does not refund twice — but new for each retry:
- * MP keeps the answer stored under a key, so retrying a refund it rejected with the same key would
- * only replay that rejection. 64 characters at most, `[A-Za-z0-9_-]`.
+ * `X-Idempotency-Key` of a refund request: the pago plus the number of the attempt as MP sees it
+ * (`reembolso_rechazos` — the definite rejections already recorded — + 1). The key rotates ONLY after
+ * MP definitively rejected the refund: MP keeps the answer stored under a key, so retrying a rejected
+ * refund with the same key would just replay the rejection. After a transient failure (network, rate
+ * limit, timeout) the request may have reached MP, so the retry repeats the same key and MP cannot
+ * refund twice; so do a crash between MP's answer and our record, or two runs at once.
+ * 64 characters at most, `[A-Za-z0-9_-]`.
  */
-export function claveReembolso(pago: { id: string; reembolsoIntentos: number }): string {
-  return `turnia-reembolso-${pago.id}-a${pago.reembolsoIntentos + 1}`;
+export function claveReembolso(pago: { id: string; reembolsoRechazos: number }): string {
+  return `turnia-reembolso-${pago.id}-a${pago.reembolsoRechazos + 1}`;
 }
 
 /**
@@ -57,11 +60,16 @@ export async function ejecutarReembolsos(
         });
         resultado =
           r.estado === "rechazado"
-            ? { estado: "reembolso_fallido", error: "mp_rechazado" }
+            ? { estado: "reembolso_fallido", error: "mp_rechazado", definitivo: true }
             : { estado: "reembolsado", reembolsoId: r.reembolsoId };
       } catch (error) {
         const { codigo } = clasificar(error);
-        resultado = { estado: "reembolso_fallido", error: codigo };
+        resultado = {
+          estado: "reembolso_fallido",
+          error: codigo,
+          // Only MP's explicit rejection is definite; anything else may be retried with the same key.
+          definitivo: error instanceof ErrorPagos && error.codigo === "rechazado",
+        };
       }
       const registrado = await registrarReembolso(deps.db, {
         pagoId: pago.id,

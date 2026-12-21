@@ -733,6 +733,13 @@
           "notNull": true,
           "default": 0
         },
+        "reembolso_rechazos": {
+          "name": "reembolso_rechazos",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "ultimo_error": {
           "name": "ultimo_error",
           "type": "text",
@@ -843,6 +850,10 @@
         "pago_reembolso_intentos_check": {
           "name": "pago_reembolso_intentos_check",
           "value": "\"pago\".\"reembolso_intentos\" >= 0"
+        },
+        "pago_reembolso_rechazos_check": {
+          "name": "pago_reembolso_rechazos_check",
+          "value": "\"pago\".\"reembolso_rechazos\" >= 0 AND \"pago\".\"reembolso_rechazos\" <= \"pago\".\"reembolso_intentos\""
         },
         "pago_ultimo_error_check": {
           "name": "pago_ultimo_error_check",

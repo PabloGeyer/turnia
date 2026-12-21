@@ -48,6 +48,7 @@ CREATE TABLE "pago" (
 	"reembolso_id" text,
 	"reembolsado_at" timestamp with time zone,
 	"reembolso_intentos" integer DEFAULT 0 NOT NULL,
+	"reembolso_rechazos" integer DEFAULT 0 NOT NULL,
 	"ultimo_error" text,
 	CONSTRAINT "pago_proveedor_payment_unique" UNIQUE("proveedor","mp_payment_id"),
 	CONSTRAINT "pago_proveedor_preferencia_unique" UNIQUE("proveedor","preferencia_id"),
@@ -61,6 +62,7 @@ CREATE TABLE "pago" (
           OR "pago"."reembolso_motivo" IN ('cancelado_cliente', 'cancelado_negocio', 'pago_tardio', 'pago_duplicado', 'monto_distinto'))
         AND ("pago"."estado" = 'reembolsado') = ("pago"."reembolso_id" IS NOT NULL AND "pago"."reembolsado_at" IS NOT NULL)),
 	CONSTRAINT "pago_reembolso_intentos_check" CHECK ("pago"."reembolso_intentos" >= 0),
+	CONSTRAINT "pago_reembolso_rechazos_check" CHECK ("pago"."reembolso_rechazos" >= 0 AND "pago"."reembolso_rechazos" <= "pago"."reembolso_intentos"),
 	CONSTRAINT "pago_ultimo_error_check" CHECK (length("pago"."ultimo_error") <= 100),
 	CONSTRAINT "pago_link_check" CHECK ("pago"."link_pago" IS NULL OR ("pago"."link_pago" ~ '^https://[^/@[:space:]]+(/[^[:space:]]*)?$' AND length("pago"."link_pago") <= 2048)),
 	CONSTRAINT "pago_link_consistente_check" CHECK ("pago"."link_pago" IS NULL OR ("pago"."preferencia_id" IS NOT NULL AND "pago"."link_error" IS NULL)),
@@ -289,6 +291,12 @@ DECLARE
   t record;
 BEGIN
   IF TG_OP = 'INSERT' THEN
+    -- Preferencia y link de pago los escribe SOLO el worker, con un UPDATE posterior: ningun
+    -- INSERT (de ningun rol) puede traerlos (defensa en profundidad sobre los GRANT por columna).
+    IF NEW.preferencia_id IS NOT NULL OR NEW.link_pago IS NOT NULL OR NEW.link_error IS NOT NULL THEN
+      RAISE EXCEPTION 'pago cannot be inserted with preferencia_id, link_pago or link_error'
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_insert_sin_link';
+    END IF;
     IF NEW.estado = 'reembolso_pendiente' THEN
       IF NEW.reembolso_motivo IS NULL OR NEW.reembolso_motivo NOT IN ('pago_duplicado', 'monto_distinto') THEN
         RAISE EXCEPTION 'pago can only be inserted already refundable for pago_duplicado or monto_distinto'
@@ -355,6 +363,14 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'pago %: invalid transition % -> %', OLD.id, OLD.estado, NEW.estado
       USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_estado_transicion';
+  END IF;
+
+  -- reembolso_rechazos (rechazos definitivos de MP: rotan la clave de idempotencia del reembolso):
+  -- nunca baja y sube de a 1.
+  IF NEW.reembolso_rechazos < OLD.reembolso_rechazos
+     OR NEW.reembolso_rechazos > OLD.reembolso_rechazos + 1 THEN
+    RAISE EXCEPTION 'pago %: reembolso_rechazos only grows by one', OLD.id
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_reembolso_rechazos';
   END IF;
 
   -- Reintento de reembolso acotado: a los 5 intentos fallidos no se reintenta mas.
@@ -456,12 +472,18 @@ GRANT EXECUTE ON FUNCTION public.mp_conexion_estado() TO turnia_app;
 
 -- pago: cualquier miembro lee e inserta (el staff reserva); turnia_app solo
 -- puede mover pendiente -> rechazado (cancelar un pendiente_sena) y aprobado ->
--- reembolso_pendiente (cancelar con pago), fijar preferencia_id y trasladar el
--- pago a un turno reprogramado. NUNCA aprobar ni tocar mp_payment_id/monto
+-- reembolso_pendiente (cancelar con pago) y trasladar el pago a un turno
+-- reprogramado. NUNCA aprobar ni tocar mp_payment_id/monto
 -- (column grants + politicas + trigger pago_validar). Sin DELETE.
-GRANT SELECT, INSERT ON pago TO turnia_app;
+-- INSERT solo de las tres columnas que reservarConSena necesita (estado nace 'pendiente'): ni
+-- preferencia_id, link_pago, link_error, mp_payment_id ni reembolso_* (nadie con turnia_app planta
+-- un link de pago ajeno). UPDATE sin preferencia_id: las preferencias las crea el worker.
+-- Un INSERT de drizzle nombra TODAS las columnas (DEFAULT) y falla con 42501: usar columnas explicitas.
+GRANT SELECT ON pago TO turnia_app;
 --> statement-breakpoint
-GRANT UPDATE (estado, preferencia_id, turno_id, reembolso_motivo, reembolso_solicitado_at, actualizado_at)
+GRANT INSERT (negocio_id, turno_id, monto) ON pago TO turnia_app;
+--> statement-breakpoint
+GRANT UPDATE (estado, turno_id, reembolso_motivo, reembolso_solicitado_at, actualizado_at)
   ON pago TO turnia_app;
 --> statement-breakpoint
 CREATE POLICY pago_select ON pago FOR SELECT TO turnia_app
@@ -489,7 +511,7 @@ CREATE POLICY pago_update ON pago FOR UPDATE TO turnia_app
 -- ver la politica pago_worker_insert); jamas un pendiente ni un aprobado.
 GRANT SELECT, UPDATE (estado, mp_payment_id, aprobado_at, reembolso_id, reembolso_motivo,
                       reembolso_solicitado_at, reembolsado_at, reembolso_intentos,
-                      ultimo_error, actualizado_at, preferencia_id, link_pago, link_error)
+                      reembolso_rechazos, ultimo_error, actualizado_at, preferencia_id, link_pago, link_error)
   ON pago TO turnia_worker;
 --> statement-breakpoint
 GRANT INSERT (negocio_id, turno_id, monto, estado, mp_payment_id, aprobado_at,

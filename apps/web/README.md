@@ -143,8 +143,8 @@ proveedor). Sin `GROQ_API_KEY` el banner dice "Modo de prueba: la transcripción
 - **Link de pago de la seña (Fase 4 · T6, S1, S5).** Quien reserva con seña usa `reservarConSenaYEncolar`
   (`src/server/pagos/reservar-con-sena.ts`): llama a `reservarConSena` y, si hay pago, encola `crear-link-sena` en la cola
   `pagos` (nombre, payload y opciones de `@turnia/core`; el productor con BullMQ vive solo en `src/server/pagos/encolar-link.ts`,
-  que usa `REDIS_URL`). La reserva nunca depende de Redis: si la cola falla o tarda más de 3 s se registra
-  `pago.link_no_encolado` (solo el id del pago) y el turno sigue su vencimiento normal. El worker crea el link (la web no lee
+  que usa `REDIS_URL`). `reservarConSenaYEncolar` y `obtenerLinkSena` son los puntos de entrada documentados: **todavía no tienen un llamador de producción** (la UI de reservas llega con el bot en la Fase 5; acá no se construye una). La reserva nunca depende de Redis: si la cola falla o tarda más de 3 s se registra
+  `pago.link_no_encolado` (solo el id del pago) y el turno sigue su vencimiento normal, y el job `encolar-links-pendientes` del worker lo vuelve a encolar en el siguiente minuto. El worker crea el link (la web no lee
   tokens). `/panel/pagos` muestra por cada seña pendiente el enlace "Link de pago", "Creando el link de pago…" o el motivo
   ("Mercado Pago no conectado"). `obtenerLinkSena` (de `@turnia/db`) devuelve `{ estado, link, linkError }` a cualquier miembro.
 - **Staff.** `mp_cuenta` no tiene política para el staff (RLS): no lee tokens ni el id de la cuenta. Aun así `/panel/pagos` le

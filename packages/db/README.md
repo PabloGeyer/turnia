@@ -281,7 +281,7 @@ limita son los GRANTs por columna:
 |---|---|---|
 | `webhook_evento` | `SELECT`, `INSERT`, `UPDATE (procesado_at, resultado, fallido_at, reproceso_intentos, reproceso_proximo_at, abandonado_at)`; sin `DELETE` | **nada** (`42501`, ni con tenant) |
 | `mp_cuenta` | `SELECT (negocio_id, mp_user_id, access_token_cifrado, refresh_token_cifrado, expira_at)` y `UPDATE (access_token_cifrado, refresh_token_cifrado, expira_at)` (renovar tokens); no lee `scope` ni `conectado_at` | solo owners (`SELECT/INSERT/UPDATE/DELETE`) |
-| `pago` | `SELECT`; `UPDATE` de estado, `mp_payment_id`, `aprobado_at`, `reembolso_*`, `reembolso_intentos`, `ultimo_error`; `INSERT (negocio_id, turno_id, monto, estado, mp_payment_id, aprobado_at, reembolso_motivo, reembolso_solicitado_at, actualizado_at)` **solo** de pagos que nacen `reembolso_pendiente` con motivo `pago_duplicado`/`monto_distinto` (política `pago_worker_insert` + trigger); nunca `monto` (`42501`) | miembros: `SELECT`, `INSERT`; `UPDATE (estado, preferencia_id, turno_id, reembolso_motivo, reembolso_solicitado_at, actualizado_at)`, sin `DELETE` |
+| `pago` | `SELECT`; `UPDATE` de estado, `mp_payment_id`, `aprobado_at`, `reembolso_*`, `reembolso_intentos`, `reembolso_rechazos`, `ultimo_error`, `preferencia_id`, `link_pago`, `link_error`; `INSERT (negocio_id, turno_id, monto, estado, mp_payment_id, aprobado_at, reembolso_motivo, reembolso_solicitado_at, actualizado_at)` **solo** de pagos que nacen `reembolso_pendiente` con motivo `pago_duplicado`/`monto_distinto` (política `pago_worker_insert` + trigger); nunca `monto` (`42501`) | miembros: `SELECT`; `INSERT (negocio_id, turno_id, monto)` **únicamente** (el pago nace `pendiente`: nombrar `estado`, `preferencia_id`, `link_pago`, `link_error`, `mp_payment_id` o `reembolso_*` es `42501`; el trigger además rechaza —`pago_insert_sin_link`, `23514`— cualquier INSERT con preferencia, link o error); `UPDATE (estado, turno_id, reembolso_motivo, reembolso_solicitado_at, actualizado_at)`, sin `preferencia_id` ni `DELETE` |
 | `turno` | `SELECT (id, negocio_id, profesional_id, servicio_id, inicio, fin, estado, sena_monto, vence_at, cancelado_at)` y `UPDATE (estado, cancelado_at, vence_at)`. **Sin** `cliente_nombre`, `cliente_telefono`, `precio`, `ocupado_hasta` ni `created_at`: `SELECT *` o leer el teléfono falla con `42501` | igual que antes (0008) |
 
 Además `EXECUTE` en `app_setting_uuid`, `es_miembro` y `es_owner` (las políticas PUBLIC de `turno` las evalúan
@@ -307,6 +307,9 @@ fijado, tablas con `public.`, mismo criterio que 0010):
   de estados contra el trigger y los compara con la tabla de core, así que no pueden divergir.
 - `reembolso_intentos` (`pago_reembolso_intentos`): nunca baja y sube de a 1; con 5 intentos fallidos el pago queda
   `reembolso_fallido` y la base rechaza `fallido → pendiente`.
+- `reembolso_rechazos` (`pago_reembolso_rechazos`, CHECK `<= reembolso_intentos`): cuántos de esos intentos MP los **rechazó definitivamente**
+  (un error de red, rate limit o timeout no cuenta); nunca baja y sube de a 1. El worker rota la clave de idempotencia del
+  reembolso solo cuando sube (ver `apps/worker`).
 - CHECKs de consistencia: `aprobado`/`reembolso_*` ⇔ `mp_payment_id` y `aprobado_at`; `reembolso_*` ⇔ motivo
   (`cancelado_cliente`, `cancelado_negocio`, `pago_tardio`, `pago_duplicado`, `monto_distinto`) y `reembolso_solicitado_at`; `reembolsado` ⇔
   `reembolso_id` y `reembolsado_at`.
@@ -328,8 +331,8 @@ cualquier otra salida de `pendiente_sena` y `reservado → pendiente_sena` se re
   `vence_at = min(ahora + sena_plazo_pago_minutos, inicio)` (nunca más allá del inicio) y crea el `pago`
   `pendiente` por el snapshot de `sena_monto`, en la misma transacción. Con seña 0 es idéntico a `reservarTurno`
   (`reservado`, sin `vence_at`, `pago: null`).
-- `registrarPreferencia(db, ctx, { pagoId, preferenciaId, ahora })`: guarda la preferencia del link (una vez;
-  repetir la misma es no-op).
+- `registrarPreferencia` **se eliminó**: `turnia_app` ya no puede escribir `preferencia_id` (ni insertar un pago con
+  preferencia o link); las preferencias y el link los guarda solo el worker con `registrarLinkDePago` (ver "Link de pago de la seña").
 - `cancelarTurno(db, ctx, { turnoId, ahora, quienCancela? })` — **cambio compatible**: `quienCancela` es
   `"cliente"` (default, comportamiento anterior) o `"negocio"`. Negocio: siempre reembolsable (S8,
   `reembolsable: true`, `reembolso = sena_monto`). Cliente: según `sena_reembolsable_hasta_horas`. Con un pago
@@ -381,7 +384,7 @@ cualquier otra salida de `pendiente_sena` y `reservado → pendiente_sena` se re
 
 **Concurrencia.** Todo camino que escribe `pago` bloquea primero la fila del `turno` (`FOR UPDATE`) y después la del
 pago: un solo orden de locks, sin deadlocks entre `confirmarPago`, `vencerPendientes`, `cancelarTurno`,
-`registrarReembolso` y `registrarPreferencia`. Las reservas siguen serializadas por el advisory lock por
+`registrarReembolso` y `registrarLinkDePago`. Las reservas siguen serializadas por el advisory lock por
 profesional. Los tests corren 10 veces confirmar ∥ vencer y confirmar ∥ cancelar sobre el mismo turno.
 
 **Constantes duplicadas a unificar** con `@turnia/core`: los motivos de reembolso (`cancelado_cliente`,
@@ -426,8 +429,11 @@ fija el link una vez y solo mientras el pago está `pendiente`. Para armar el t�
 | `marcarLinkNoDisponible(db, { pagoId, codigo, ahora })` | worker | Deja el código (sanitizado) en un pago pendiente sin link; el turno sigue su vencimiento normal. |
 | `obtenerLinkSena(db, ctx, turnoId)` | app | `{ estado, link, linkError }` del pago vigente del turno para cualquier miembro del negocio activo; `null` si no hay pago (o es de otro negocio). |
 
-`registrarPreferencia` (app) sigue existiendo y no escribe el link: el único camino que guarda `link_pago` es
-`registrarLinkDePago`.
+`listarPagosSinLink(db, { ahora, limite, minAntiguedadMs })` (worker) devuelve los pagos `pendiente` sin link ni error cuyo turno sigue
+`pendiente_sena` con plazo por delante y que tienen más de `minAntiguedadMs`: son los que perdieron su job (Redis caído al reservar); el
+worker los vuelve a encolar. **El único camino que guarda `preferencia_id` y `link_pago` es `registrarLinkDePago`** (worker): `turnia_app`
+no puede escribirlos ni con UPDATE ni con INSERT (grants por columna + trigger), así que ningún miembro puede plantar un link ajeno.
+Los `INSERT` de `reservarConSena` usan SQL con columnas explícitas (un `insert` de drizzle nombra todas las columnas y chocaría con el grant).
 
 ## Configuración (Fase 3 · T2)
 

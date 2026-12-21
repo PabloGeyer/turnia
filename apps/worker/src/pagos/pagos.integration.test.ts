@@ -34,6 +34,7 @@ import { crearConexionRedis } from "../ejemplo.js";
 import { createHealthServer } from "../health.js";
 import { crearSistemaPagos, type SistemaPagos } from "./cola.js";
 import { ejecutarCrearLinkSena } from "./crear-link.js";
+import { ejecutarEncolarLinksPendientes } from "./links-pendientes.js";
 import { ejecutarReconciliar } from "./reconciliar.js";
 import { ejecutarReembolsos, ejecutarReintentos } from "./reembolsos.js";
 import { ejecutarVencer } from "./vencer.js";
@@ -817,13 +818,14 @@ describe("reembolso inmediato", () => {
 });
 
 describe("programación de jobs repetibles", () => {
-  it("programar() deja vencer-pendientes, reembolsos, reintentar-reembolsos y reconciliar-webhooks como repetibles e idempotentes", async () => {
+  it("programar() deja vencer-pendientes, reembolsos, reintentar-reembolsos, reconciliar-webhooks y encolar-links-pendientes como repetibles e idempotentes", async () => {
     await sistema.programar();
     await sistema.programar();
 
     const schedulers = await sistema.queue.getJobSchedulers();
     const nombres = schedulers.map(({ name }) => name).sort();
     expect(nombres).toEqual([
+      "encolar-links-pendientes",
       "reconciliar-webhooks",
       "reembolsos",
       "reintentar-reembolsos",
@@ -1262,5 +1264,210 @@ describe("la misma cuenta de MP conectada en dos negocios (S3)", () => {
     expect(consultas).toHaveLength(2);
     expect(consultas[0]).toBe(tokenPrimero);
     expect(consultas[1]).not.toBe(tokenPrimero);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fixes de la segunda verificación (A1–A3)
+// ---------------------------------------------------------------------------
+
+describe("preferencia huérfana (A1)", () => {
+  it("un pago con preferencia pero sin link no queda mudo: el job marca link_error y no deja una preferencia colgada", async () => {
+    const t = await crearTenant();
+    const { turno, pago } = await reservar(t);
+    // Estado imposible para turnia_app (ya no tiene el grant) pero que el worker no debe dar por bueno.
+    await q("update pago set preferencia_id = 'junk' where id = $1", [pago.id]);
+
+    await expect(
+      ejecutarCrearLinkSena(depsLink(), {
+        data: { negocioId: t.negocioId, pagoId: pago.id },
+        attemptsMade: 0,
+        opts: { attempts: 3 },
+      }),
+    ).rejects.toMatchObject({ name: "UnrecoverableError" });
+
+    expect((await pagoDeTurno(turno.id))[0]).toMatchObject({
+      link_pago: null,
+      link_error: "preferencia_huerfana",
+    });
+    expect(logs.some((l) => l.evento === "pago.link_fallo")).toBe(true);
+  });
+
+  it("si la otra ejecución sí guardó el link, es un duplicado inocente (ya_tenia_link)", async () => {
+    const t = await crearTenant();
+    const { pago } = await reservar(t);
+    const job = {
+      data: { negocioId: t.negocioId, pagoId: pago.id },
+      attemptsMade: 0,
+      opts: { attempts: 3 },
+    };
+    expect(await ejecutarCrearLinkSena(depsLink(), job)).toBe("creado");
+    expect(await ejecutarCrearLinkSena(depsLink(), job)).toBe("ya_tenia_link");
+  });
+});
+
+describe("encolar-links-pendientes: el job perdido por Redis (A2)", () => {
+  const enviar = (e: { negocioId: string; pagoId: string }) =>
+    encolarCrearLinkSena(sistema.queue, e);
+  const reloj2 = () => {
+    reloj = min(AHORA, 2);
+  };
+
+  async function esperarLinkDe(turnoId: string) {
+    const limite = Date.now() + 10_000;
+    while (Date.now() < limite) {
+      const [p] = await pagoDeTurno(turnoId);
+      if (p?.link_pago || p?.link_error) return p;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error("el link no se creó a tiempo");
+  }
+
+  it("reserva cuyo encolado se perdió → el barrido lo encola → el link se crea", async () => {
+    const t = await crearTenant();
+    const { turno } = await reservar(t); // la web no pudo encolar (Redis caído): no hay job
+    reloj2();
+
+    const r = await ejecutarEncolarLinksPendientes(deps(), enviar);
+
+    expect(r).toEqual({ encolados: 1 });
+    const pago = await esperarLinkDe(turno.id);
+    expect(String(pago.link_pago)).toMatch(/^https:/);
+    expect(falso.links).toHaveLength(1);
+    // Con el link guardado el barrido ya no lo toca.
+    expect(await ejecutarEncolarLinksPendientes(deps(), enviar)).toEqual({ encolados: 0 });
+  });
+
+  it("usa el jobId estable de la web: encolar dos veces el mismo pago colapsa en un solo job y una preferencia", async () => {
+    const t = await crearTenant();
+    const { turno, pago } = await reservar(t);
+    reloj2();
+    const ids: string[] = [];
+    const registrar = (e: { negocioId: string; pagoId: string }) => {
+      ids.push(`link-sena-${e.pagoId}`);
+      return enviar(e);
+    };
+
+    await enviar({ negocioId: t.negocioId, pagoId: pago.id }); // el encolado normal de la web
+    await ejecutarEncolarLinksPendientes(deps(), registrar);
+    await ejecutarEncolarLinksPendientes(deps(), registrar);
+    await esperarLinkDe(turno.id);
+
+    expect(new Set(ids)).toEqual(new Set([`link-sena-${pago.id}`]));
+    expect(falso.links).toHaveLength(1);
+    const trabajos = await sistema.queue.getJobs([
+      "completed",
+      "waiting",
+      "active",
+      "delayed",
+      "failed",
+    ]);
+    expect(trabajos.filter((j) => j.id === `link-sena-${pago.id}`)).toHaveLength(1);
+  });
+
+  it("no toca pagos con error, vencidos ni demasiado recientes, y un fallo de la cola no tira el barrido", async () => {
+    const t = await crearTenant();
+    const conError = (await reservar(t, "10:00")).pago;
+    await reservar(t, "11:00");
+    await q("update pago set link_error = 'mp_no_conectado' where id = $1", [conError.id]);
+    reloj2();
+
+    // Demasiado reciente (se acaba de crear para el reloj real): no se mira todavía.
+    expect(
+      await ejecutarEncolarLinksPendientes(
+        { ...deps(), minAntiguedadMs: 20 * 365 * 24 * 3_600_000 },
+        enviar,
+      ),
+    ).toEqual({ encolados: 0 });
+
+    const intentos: string[] = [];
+    const caida = async (e: { negocioId: string; pagoId: string }) => {
+      intentos.push(e.pagoId);
+      throw new Error("ECONNREFUSED redis");
+    };
+    expect(await ejecutarEncolarLinksPendientes(deps(), caida)).toEqual({ encolados: 0 });
+    expect(intentos).toHaveLength(1); // solo el que no tiene error
+    expect(intentos).not.toContain(conError.id);
+    expect(logs.some((l) => l.evento === "pago.links_pendientes_error")).toBe(true);
+    expect(textoLogs()).not.toContain("ECONNREFUSED");
+
+    // Pasado el plazo (30 min) ya no vale la pena.
+    reloj = min(AHORA, 31);
+    expect(await ejecutarEncolarLinksPendientes(deps(), enviar)).toEqual({ encolados: 0 });
+  });
+});
+
+describe("clave de idempotencia del reembolso tras errores transitorios (A3)", () => {
+  async function conReembolso() {
+    const t = await crearTenant();
+    const { turno } = await reservar(t);
+    const paymentId = await pagarEnMp(falso, t, turno.id, { fechaAprobacion: min(AHORA, 5) });
+    reloj = min(AHORA, 6);
+    const { eventoId } = await entregar(paymentId, t.mpUserId);
+    expect(await esperarProcesado(eventoId)).toBe("confirmado");
+    await cancelarTurno(
+      appDb,
+      { usuarioId: t.owner, negocioId: t.negocioId },
+      { turnoId: turno.id, ahora: min(AHORA, 60), quienCancela: "negocio" },
+    );
+    return turno;
+  }
+  function espiar(fallos: ("red" | "rate_limit" | "rechazado")[]) {
+    const claves: string[] = [];
+    const original = proveedor.reembolsar;
+    proveedor = {
+      ...proveedor,
+      reembolsar: (i) => {
+        claves.push(i.idempotencyKey);
+        const f = fallos.shift();
+        if (f === "red") throw new ErrorPagos("red", "Sin conexión");
+        if (f === "rate_limit") throw new ErrorPagos("rate_limit", "Demasiadas consultas", 429);
+        if (f === "rechazado")
+          return Promise.resolve({ reembolsoId: "x", estado: "rechazado" as const });
+        return original(i);
+      },
+    };
+    return claves;
+  }
+  const pasada = async () => {
+    await ejecutarReembolsos(deps());
+    await ejecutarReintentos(deps());
+  };
+
+  it("tras un error transitorio (red, rate limit) el reintento usa LA MISMA clave: MP no puede reembolsar dos veces", async () => {
+    const turno = await conReembolso();
+    const claves = espiar(["red", "rate_limit"]);
+
+    await pasada();
+    await pasada();
+    await pasada(); // ahora sí pasa
+
+    expect(claves).toHaveLength(3);
+    expect(new Set(claves).size).toBe(1);
+    expect(await pagoDeTurno(turno.id)).toMatchObject([
+      { estado: "reembolsado", reembolso_intentos: 3, reembolso_rechazos: 0 },
+    ]);
+    expect(falso.reembolsos).toHaveLength(1);
+  });
+
+  it("solo un rechazo definitivo de MP rota la clave (devuelto como rechazado, o como error rechazado)", async () => {
+    const turno = await conReembolso();
+    const claves = espiar(["red", "rechazado", "red", "rechazado"]);
+
+    await pasada(); // a1: red
+    await pasada(); // a1: rechazado → rota
+    await pasada(); // a2: red
+    await pasada(); // a2: rechazado → rota
+    await pasada(); // a3: éxito
+
+    expect(claves).toHaveLength(5);
+    expect(claves[0]).toBe(claves[1]);
+    expect(claves[2]).not.toBe(claves[1]);
+    expect(claves[2]).toBe(claves[3]);
+    expect(claves[4]).not.toBe(claves[3]);
+    expect(new Set(claves).size).toBe(3);
+    expect(await pagoDeTurno(turno.id)).toMatchObject([
+      { estado: "reembolsado", reembolso_intentos: 5, reembolso_rechazos: 2 },
+    ]);
   });
 });

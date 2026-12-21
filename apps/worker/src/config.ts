@@ -1,4 +1,5 @@
 import { claveDesdeEnv } from "@turnia/core";
+import { WEBHOOK_PATH } from "./pagos/webhook.js";
 
 const DEFAULT_REDIS_URL = "redis://localhost:6379";
 const DEFAULT_HEALTH_PORT = 3001;
@@ -85,7 +86,7 @@ export function getNotificationUrl(env: NodeJS.ProcessEnv = process.env): string
     if (env.NODE_ENV === "production") {
       throw new Error("MP_NOTIFICATION_URL must be set in production");
     }
-    return `http://localhost:${getHealthPort(env)}/webhooks/mercadopago`;
+    return `http://localhost:${getHealthPort(env)}${WEBHOOK_PATH}`;
   }
   let url: URL;
   try {
@@ -95,6 +96,9 @@ export function getNotificationUrl(env: NodeJS.ProcessEnv = process.env): string
   }
   if (env.NODE_ENV === "production" && url.protocol !== "https:") {
     throw new Error("MP_NOTIFICATION_URL must be an https URL in production");
+  }
+  if (env.NODE_ENV === "production" && !url.pathname.endsWith(WEBHOOK_PATH)) {
+    throw new Error(`MP_NOTIFICATION_URL must end with ${WEBHOOK_PATH} in production`);
   }
   return raw;
 }
