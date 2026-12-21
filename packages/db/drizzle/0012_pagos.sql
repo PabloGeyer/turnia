@@ -423,6 +423,37 @@ CREATE POLICY mp_cuenta_worker_update ON mp_cuenta FOR UPDATE TO turnia_worker
   USING (true) WITH CHECK (true);
 --> statement-breakpoint
 
+-- Estado de la conexion para CUALQUIER miembro (el staff no tiene politica sobre
+-- mp_cuenta y no debe ver tokens, ni cifrados): solo { conectado, conectado_at }
+-- del negocio activo. SECURITY DEFINER con row_security = off (como es_miembro);
+-- search_path fijado con pg_temp al final y todo calificado con public.; EXECUTE
+-- solo para turnia_app. Sin contexto de tenant, o sin ser miembro del negocio
+-- activo, devuelve conectado = false (no revela nada).
+CREATE OR REPLACE FUNCTION public.mp_conexion_estado()
+RETURNS TABLE (conectado boolean, conectado_at timestamptz)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+SET row_security = off
+AS $$
+BEGIN
+  -- plpgsql (no sql): el cuerpo no se planifica al crear la funcion, asi que un migrador dueño sin
+  -- BYPASSRLS puede correr la migracion (mp_cuenta tiene FORCE RLS). En ejecucion es igual que es_miembro.
+  RETURN QUERY
+  SELECT (c.negocio_id IS NOT NULL), c.conectado_at
+  FROM (SELECT 1) AS uno
+  LEFT JOIN public.mp_cuenta AS c
+    ON c.negocio_id = public.app_setting_uuid('app.negocio_id')
+   AND public.es_miembro(c.negocio_id);
+END;
+$$;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.mp_conexion_estado() FROM PUBLIC;
+--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION public.mp_conexion_estado() TO turnia_app;
+--> statement-breakpoint
+
 -- pago: cualquier miembro lee e inserta (el staff reserva); turnia_app solo
 -- puede mover pendiente -> rechazado (cancelar un pendiente_sena) y aprobado ->
 -- reembolso_pendiente (cancelar con pago), fijar preferencia_id y trasladar el

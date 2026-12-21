@@ -2,12 +2,13 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { getAppDb } from "@/server/db";
 import { cargarPanel } from "@/server/negocios/panel";
-import { leerCuenta, listarPagos } from "@/server/pagos/cuenta";
+import { estadoConexionMp, leerCuenta, listarPagos } from "@/server/pagos/cuenta";
 import {
   etiquetaEstadoPago,
   etiquetaLinkPago,
   mascararMpUserId,
   mensajeMp,
+  textoConexionStaff,
 } from "@/server/pagos/mensajes";
 import { proveedorPagos } from "@/server/pagos/proveedor";
 import { conectarMpAction, desconectarMpAction } from "./actions";
@@ -39,6 +40,7 @@ export default async function PagosPage({
   const db = getAppDb();
   const cuenta = esOwner ? await leerCuenta(db, ctx) : null;
   const pagos = await listarPagos(db, ctx);
+  const estadoStaff = esOwner ? null : await estadoConexionMp(db, ctx);
 
   return (
     <main>
@@ -79,10 +81,10 @@ export default async function PagosPage({
           </>
         )
       ) : (
-        <p>
-          Solo el dueño puede conectar Mercado Pago. El estado de la conexión es visible solo para
-          el dueño.
-        </p>
+        <>
+          <p>{estadoStaff ? textoConexionStaff(estadoStaff, (d) => fecha.format(d)) : null}</p>
+          <p>Solo el dueño puede conectar o desconectar Mercado Pago.</p>
+        </>
       )}
 
       <h2>Últimos pagos de seña</h2>

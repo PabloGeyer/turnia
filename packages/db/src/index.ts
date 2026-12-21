@@ -12,6 +12,17 @@ export {
   versionDe,
 } from "./config.js";
 export {
+  type CuentaNueva,
+  type CuentaVisible,
+  conectarCuenta,
+  desconectarCuenta,
+  type EstadoConexionMp,
+  estadoConexionMp,
+  leerCuenta,
+  listarUltimosPagos,
+  type PagoDelPanel,
+} from "./mp-cuenta.js";
+export {
   type CampoNegocio,
   crearNegocio,
   listarNegocios,

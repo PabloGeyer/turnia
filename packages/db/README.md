@@ -256,7 +256,21 @@ Consecuencia: el rol que migra debe ser **dueño de los tipos y funciones** adem
 app): la base nunca ve el token en claro y no valida el formato del cifrado, solo que no esté vacío.
 `mp_cuenta` solo la ven y escriben los **owners** del negocio activo (`es_owner`); el staff no tiene ninguna
 política, ni de lectura (ve 0 filas) ni de escritura (`42501`). Otro negocio no ve nada. Para que el staff vea
-"conectado / no conectado" hará falta una función `SECURITY DEFINER` sin los tokens (T4).
+"conectado / no conectado" existe `mp_conexion_estado()` (abajo).
+
+**Cuenta de MP como repositorio (`src/mp-cuenta.ts`).** `apps/web` no toca `mp_cuenta` ni `schema`: llama a
+`conectarCuenta(db, ctx, cuenta)` (alta o reemplazo; solo owners, el staff recibe `42501`), `leerCuenta` (sin tokens, ni
+cifrados: `{ mpUserId, conectadoAt, expiraAt }`; el staff recibe `null`), `desconectarCuenta` (borra la fila; `false` si no había) y
+`listarUltimosPagos` (los 20 últimos pagos del negocio activo con `linkPago`/`linkError`; cualquier miembro). Mismas RLS y grants que
+antes: todo corre como `turnia_app` bajo `withTenant`.
+
+**`mp_conexion_estado()` / `estadoConexionMp(db, ctx)`.** Función `SECURITY DEFINER` (plpgsql, `row_security = off` como
+`es_miembro`) que devuelve **una fila con solo `{ conectado, conectado_at }`** del negocio activo si quien llama es miembro; sin
+contexto de tenant o sin ser miembro devuelve `conectado = false` (no revela nada). `search_path` fijado a
+`pg_catalog, public, pg_temp` (`pg_temp` al final), todo calificado con `public.`, `REVOKE ALL ... FROM PUBLIC` y `EXECUTE` solo para
+`turnia_app` (el worker no la ejecuta: `42501`). Nunca devuelve tokens, ni cifrados, ni el id de la cuenta. Es lo que usa el panel para el
+staff. Es plpgsql y no `LANGUAGE sql` a propósito: el cuerpo no se planifica al crear la función, así un migrador dueño sin `BYPASSRLS`
+puede correr la migración aunque `mp_cuenta` tenga `FORCE ROW LEVEL SECURITY`.
 
 **Rol `turnia_worker`** (mismo modelo que `turnia_auth`, 0004): `NOLOGIN NOSUPERUSER NOBYPASSRLS`; el login real
 se crea fuera de las migraciones con `GRANT turnia_worker TO <login>` y se usa en `apps/worker`. Trabaja sin tenant

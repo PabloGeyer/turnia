@@ -131,7 +131,7 @@ proveedor). Sin `GROQ_API_KEY` el banner dice "Modo de prueba: la transcripción
 - **Callback** (`GET /api/pagos/mp/callback`, `src/server/pagos/callback.ts`), en orden: sesión verificada → clave →
   parámetros (Zod) → `state` (cookie, coincidencia exacta, no vencido, mismo usuario y negocio, un solo uso) → dueño del
   negocio activo → parámetro `error` de MP → intercambio del código con `code_verifier` → cifrado de access/refresh →
-  upsert en `mp_cuenta` (`src/server/pagos/cuenta.ts`, con `withTenant`; RLS exige dueño). Siempre redirige a
+  upsert en `mp_cuenta` (`conectarCuenta` de `@turnia/db`, con `withTenant`; RLS exige dueño). Siempre redirige a
   `/panel/pagos?mp=<código>` (`conectado|desconectado|cancelado|estado|solo_owner|config|error`; cualquier otro valor se
   ignora) y borra la cookie. No se loguea ningún token, código ni state, y los tokens nunca llegan al cliente (ni cifrados:
   la página solo lee `mp_user_id` enmascarado, `conectado_at` y `expira_at`).
@@ -147,9 +147,12 @@ proveedor). Sin `GROQ_API_KEY` el banner dice "Modo de prueba: la transcripción
   `pago.link_no_encolado` (solo el id del pago) y el turno sigue su vencimiento normal. El worker crea el link (la web no lee
   tokens). `/panel/pagos` muestra por cada seña pendiente el enlace "Link de pago", "Creando el link de pago…" o el motivo
   ("Mercado Pago no conectado"). `obtenerLinkSena` (de `@turnia/db`) devuelve `{ estado, link, linkError }` a cualquier miembro.
-- **Staff.** `mp_cuenta` no tiene política para el staff (RLS), así que no puede saber si está conectada: ve "Solo el dueño
-  puede conectar Mercado Pago" y los pagos. Mostrarle "conectado / no conectado" requiere una función `SECURITY DEFINER` en
-  `packages/db` (pendiente).
+- **Staff.** `mp_cuenta` no tiene política para el staff (RLS): no lee tokens ni el id de la cuenta. Aun así `/panel/pagos` le
+  muestra "Mercado Pago está conectado desde el …" o "no está conectado" con `estadoConexionMp` (función `SECURITY DEFINER`
+  `mp_conexion_estado()` de `@turnia/db`, que devuelve solo `{ conectado, conectado_at }`), y los pagos.
+- **Acceso a `mp_cuenta`.** Las lecturas y escrituras (`conectarCuenta`, `leerCuenta`, `desconectarCuenta`, `estadoConexionMp`,
+  `listarUltimosPagos`) viven en `packages/db/src/mp-cuenta.ts`; `src/server/pagos/cuenta.ts` solo las reexporta: la web no usa
+  `schema` ni arma consultas.
 
 ## Autenticación
 

@@ -76,3 +76,19 @@ export function etiquetaLinkPago(p: {
   if (p.linkError) return "No pudimos crear el link de pago";
   return "Creando el link de pago…";
 }
+
+/**
+ * Lo que el staff puede saber de la conexión con Mercado Pago (viene de `estadoConexionMp`: nunca
+ * tokens ni el id de la cuenta). `formatear` pone la fecha en el formato local del panel.
+ */
+export function textoConexionStaff(
+  estado: { conectado: boolean; conectadoAt: Date | null },
+  formatear: (fecha: Date) => string,
+): string {
+  if (!estado.conectado) {
+    return "Mercado Pago no está conectado. Pedile al dueño que lo conecte para cobrar señas.";
+  }
+  return estado.conectadoAt
+    ? `Mercado Pago está conectado desde el ${formatear(estado.conectadoAt)}.`
+    : "Mercado Pago está conectado.";
+}

@@ -5,6 +5,7 @@ import {
   etiquetaLinkPago,
   mascararMpUserId,
   mensajeMp,
+  textoConexionStaff,
 } from "./mensajes";
 
 describe("mensajes de Mercado Pago", () => {
@@ -58,6 +59,19 @@ describe("mensajes de Mercado Pago", () => {
       etiquetaLinkPago({ estado: "aprobado", link: "https://mp.example/x", linkError: null }),
     ).toBe("");
     expect(etiquetaLinkPago({ estado: "rechazado", link: null, linkError: null })).toBe("");
+  });
+
+  it("qué ve el staff de la conexión: solo conectado / no conectado y desde cuándo", () => {
+    const fecha = new Date("2030-01-07T15:00:00Z");
+    expect(
+      textoConexionStaff({ conectado: true, conectadoAt: fecha }, (d) => d.toISOString()),
+    ).toBe("Mercado Pago está conectado desde el 2030-01-07T15:00:00.000Z.");
+    expect(textoConexionStaff({ conectado: true, conectadoAt: null }, () => "x")).toBe(
+      "Mercado Pago está conectado.",
+    );
+    expect(textoConexionStaff({ conectado: false, conectadoAt: null }, () => "x")).toBe(
+      "Mercado Pago no está conectado. Pedile al dueño que lo conecte para cobrar señas.",
+    );
   });
 
   it("enmascara el id de MP dejando solo los últimos 4", () => {
