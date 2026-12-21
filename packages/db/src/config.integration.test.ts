@@ -896,7 +896,7 @@ describe("migración 0011: claves de filas existentes", () => {
         entries: { tag: string }[];
       };
       const completo = JSON.stringify(journal);
-      journal.entries = journal.entries.filter((e) => !e.tag.startsWith("0011"));
+      journal.entries = journal.entries.filter((e) => Number(e.tag.slice(0, 4)) < 11);
       writeFileSync(journalPath, JSON.stringify(journal));
       await migrate(drizzle(pool, { schema }), { migrationsFolder: carpeta });
 

@@ -45,6 +45,9 @@ export async function ensureTestRoles(connectionString: string): Promise<void> {
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'turnia_auth') THEN
           CREATE ROLE turnia_auth NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
         END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'turnia_worker') THEN
+          CREATE ROLE turnia_worker NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+        END IF;
       END
       $$;
     `);
