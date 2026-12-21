@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   PagosError,
+  puedeReintentarReembolso,
+  REEMBOLSO_INTENTOS_MAXIMO,
   resolverPagoAprobado,
+  TRANSICIONES_PAGO,
   transicionarPago,
   transicionarTurno,
 } from "./estados.js";
@@ -46,7 +49,28 @@ describe("transicionarPago", () => {
       "Transición de pago inválida: pendiente → reembolsado",
     );
     expect(() => transicionarPago("reembolsado", "aprobado")).toThrow(PagosError);
-    expect(() => transicionarPago("rechazado", "aprobado")).toThrow(PagosError);
+    expect(() => transicionarPago("rechazado", "reembolso_pendiente")).toThrow(PagosError);
+    expect(() => transicionarPago("reembolsado", "reembolso_pendiente")).toThrow(PagosError);
+  });
+  it("pago tardío: rechazado → aprobado (el horario ya venció)", () => {
+    expect(transicionarPago("rechazado", "aprobado")).toBe("aprobado");
+  });
+  it("un reembolso fallido puede terminar reembolsado (la base lo permite)", () => {
+    expect(transicionarPago("reembolso_fallido", "reembolsado")).toBe("reembolsado");
+  });
+  it("expone la tabla de transiciones completa (la usa el test que la compara con la base)", () => {
+    expect(TRANSICIONES_PAGO.rechazado).toEqual(["aprobado"]);
+    expect(TRANSICIONES_PAGO.reembolsado).toEqual([]);
+  });
+});
+
+describe("reintentos de reembolso", () => {
+  it("máximo 5 intentos fallidos; con 5 ya no se reintenta solo", () => {
+    expect(REEMBOLSO_INTENTOS_MAXIMO).toBe(5);
+    expect(puedeReintentarReembolso(0)).toBe(true);
+    expect(puedeReintentarReembolso(4)).toBe(true);
+    expect(puedeReintentarReembolso(5)).toBe(false);
+    expect(puedeReintentarReembolso(6)).toBe(false);
   });
 });
 

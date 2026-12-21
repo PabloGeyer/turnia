@@ -123,4 +123,36 @@ describe("verificarFirmaMP", () => {
       }),
     ).not.toThrow();
   });
+  it("ts en segundos y en milisegundos verifican igual (se normaliza a ms)", () => {
+    const tsSeg = 1_742_505_638;
+    const manifestSeg = `id:${dataId.toLowerCase()};request-id:${requestId};ts:${tsSeg};`;
+    const enSegundos = {
+      ...base,
+      xSignature: header(firmar(manifestSeg), tsSeg),
+      ahora: tsSeg * 1000,
+    };
+    expect(verificarFirmaMP(enSegundos)).toEqual({ ok: true, ts: tsSeg * 1000 });
+    expect(verificarFirmaMP(base)).toEqual({ ok: true, ts: ts });
+    // Mismo instante, ambas unidades: la tolerancia se mide en ms reales.
+    expect(verificarFirmaMP({ ...enSegundos, ahora: tsSeg * 1000 + 300_001 })).toEqual({
+      ok: false,
+      motivo: "ts_fuera_de_tolerancia",
+    });
+  });
+  it("dataId o xRequestId que no son string (JSON hostil) nunca lanzan y no verifican", () => {
+    const hostiles: unknown[] = [123, {}, [], ["a"], true, Symbol("x"), 10n, () => 1];
+    for (const valor of hostiles) {
+      for (const campo of ["dataId", "xRequestId"] as const) {
+        const entrada = { ...base, [campo]: valor } as unknown as Parameters<
+          typeof verificarFirmaMP
+        >[0];
+        let r: ReturnType<typeof verificarFirmaMP> | undefined;
+        expect(() => {
+          r = verificarFirmaMP(entrada);
+        }).not.toThrow();
+        // Se tratan como ausentes: la firma de la entrada completa ya no coincide.
+        expect(r).toEqual({ ok: false, motivo: "firma_invalida" });
+      }
+    }
+  });
 });

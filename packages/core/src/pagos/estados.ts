@@ -25,14 +25,31 @@ const TURNO: Record<TurnoEstado, readonly TurnoEstado[]> = {
   ausente: [],
 };
 
-const PAGO: Record<PagoEstado, readonly PagoEstado[]> = {
+/**
+ * Transiciones de pago permitidas. Espejo del trigger `pago_validar` de `@turnia/db`
+ * (0012): un test de la base compara ambas tablas, así que no pueden divergir.
+ *  - `rechazado → aprobado`: pago tardío (el turno ya venció y se liberó).
+ *  - `reembolso_fallido → reembolso_pendiente`: reintento acotado (ver `REEMBOLSO_INTENTOS_MAXIMO`).
+ *  - `reembolso_fallido → reembolsado`: el reembolso resultó haberse hecho.
+ */
+export const TRANSICIONES_PAGO: Readonly<Record<PagoEstado, readonly PagoEstado[]>> = {
   pendiente: ["aprobado", "rechazado"],
   aprobado: ["reembolso_pendiente"],
-  rechazado: [],
+  rechazado: ["aprobado"],
   reembolso_pendiente: ["reembolsado", "reembolso_fallido"],
   reembolsado: [],
-  reembolso_fallido: ["reembolso_pendiente"],
+  reembolso_fallido: ["reembolso_pendiente", "reembolsado"],
 };
+
+const PAGO = TRANSICIONES_PAGO;
+
+/** Intentos fallidos de reembolso tras los cuales ya no se reintenta solo (queda `reembolso_fallido` y se informa). */
+export const REEMBOLSO_INTENTOS_MAXIMO = 5;
+
+/** ¿Quedan reintentos automáticos para un reembolso fallido con `intentos` intentos ya hechos? */
+export function puedeReintentarReembolso(intentos: number): boolean {
+  return Number.isInteger(intentos) && intentos >= 0 && intentos < REEMBOLSO_INTENTOS_MAXIMO;
+}
 
 /** Devuelve `hacia` si la transición es válida; si no, lanza `PagosError`. */
 export function transicionarTurno(desde: TurnoEstado, hacia: TurnoEstado): TurnoEstado {

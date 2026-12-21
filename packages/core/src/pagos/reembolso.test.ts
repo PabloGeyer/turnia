@@ -75,4 +75,13 @@ describe("decidirReembolso", () => {
       }).reembolsar,
     ).toBe(true);
   });
+  it("reembolso_fallido se reintenta hasta agotar los intentos; después se informa y no se reintenta", () => {
+    const input = { ...base, quienCancela: "negocio" as const, canceladoEn: inicio };
+    expect(
+      decidirReembolso({ ...input, pago: { estado: "reembolso_fallido", intentos: 4 } }),
+    ).toEqual({ reembolsar: true, motivo: "cancela_negocio" });
+    expect(
+      decidirReembolso({ ...input, pago: { estado: "reembolso_fallido", intentos: 5 } }),
+    ).toEqual({ reembolsar: false, motivo: "reintentos_agotados" });
+  });
 });
