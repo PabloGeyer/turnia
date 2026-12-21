@@ -1,4 +1,5 @@
-import { and, asc, eq, inArray, lte } from "drizzle-orm";
+import { puedeReintentarReembolso, REEMBOLSO_INTENTOS_MAXIMO } from "@turnia/core";
+import { and, asc, eq, inArray, lt, lte, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import {
   conReintentos,
@@ -154,6 +155,39 @@ export function sanitizarError(valor: unknown): string {
   return texto.replace(/[^A-Za-z0-9_.: -]/g, "_").slice(0, 100) || "error";
 }
 
+/**
+ * What `turnia_worker` may read of a turno (column-level GRANT in 0012): no `cliente_nombre`,
+ * `cliente_telefono`, `precio`, `ocupado_hasta` or `created_at`. Queries by the worker must select
+ * exactly these columns (never `select()` of the whole table, which fails with 42501).
+ */
+const columnasTurnoWorker = {
+  id: schema.turno.id,
+  negocioId: schema.turno.negocioId,
+  profesionalId: schema.turno.profesionalId,
+  servicioId: schema.turno.servicioId,
+  inicio: schema.turno.inicio,
+  fin: schema.turno.fin,
+  estado: schema.turno.estado,
+  senaMonto: schema.turno.senaMonto,
+  venceAt: schema.turno.venceAt,
+  canceladoAt: schema.turno.canceladoAt,
+};
+
+/** The turno as the worker sees it (no personal data of the client). */
+export type TurnoPago = Pick<
+  Turno,
+  | "id"
+  | "negocioId"
+  | "profesionalId"
+  | "servicioId"
+  | "inicio"
+  | "fin"
+  | "estado"
+  | "senaMonto"
+  | "venceAt"
+  | "canceladoAt"
+>;
+
 async function escribirPago(
   tx: Db,
   id: string,
@@ -259,15 +293,23 @@ export type ResultadoConfirmacion =
   | "tardio"
   /** The same payment was already processed: nothing changed. */
   | "ya_procesado"
-  /** The pago already has ANOTHER payment: nothing changed (a double payment needs a manual refund). */
+  /**
+   * The turno already has ANOTHER payment: this one is stored as its own pago, born
+   * `reembolso_pendiente` with motivo `pago_duplicado` (the original pago and the turno are untouched).
+   */
   | "pago_distinto"
-  /** The paid amount differs from the seña: nothing approved (needs manual review). */
+  /**
+   * The paid amount differs from the seña: stored as its own pago born `reembolso_pendiente` with
+   * motivo `monto_distinto`; the turno and its pending pago stay as they were (the turno keeps waiting
+   * for the right payment until it expires).
+   */
   | "monto_invalido";
 
 export interface ConfirmacionPago {
   resultado: ResultadoConfirmacion;
+  /** The pago this payment ended up in (for `pago_distinto` / `monto_invalido`: the new refund pago). */
   pago: Pago;
-  turno: Turno;
+  turno: TurnoPago;
 }
 
 export type EntradaConfirmarPago = {
@@ -284,11 +326,15 @@ export type EntradaConfirmarPago = {
 );
 
 /**
- * Applies an approved payment (idempotent; webhooks are delivered more than once). Under a
- * lock on the turno:
- *  - pago already has this `mp_payment_id` → `ya_procesado`, no writes;
- *  - the pago has another payment → `pago_distinto`; the amount differs → `monto_invalido`
- *    (only `ultimo_error` is noted), no approval either way;
+ * Applies an approved payment (idempotent per `mp_payment_id`; webhooks are delivered more than
+ * once). Under a lock on the turno:
+ *  - a pago already has this `mp_payment_id` → `ya_procesado`, no writes (another turno →
+ *    `mp_payment_id_en_uso`);
+ *  - the turno has no pago still waiting for a payment (its pago already holds ANOTHER payment) →
+ *    `pago_distinto`: this payment is stored as its own pago, born `reembolso_pendiente` with motivo
+ *    `pago_duplicado`;
+ *  - the amount differs from the seña → `monto_invalido`: stored the same way with motivo
+ *    `monto_distinto`; the turno keeps waiting (its pending pago is untouched);
  *  - turno `pendiente_sena` and `ahora < vence_at` → pago `aprobado` + turno `reservado`;
  *  - otherwise (the plazo is over — `ahora >= vence_at` — or the turno was cancelled or
  *    expired) → pago `aprobado` then `reembolso_pendiente` (`pago_tardio`); an expired but
@@ -314,36 +360,68 @@ export async function confirmarPago(
 
   try {
     return await db.transaction(async (tx): Promise<ConfirmacionPago> => {
-      // 1. Find the turno (unlocked read), 2. lock it, 3. re-read and lock the pago.
+      // 1. Find the turno (unlocked read), 2. lock it, 3. re-read and lock its pagos.
       const [previo] = await tx
         .select({ turnoId: schema.pago.turnoId })
         .from(schema.pago)
-        .where(and(eq(schema.pago.negocioId, negocioId), filtro));
+        .where(and(eq(schema.pago.negocioId, negocioId), filtro))
+        .limit(1);
       if (!previo) throw new PagoError("pago_no_encontrado", "No hay un pago para ese turno");
       const [turno] = await tx
-        .select()
+        .select(columnasTurnoWorker)
         .from(schema.turno)
         .where(and(eq(schema.turno.id, previo.turnoId), eq(schema.turno.negocioId, negocioId)))
         .for("update");
-      const [pago] = await tx
+      if (!turno) throw new PagoError("pago_no_encontrado", "No hay un pago para ese turno");
+
+      // Idempotency: this payment already has its pago (the turno lock serializes the writers).
+      const [yaRegistrado] = await tx
         .select()
         .from(schema.pago)
-        .where(and(eq(schema.pago.negocioId, negocioId), filtro))
-        .for("update");
-      if (!turno || !pago) {
-        throw new PagoError("pago_no_encontrado", "No hay un pago para ese turno");
+        .where(
+          and(eq(schema.pago.proveedor, "mercadopago"), eq(schema.pago.mpPaymentId, mpPaymentId)),
+        );
+      if (yaRegistrado) {
+        if (yaRegistrado.turnoId !== turno.id || yaRegistrado.negocioId !== negocioId) {
+          throw new PagoError(
+            "mp_payment_id_en_uso",
+            "Ese pago de Mercado Pago ya está asociado a otro turno",
+          );
+        }
+        return { resultado: "ya_procesado", pago: yaRegistrado, turno };
       }
 
-      if (pago.mpPaymentId !== null) {
-        const resultado = pago.mpPaymentId === mpPaymentId ? "ya_procesado" : "pago_distinto";
-        return { resultado, pago, turno };
-      }
-      if (monto !== pago.monto) {
-        const marcado = await escribirPago(tx, pago.id, {
-          ultimoError: "monto_distinto",
-          actualizadoAt: ahora,
+      // The pago waiting for a payment: the live one first (pendiente/aprobado), then the rest.
+      const pagos = await tx
+        .select()
+        .from(schema.pago)
+        .where(and(eq(schema.pago.turnoId, turno.id), eq(schema.pago.negocioId, negocioId)))
+        .orderBy(
+          sql`(${schema.pago.estado} IN ('pendiente', 'aprobado')) DESC`,
+          asc(schema.pago.creadoAt),
+          asc(schema.pago.id),
+        )
+        .for("update");
+      const pago = pagos.find(
+        (p) => p.mpPaymentId === null && (porTurno || p.preferenciaId === input.preferenciaId),
+      );
+
+      if (!pago || monto !== pago.monto) {
+        // Money that cannot be the seña of this turno: keep it as its own pago, already refundable.
+        const motivo = pago ? "monto_distinto" : "pago_duplicado";
+        const extra = await guardarPagoAReembolsar(tx, {
+          negocioId,
+          turnoId: turno.id,
+          monto,
+          mpPaymentId,
+          motivo,
+          ahora,
         });
-        return { resultado: "monto_invalido", pago: marcado, turno };
+        return {
+          resultado: pago ? "monto_invalido" : "pago_distinto",
+          pago: extra,
+          turno,
+        };
       }
 
       const aprobado = await escribirPago(tx, pago.id, {
@@ -359,7 +437,7 @@ export async function confirmarPago(
           .update(schema.turno)
           .set({ estado: "reservado", venceAt: null })
           .where(and(eq(schema.turno.id, turno.id), eq(schema.turno.estado, "pendiente_sena")))
-          .returning();
+          .returning(columnasTurnoWorker);
         if (!reservado) throw new Error("el update del turno no devolvió la fila");
         return { resultado: "confirmado", pago: aprobado, turno: reservado };
       }
@@ -369,13 +447,13 @@ export async function confirmarPago(
       }
 
       // Late payment: the plazo is over or the turno is already cancelled.
-      let liberado = turno;
+      let liberado: TurnoPago = turno;
       if (turno.estado === "pendiente_sena") {
         const [cancelado] = await tx
           .update(schema.turno)
           .set({ estado: "cancelado", canceladoAt: ahora, venceAt: null })
           .where(and(eq(schema.turno.id, turno.id), eq(schema.turno.estado, "pendiente_sena")))
-          .returning();
+          .returning(columnasTurnoWorker);
         if (!cancelado) throw new Error("el update del turno no devolvió la fila");
         liberado = cancelado;
       }
@@ -390,6 +468,38 @@ export async function confirmarPago(
   } catch (error) {
     throw traducirErrorPago(error);
   }
+}
+
+/**
+ * Inserts a payment that cannot be the seña (a second payment, a wrong amount) already as
+ * `reembolso_pendiente`. Raw INSERT with an explicit column list: turnia_worker's column-level
+ * INSERT grant covers exactly these columns, and drizzle's `insert` would name every column
+ * (`DEFAULT`) and trip the privilege check.
+ */
+async function guardarPagoAReembolsar(
+  tx: Db,
+  v: {
+    negocioId: string;
+    turnoId: string;
+    monto: number;
+    mpPaymentId: string;
+    motivo: "pago_duplicado" | "monto_distinto";
+    ahora: Date;
+  },
+): Promise<Pago> {
+  const ahoraIso = v.ahora.toISOString();
+  const resultado = await tx.execute<{ id: string }>(
+    sql`insert into pago (negocio_id, turno_id, monto, estado, mp_payment_id, aprobado_at,
+                          reembolso_motivo, reembolso_solicitado_at, actualizado_at)
+        values (${v.negocioId}, ${v.turnoId}, ${v.monto}, 'reembolso_pendiente', ${v.mpPaymentId},
+                ${ahoraIso}::timestamptz, ${v.motivo}, ${ahoraIso}::timestamptz, ${ahoraIso}::timestamptz)
+        returning id`,
+  );
+  const id = resultado.rows[0]?.id;
+  if (!id) throw new Error("el insert del pago no devolvió la fila");
+  const [fila] = await tx.select().from(schema.pago).where(eq(schema.pago.id, id));
+  if (!fila) throw new Error("el pago insertado no se pudo leer");
+  return fila;
 }
 
 // ---------------------------------------------------------------------------
@@ -465,6 +575,13 @@ export async function listarReembolsosPendientes(
   }
 }
 
+export interface ReembolsoRegistrado {
+  pago: Pago;
+  cambio: boolean;
+  /** The pago is `reembolso_fallido` with every automatic retry spent: needs a human (reported, never retried). */
+  agotado: boolean;
+}
+
 export type ResultadoReembolso =
   | { estado: "reembolsado"; reembolsoId: string }
   /** `error` is a short code ("mp_rechazado", "timeout"…); it is sanitized and capped at 100 characters. */
@@ -472,14 +589,17 @@ export type ResultadoReembolso =
 
 /**
  * Records the outcome of the refund request: `reembolso_pendiente → reembolsado |
- * reembolso_fallido` (a failed refund can still end `reembolsado`). Idempotent: reporting
- * the state the pago already has changes nothing (`cambio: false`); any other transition
- * out of a final or unrelated state is `transicion_invalida`.
+ * reembolso_fallido` (a failed refund can still end `reembolsado`). Each outcome recorded
+ * from `reembolso_pendiente` is one attempt (`reembolso_intentos + 1`); after
+ * `REEMBOLSO_INTENTOS_MAXIMO` failures `agotado` is true and `reintentarReembolsosFallidos`
+ * leaves it alone. Idempotent: reporting the state the pago already has changes nothing
+ * (`cambio: false`, no extra attempt); any other transition out of a final or unrelated state
+ * is `transicion_invalida`.
  */
 export async function registrarReembolso(
   db: Db,
   input: { pagoId: string; resultado: ResultadoReembolso; ahora: Date },
-): Promise<{ pago: Pago; cambio: boolean }> {
+): Promise<ReembolsoRegistrado> {
   const pagoId = validarUuid(input.pagoId, "pagoId");
   const ahora = validarAhora(input.ahora);
   const r = input.resultado;
@@ -509,7 +629,7 @@ export async function registrarReembolso(
         .where(eq(schema.pago.id, pagoId))
         .for("update");
       if (!pago) throw new PagoError("pago_no_encontrado", "El pago no existe");
-      if (pago.estado === r.estado) return { pago, cambio: false };
+      if (pago.estado === r.estado) return { pago, cambio: false, agotado: estaAgotado(pago) };
       const permitido =
         (pago.estado === "reembolso_pendiente" &&
           (r.estado === "reembolsado" || r.estado === "reembolso_fallido")) ||
@@ -517,6 +637,9 @@ export async function registrarReembolso(
       if (!permitido) {
         throw new PagoError("transicion_invalida", "El estado del pago no admite ese cambio");
       }
+      // One attempt = one outcome recorded from reembolso_pendiente (fallido → reembolsado is not a new one).
+      const reembolsoIntentos =
+        pago.estado === "reembolso_pendiente" ? pago.reembolsoIntentos + 1 : pago.reembolsoIntentos;
       const actualizado = await escribirPago(
         tx,
         pagoId,
@@ -525,16 +648,91 @@ export async function registrarReembolso(
               estado: "reembolsado",
               reembolsoId,
               reembolsadoAt: ahora,
+              reembolsoIntentos,
               ultimoError: null,
               actualizadoAt: ahora,
             }
           : {
               estado: "reembolso_fallido",
+              reembolsoIntentos,
               ultimoError: sanitizarError(r.error),
               actualizadoAt: ahora,
             },
       );
-      return { pago: actualizado, cambio: true };
+      return { pago: actualizado, cambio: true, agotado: estaAgotado(actualizado) };
+    });
+  } catch (error) {
+    throw traducirErrorPago(error);
+  }
+}
+
+function estaAgotado(pago: Pago): boolean {
+  return pago.estado === "reembolso_fallido" && !puedeReintentarReembolso(pago.reembolsoIntentos);
+}
+
+/**
+ * Retries failed refunds: every `reembolso_fallido` with fewer than `REEMBOLSO_INTENTOS_MAXIMO`
+ * attempts goes back to `reembolso_pendiente` (up to `limite`, oldest first) so the worker asks
+ * Mercado Pago again; call it on a schedule. The ones that spent every attempt stay
+ * `reembolso_fallido` and come back in `agotados` (up to `limite`) to be reported — they are never
+ * retried automatically again. Rows whose turno another transaction holds are skipped (next run).
+ */
+export async function reintentarReembolsosFallidos(
+  db: Db,
+  input: { ahora: Date; limite: number },
+): Promise<{ reintentados: Pago[]; agotados: Pago[] }> {
+  const ahora = validarAhora(input.ahora);
+  const limite = validarLimite(input.limite);
+  try {
+    return await db.transaction(async (tx) => {
+      const candidatos = await tx
+        .select({ id: schema.pago.id, turnoId: schema.pago.turnoId })
+        .from(schema.pago)
+        .where(
+          and(
+            eq(schema.pago.estado, "reembolso_fallido"),
+            lt(schema.pago.reembolsoIntentos, REEMBOLSO_INTENTOS_MAXIMO),
+          ),
+        )
+        .orderBy(asc(schema.pago.actualizadoAt), asc(schema.pago.id))
+        .limit(limite);
+      let reintentados: Pago[] = [];
+      if (candidatos.length > 0) {
+        // Same lock order as everywhere else: the turnos (by id), then the pagos.
+        const turnos = await tx
+          .select({ id: schema.turno.id })
+          .from(schema.turno)
+          .where(inArray(schema.turno.id, [...new Set(candidatos.map((c) => c.turnoId))]))
+          .orderBy(asc(schema.turno.id))
+          .for("update", { skipLocked: true });
+        const bloqueados = new Set(turnos.map((t) => t.id));
+        const ids = candidatos.filter((c) => bloqueados.has(c.turnoId)).map((c) => c.id);
+        if (ids.length > 0) {
+          reintentados = await tx
+            .update(schema.pago)
+            .set({ estado: "reembolso_pendiente", actualizadoAt: ahora })
+            .where(
+              and(
+                inArray(schema.pago.id, ids),
+                eq(schema.pago.estado, "reembolso_fallido"),
+                lt(schema.pago.reembolsoIntentos, REEMBOLSO_INTENTOS_MAXIMO),
+              ),
+            )
+            .returning();
+        }
+      }
+      const agotados = await tx
+        .select()
+        .from(schema.pago)
+        .where(
+          and(
+            eq(schema.pago.estado, "reembolso_fallido"),
+            sql`${schema.pago.reembolsoIntentos} >= ${REEMBOLSO_INTENTOS_MAXIMO}`,
+          ),
+        )
+        .orderBy(asc(schema.pago.actualizadoAt), asc(schema.pago.id))
+        .limit(limite);
+      return { reintentados, agotados };
     });
   } catch (error) {
     throw traducirErrorPago(error);

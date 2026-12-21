@@ -45,8 +45,8 @@ CREATE TABLE "pago" (
 	"reembolso_solicitado_at" timestamp with time zone,
 	"reembolso_id" text,
 	"reembolsado_at" timestamp with time zone,
+	"reembolso_intentos" integer DEFAULT 0 NOT NULL,
 	"ultimo_error" text,
-	CONSTRAINT "pago_turno_unique" UNIQUE("turno_id"),
 	CONSTRAINT "pago_proveedor_payment_unique" UNIQUE("proveedor","mp_payment_id"),
 	CONSTRAINT "pago_proveedor_preferencia_unique" UNIQUE("proveedor","preferencia_id"),
 	CONSTRAINT "pago_proveedor_check" CHECK ("pago"."proveedor" = 'mercadopago'),
@@ -56,8 +56,9 @@ CREATE TABLE "pago" (
 	CONSTRAINT "pago_reembolso_check" CHECK (("pago"."estado" IN ('reembolso_pendiente', 'reembolsado', 'reembolso_fallido'))
         = ("pago"."reembolso_motivo" IS NOT NULL AND "pago"."reembolso_solicitado_at" IS NOT NULL)
         AND ("pago"."reembolso_motivo" IS NULL
-          OR "pago"."reembolso_motivo" IN ('cancelado_cliente', 'cancelado_negocio', 'pago_tardio'))
+          OR "pago"."reembolso_motivo" IN ('cancelado_cliente', 'cancelado_negocio', 'pago_tardio', 'pago_duplicado', 'monto_distinto'))
         AND ("pago"."estado" = 'reembolsado') = ("pago"."reembolso_id" IS NOT NULL AND "pago"."reembolsado_at" IS NOT NULL)),
+	CONSTRAINT "pago_reembolso_intentos_check" CHECK ("pago"."reembolso_intentos" >= 0),
 	CONSTRAINT "pago_ultimo_error_check" CHECK (length("pago"."ultimo_error") <= 100)
 );
 --> statement-breakpoint
@@ -80,6 +81,7 @@ ALTER TABLE "mp_cuenta" ADD CONSTRAINT "mp_cuenta_negocio_id_negocio_id_fk" FORE
 ALTER TABLE "pago" ADD CONSTRAINT "pago_negocio_id_negocio_id_fk" FOREIGN KEY ("negocio_id") REFERENCES "public"."negocio"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "pago" ADD CONSTRAINT "pago_turno_fk" FOREIGN KEY ("turno_id","negocio_id") REFERENCES "public"."turno"("id","negocio_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "pago_negocio_idx" ON "pago" USING btree ("negocio_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "pago_turno_vigente_unique" ON "pago" USING btree ("turno_id") WHERE "pago"."estado" IN ('pendiente', 'aprobado');--> statement-breakpoint
 CREATE INDEX "pago_reembolso_pendiente_idx" ON "pago" USING btree ("reembolso_solicitado_at") WHERE "pago"."estado" = 'reembolso_pendiente';--> statement-breakpoint
 CREATE UNIQUE INDEX "webhook_evento_proveedor_evento_unique" ON "webhook_evento" USING btree ("proveedor","evento_id");--> statement-breakpoint
 CREATE INDEX "turno_pendiente_vence_idx" ON "turno" USING btree ("vence_at") WHERE "turno"."estado" = 'pendiente_sena';--> statement-breakpoint
@@ -239,8 +241,11 @@ $$;
 -- inventar un pago aprobado ni cambiar el monto: ver las politicas mas abajo
 -- (turnia_app solo puede pendiente -> rechazado y aprobado -> reembolso_pendiente)
 -- y esta funcion (INVOKER, search_path fijado, tablas con public.).
---   INSERT: estado 'pendiente' sobre un turno 'pendiente_sena' del mismo
---           negocio y monto = turno.sena_monto.
+--   INSERT: o bien estado 'pendiente' sobre un turno 'pendiente_sena' del mismo
+--           negocio y monto = turno.sena_monto (turnia_app, reservarConSena); o
+--           bien estado 'reembolso_pendiente' con motivo 'pago_duplicado' |
+--           'monto_distinto' (un pago de MP que no pudo ser la sena del turno: se
+--           guarda ya en reembolso; solo lo permite la politica de turnia_worker).
 --   UPDATE: id, negocio_id, proveedor, monto y creado_at inmutables;
 --           preferencia_id se fija una vez (solo pendiente); mp_payment_id se
 --           fija una vez al pasar a aprobado (evita "ocupar" ids ajenos);
@@ -250,7 +255,12 @@ $$;
 --   Estados: pendiente -> aprobado | rechazado; rechazado -> aprobado (pago
 --           tardio, el horario ya se libero); aprobado -> reembolso_pendiente;
 --           reembolso_pendiente -> reembolsado | reembolso_fallido;
---           reembolso_fallido -> reembolsado. reembolsado es final.
+--           reembolso_fallido -> reembolso_pendiente (reintento, solo mientras
+--           reembolso_intentos < 5) | reembolsado. reembolsado es final.
+--           Estas transiciones son TRANSICIONES_PAGO de @turnia/core: un test
+--           compara ambas tablas.
+--   reembolso_intentos: nunca baja y sube de a 1 (un intento por resultado
+--           registrado); con 5 el pago queda reembolso_fallido para siempre.
 -- Violaciones: check_violation (23514) con CONSTRAINT nombrada.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION pago_validar()
@@ -259,14 +269,22 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
-  t public.turno%ROWTYPE;
+  -- Columnas explicitas (no SELECT *): turnia_worker no puede leer cliente_*.
+  t record;
 BEGIN
   IF TG_OP = 'INSERT' THEN
+    IF NEW.estado = 'reembolso_pendiente' THEN
+      IF NEW.reembolso_motivo IS NULL OR NEW.reembolso_motivo NOT IN ('pago_duplicado', 'monto_distinto') THEN
+        RAISE EXCEPTION 'pago can only be inserted already refundable for pago_duplicado or monto_distinto'
+          USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_estado_inicial';
+      END IF;
+      RETURN NEW;
+    END IF;
     IF NEW.estado <> 'pendiente' THEN
       RAISE EXCEPTION 'pago must start pendiente'
         USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_estado_inicial';
     END IF;
-    SELECT * INTO t FROM public.turno WHERE id = NEW.turno_id AND negocio_id = NEW.negocio_id;
+    SELECT estado, sena_monto INTO t FROM public.turno WHERE id = NEW.turno_id AND negocio_id = NEW.negocio_id;
     IF NOT FOUND OR t.estado <> 'pendiente_sena' THEN
       RAISE EXCEPTION 'pago needs a pendiente_sena turno'
         USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_turno_pendiente';
@@ -302,7 +320,7 @@ BEGIN
       RAISE EXCEPTION 'pago %: turno_id moves only for an aprobado pago', OLD.id
         USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_inmutable';
     END IF;
-    SELECT * INTO t FROM public.turno WHERE id = NEW.turno_id AND negocio_id = NEW.negocio_id;
+    SELECT estado, sena_monto INTO t FROM public.turno WHERE id = NEW.turno_id AND negocio_id = NEW.negocio_id;
     IF NOT FOUND OR t.estado <> 'reservado' OR t.sena_monto <> NEW.monto THEN
       RAISE EXCEPTION 'pago %: target turno must be reservado with the same sena', OLD.id
         USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_inmutable';
@@ -314,10 +332,19 @@ BEGIN
     OR (OLD.estado = 'rechazado' AND NEW.estado = 'aprobado')
     OR (OLD.estado = 'aprobado' AND NEW.estado = 'reembolso_pendiente')
     OR (OLD.estado = 'reembolso_pendiente' AND NEW.estado IN ('reembolsado', 'reembolso_fallido'))
-    OR (OLD.estado = 'reembolso_fallido' AND NEW.estado = 'reembolsado')
+    OR (OLD.estado = 'reembolso_fallido' AND NEW.estado IN ('reembolso_pendiente', 'reembolsado'))
   ) THEN
     RAISE EXCEPTION 'pago %: invalid transition % -> %', OLD.id, OLD.estado, NEW.estado
       USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_estado_transicion';
+  END IF;
+
+  -- Reintento de reembolso acotado: a los 5 intentos fallidos no se reintenta mas.
+  IF NEW.reembolso_intentos < OLD.reembolso_intentos
+     OR NEW.reembolso_intentos > OLD.reembolso_intentos + 1
+     OR (OLD.estado = 'reembolso_fallido' AND NEW.estado = 'reembolso_pendiente'
+         AND OLD.reembolso_intentos >= 5) THEN
+    RAISE EXCEPTION 'pago %: reembolso_intentos only grows by one and caps the retries at 5', OLD.id
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_reembolso_intentos';
   END IF;
 
   RETURN NEW;
@@ -364,7 +391,11 @@ CREATE POLICY mp_cuenta_update ON mp_cuenta FOR UPDATE TO turnia_app
 CREATE POLICY mp_cuenta_delete ON mp_cuenta FOR DELETE TO turnia_app
   USING (negocio_id = app_setting_uuid('app.negocio_id') AND es_owner(negocio_id));
 --> statement-breakpoint
-GRANT SELECT, UPDATE (access_token_cifrado, refresh_token_cifrado, expira_at)
+-- Solo lo que necesita: identificar la cuenta, leer y renovar los tokens (cifrados).
+GRANT SELECT (negocio_id, mp_user_id, access_token_cifrado, refresh_token_cifrado, expira_at)
+  ON mp_cuenta TO turnia_worker;
+--> statement-breakpoint
+GRANT UPDATE (access_token_cifrado, refresh_token_cifrado, expira_at)
   ON mp_cuenta TO turnia_worker;
 --> statement-breakpoint
 CREATE POLICY mp_cuenta_worker_select ON mp_cuenta FOR SELECT TO turnia_worker USING (true);
@@ -401,10 +432,21 @@ CREATE POLICY pago_update ON pago FOR UPDATE TO turnia_app
 -- mp_payment_id y aprobado_at no figuran en su column grant y
 -- pago_aprobado_check exige ambos en un pago aprobado (23514).
 -- Worker: confirma (pendiente | rechazado -> aprobado), rechaza al vencer y
--- registra reembolsos; ni monto, ni turno, ni negocio, ni preferencia.
+-- registra y reintenta reembolsos; ni monto, ni turno, ni negocio, ni preferencia.
+-- INSERT: solo pagos que nacen ya en reembolso (pago_duplicado / monto_distinto,
+-- ver la politica pago_worker_insert); jamas un pendiente ni un aprobado.
 GRANT SELECT, UPDATE (estado, mp_payment_id, aprobado_at, reembolso_id, reembolso_motivo,
-                      reembolso_solicitado_at, reembolsado_at, ultimo_error, actualizado_at)
+                      reembolso_solicitado_at, reembolsado_at, reembolso_intentos,
+                      ultimo_error, actualizado_at)
   ON pago TO turnia_worker;
+--> statement-breakpoint
+GRANT INSERT (negocio_id, turno_id, monto, estado, mp_payment_id, aprobado_at,
+              reembolso_motivo, reembolso_solicitado_at, actualizado_at)
+  ON pago TO turnia_worker;
+--> statement-breakpoint
+CREATE POLICY pago_worker_insert ON pago FOR INSERT TO turnia_worker
+  WITH CHECK (estado = 'reembolso_pendiente'
+              AND reembolso_motivo IN ('pago_duplicado', 'monto_distinto'));
 --> statement-breakpoint
 CREATE POLICY pago_worker_select ON pago FOR SELECT TO turnia_worker USING (true);
 --> statement-breakpoint
@@ -412,8 +454,15 @@ CREATE POLICY pago_worker_update ON pago FOR UPDATE TO turnia_worker
   USING (true) WITH CHECK (true);
 --> statement-breakpoint
 
--- turno: el worker confirma (pendiente_sena -> reservado) y vence/cancela.
-GRANT SELECT, UPDATE (estado, cancelado_at, vence_at) ON turno TO turnia_worker;
+-- turno: el worker confirma (pendiente_sena -> reservado) y vence/cancela. Lee
+-- SOLO las columnas que necesita: NO cliente_nombre ni cliente_telefono (datos
+-- personales; si un job necesita avisar al cliente, se agregan entonces) ni precio,
+-- created_at u ocupado_hasta. `SELECT *` sobre turno falla (42501) para el worker.
+GRANT SELECT (id, negocio_id, profesional_id, servicio_id, inicio, fin, estado, sena_monto,
+              vence_at, cancelado_at)
+  ON turno TO turnia_worker;
+--> statement-breakpoint
+GRANT UPDATE (estado, cancelado_at, vence_at) ON turno TO turnia_worker;
 --> statement-breakpoint
 CREATE POLICY turno_worker_select ON turno FOR SELECT TO turnia_worker USING (true);
 --> statement-breakpoint

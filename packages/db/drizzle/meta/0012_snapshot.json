@@ -714,6 +714,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "reembolso_intentos": {
+          "name": "reembolso_intentos",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "ultimo_error": {
           "name": "ultimo_error",
           "type": "text",
@@ -722,6 +729,22 @@
         }
       },
       "indexes": {
+        "pago_turno_vigente_unique": {
+          "name": "pago_turno_vigente_unique",
+          "columns": [
+            {
+              "expression": "turno_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"pago\".\"estado\" IN ('pendiente', 'aprobado')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "pago_negocio_idx": {
           "name": "pago_negocio_idx",
           "columns": [
@@ -776,11 +799,6 @@
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
-        "pago_turno_unique": {
-          "name": "pago_turno_unique",
-          "nullsNotDistinct": false,
-          "columns": ["turno_id"]
-        },
         "pago_proveedor_payment_unique": {
           "name": "pago_proveedor_payment_unique",
           "nullsNotDistinct": false,
@@ -808,7 +826,11 @@
         },
         "pago_reembolso_check": {
           "name": "pago_reembolso_check",
-          "value": "(\"pago\".\"estado\" IN ('reembolso_pendiente', 'reembolsado', 'reembolso_fallido'))\n        = (\"pago\".\"reembolso_motivo\" IS NOT NULL AND \"pago\".\"reembolso_solicitado_at\" IS NOT NULL)\n        AND (\"pago\".\"reembolso_motivo\" IS NULL\n          OR \"pago\".\"reembolso_motivo\" IN ('cancelado_cliente', 'cancelado_negocio', 'pago_tardio'))\n        AND (\"pago\".\"estado\" = 'reembolsado') = (\"pago\".\"reembolso_id\" IS NOT NULL AND \"pago\".\"reembolsado_at\" IS NOT NULL)"
+          "value": "(\"pago\".\"estado\" IN ('reembolso_pendiente', 'reembolsado', 'reembolso_fallido'))\n        = (\"pago\".\"reembolso_motivo\" IS NOT NULL AND \"pago\".\"reembolso_solicitado_at\" IS NOT NULL)\n        AND (\"pago\".\"reembolso_motivo\" IS NULL\n          OR \"pago\".\"reembolso_motivo\" IN ('cancelado_cliente', 'cancelado_negocio', 'pago_tardio', 'pago_duplicado', 'monto_distinto'))\n        AND (\"pago\".\"estado\" = 'reembolsado') = (\"pago\".\"reembolso_id\" IS NOT NULL AND \"pago\".\"reembolsado_at\" IS NOT NULL)"
+        },
+        "pago_reembolso_intentos_check": {
+          "name": "pago_reembolso_intentos_check",
+          "value": "\"pago\".\"reembolso_intentos\" >= 0"
         },
         "pago_ultimo_error_check": {
           "name": "pago_ultimo_error_check",

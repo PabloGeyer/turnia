@@ -794,10 +794,17 @@ function cancelarEnTx(
     // Every writer of pago locks the turno first (here: turnoCancelable), so the pago row
     // cannot change between this read and the update. (No FOR UPDATE: turnia_app's UPDATE
     // policy hides finished pagos, which a row lock would trip over.)
-    const [pagoActual] = await tx
+    // A turno can hold extra pagos born in refund (a second or wrong-amount payment, see
+    // `confirmarPago`): the one a cancellation acts on is the live one (pendiente/aprobado),
+    // else the first created.
+    const pagosDelTurno = await tx
       .select()
       .from(schema.pago)
-      .where(and(eq(schema.pago.turnoId, turno.id), eq(schema.pago.negocioId, ctx.negocioId)));
+      .where(and(eq(schema.pago.turnoId, turno.id), eq(schema.pago.negocioId, ctx.negocioId)))
+      .orderBy(asc(schema.pago.creadoAt), asc(schema.pago.id));
+    const pagoActual =
+      pagosDelTurno.find((p) => p.estado === "pendiente" || p.estado === "aprobado") ??
+      pagosDelTurno[0];
     if (actual.estado === "pendiente_sena") {
       // Nothing was paid (or the payment has not been confirmed): the slot is released and the
       // payment attempt is closed. A late payment is refunded by `confirmarPago`.

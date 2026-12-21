@@ -436,11 +436,14 @@ export const pago = pgTable(
       .notNull()
       .default(sql`now()`),
     aprobadoAt: timestamp("aprobado_at", { withTimezone: true }),
-    // Por qué hay que devolver la seña: cancelado_cliente | cancelado_negocio | pago_tardio.
+    // Por qué hay que devolver la plata: cancelado_cliente | cancelado_negocio | pago_tardio |
+    // pago_duplicado (segundo pago del mismo turno) | monto_distinto (no coincide con la seña).
     reembolsoMotivo: text("reembolso_motivo"),
     reembolsoSolicitadoAt: timestamp("reembolso_solicitado_at", { withTimezone: true }),
     reembolsoId: text("reembolso_id"),
     reembolsadoAt: timestamp("reembolsado_at", { withTimezone: true }),
+    // Intentos de reembolso ya resueltos (reembolsado o fallido); con 5 fallos ya no se reintenta solo.
+    reembolsoIntentos: integer("reembolso_intentos").notNull().default(0),
     // Código corto y sanitizado (nunca texto del proveedor ni SQL).
     ultimoError: text("ultimo_error"),
   },
@@ -450,7 +453,11 @@ export const pago = pgTable(
       columns: [table.turnoId, table.negocioId],
       foreignColumns: [turno.id, turno.negocioId],
     }),
-    unique("pago_turno_unique").on(table.turnoId),
+    // Un solo pago "vigente" por turno; los pagos extra (duplicados, monto distinto) nacen ya en
+    // reembolso y no ocupan este lugar.
+    uniqueIndex("pago_turno_vigente_unique")
+      .on(table.turnoId)
+      .where(sql`${table.estado} IN ('pendiente', 'aprobado')`),
     unique("pago_proveedor_payment_unique").on(table.proveedor, table.mpPaymentId),
     unique("pago_proveedor_preferencia_unique").on(table.proveedor, table.preferenciaId),
     index("pago_negocio_idx").on(table.negocioId),
@@ -469,9 +476,10 @@ export const pago = pgTable(
       sql`(${table.estado} IN ('reembolso_pendiente', 'reembolsado', 'reembolso_fallido'))
         = (${table.reembolsoMotivo} IS NOT NULL AND ${table.reembolsoSolicitadoAt} IS NOT NULL)
         AND (${table.reembolsoMotivo} IS NULL
-          OR ${table.reembolsoMotivo} IN ('cancelado_cliente', 'cancelado_negocio', 'pago_tardio'))
+          OR ${table.reembolsoMotivo} IN ('cancelado_cliente', 'cancelado_negocio', 'pago_tardio', 'pago_duplicado', 'monto_distinto'))
         AND (${table.estado} = 'reembolsado') = (${table.reembolsoId} IS NOT NULL AND ${table.reembolsadoAt} IS NOT NULL)`,
     ),
+    check("pago_reembolso_intentos_check", sql`${table.reembolsoIntentos} >= 0`),
     check("pago_ultimo_error_check", sql`length(${table.ultimoError}) <= 100`),
   ],
 );
