@@ -231,7 +231,7 @@ Tests: `src/reservas.integration.test.ts`.
 
 ## Pagos (Fase 4 · T2)
 
-Señas con Mercado Pago (migración `0012_pagos.sql`, `src/pagos.ts`, exportado desde `@turnia/db`). Sin
+Señas con Mercado Pago (migraciones `0012_pagos.sql` y `0013_pagos_link_webhooks.sql`, `src/pagos.ts`, exportado desde `@turnia/db`). Sin
 credenciales reales todavía: la base y estas operaciones no hablan con Mercado Pago; quien las llama (worker,
 web) ya verificó el pago contra la API de MP con el token del negocio.
 
@@ -251,6 +251,19 @@ sola transacción y Postgres no deja usar un valor de enum recién agregado en e
 exclusion constraint lo necesita. La migración recrea `turno_estado` (rename + create + `ALTER COLUMN ... TYPE`).
 Consecuencia: el rol que migra debe ser **dueño de los tipos y funciones** además de las tablas (reemplaza
 `turno_validar()` y recrea el enum). Los tests que migran por etapas ocultan la 0011 **y las posteriores**.
+
+**Migración 0013 (T6) y la regla de inmutabilidad.** La 0012 ya estaba mergeada a main (PR #18): una base que la
+aplicó no vuelve a correrla. Por eso todo lo posterior (`pago.link_pago`/`link_error`/`reembolso_rechazos`, las
+columnas y el estado *fallido* de `webhook_evento`, el guard `pago_insert_sin_link` y el resto de `pago_validar()`,
+`mp_conexion_estado()`, los grants por columna de `turnia_app`/`turnia_worker` y las políticas de lectura de
+nombres de `negocio`/`servicio` para el worker) vive en `0013_pagos_link_webhooks.sql`, que parte del esquema de la
+0012 de main. Las columnas nuevas son `NULL` o `DEFAULT 0`: las filas existentes se conservan.
+`src/pagos.migracion0013.integration.test.ts` migra 0000→0012, siembra pagos/turnos/eventos, aplica la 0013 y compara
+el catálogo (columnas, constraints, índices, políticas, grants, funciones con su `proconfig`, triggers) con una base
+nueva 0000→0013: deben ser idénticos.
+
+**Regla: una migración mergeada a main nunca se edita; se agrega una nueva** (`pnpm --filter @turnia/db db:generate`
+y, para SQL a mano, `drizzle-kit generate --custom`).
 
 **Tokens (S3).** Se guardan como texto cifrado opaco (AES-256-GCM con `PAGOS_TOKENS_KEY`, en el código de la
 app): la base nunca ve el token en claro y no valida el formato del cifrado, solo que no esté vacío.

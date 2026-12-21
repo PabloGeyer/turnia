@@ -35,8 +35,6 @@ CREATE TABLE "pago" (
 	"turno_id" uuid NOT NULL,
 	"proveedor" text DEFAULT 'mercadopago' NOT NULL,
 	"preferencia_id" text,
-	"link_pago" text,
-	"link_error" text,
 	"mp_payment_id" text,
 	"monto" integer NOT NULL,
 	"estado" "pago_estado" DEFAULT 'pendiente' NOT NULL,
@@ -48,7 +46,6 @@ CREATE TABLE "pago" (
 	"reembolso_id" text,
 	"reembolsado_at" timestamp with time zone,
 	"reembolso_intentos" integer DEFAULT 0 NOT NULL,
-	"reembolso_rechazos" integer DEFAULT 0 NOT NULL,
 	"ultimo_error" text,
 	CONSTRAINT "pago_proveedor_payment_unique" UNIQUE("proveedor","mp_payment_id"),
 	CONSTRAINT "pago_proveedor_preferencia_unique" UNIQUE("proveedor","preferencia_id"),
@@ -62,11 +59,7 @@ CREATE TABLE "pago" (
           OR "pago"."reembolso_motivo" IN ('cancelado_cliente', 'cancelado_negocio', 'pago_tardio', 'pago_duplicado', 'monto_distinto'))
         AND ("pago"."estado" = 'reembolsado') = ("pago"."reembolso_id" IS NOT NULL AND "pago"."reembolsado_at" IS NOT NULL)),
 	CONSTRAINT "pago_reembolso_intentos_check" CHECK ("pago"."reembolso_intentos" >= 0),
-	CONSTRAINT "pago_reembolso_rechazos_check" CHECK ("pago"."reembolso_rechazos" >= 0 AND "pago"."reembolso_rechazos" <= "pago"."reembolso_intentos"),
-	CONSTRAINT "pago_ultimo_error_check" CHECK (length("pago"."ultimo_error") <= 100),
-	CONSTRAINT "pago_link_check" CHECK ("pago"."link_pago" IS NULL OR ("pago"."link_pago" ~ '^https://[^/@[:space:]]+(/[^[:space:]]*)?$' AND length("pago"."link_pago") <= 2048)),
-	CONSTRAINT "pago_link_consistente_check" CHECK ("pago"."link_pago" IS NULL OR ("pago"."preferencia_id" IS NOT NULL AND "pago"."link_error" IS NULL)),
-	CONSTRAINT "pago_link_error_check" CHECK (length("pago"."link_error") <= 100)
+	CONSTRAINT "pago_ultimo_error_check" CHECK (length("pago"."ultimo_error") <= 100)
 );
 --> statement-breakpoint
 CREATE TABLE "webhook_evento" (
@@ -76,19 +69,9 @@ CREATE TABLE "webhook_evento" (
 	"recibido_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"procesado_at" timestamp with time zone,
 	"resultado" text,
-	"payment_id" text,
-	"mp_user_id" text,
-	"fallido_at" timestamp with time zone,
-	"reproceso_intentos" integer DEFAULT 0 NOT NULL,
-	"reproceso_proximo_at" timestamp with time zone,
-	"abandonado_at" timestamp with time zone,
 	CONSTRAINT "webhook_evento_proveedor_check" CHECK ("webhook_evento"."proveedor" = 'mercadopago'),
 	CONSTRAINT "webhook_evento_evento_id_check" CHECK (length("webhook_evento"."evento_id") BETWEEN 1 AND 128),
-	CONSTRAINT "webhook_evento_resultado_check" CHECK (length("webhook_evento"."resultado") <= 100),
-	CONSTRAINT "webhook_evento_payment_id_check" CHECK ("webhook_evento"."payment_id" IS NULL OR "webhook_evento"."payment_id" ~ '^[A-Za-z0-9_-]{1,64}$'),
-	CONSTRAINT "webhook_evento_user_id_check" CHECK ("webhook_evento"."mp_user_id" IS NULL OR "webhook_evento"."mp_user_id" ~ '^[0-9]{1,20}$'),
-	CONSTRAINT "webhook_evento_estado_check" CHECK ("webhook_evento"."procesado_at" IS NULL OR "webhook_evento"."fallido_at" IS NULL),
-	CONSTRAINT "webhook_evento_reproceso_check" CHECK ("webhook_evento"."reproceso_intentos" >= 0)
+	CONSTRAINT "webhook_evento_resultado_check" CHECK (length("webhook_evento"."resultado") <= 100)
 );
 --> statement-breakpoint
 ALTER TABLE "config_turnos" ADD COLUMN "sena_plazo_pago_minutos" integer DEFAULT 30 NOT NULL;--> statement-breakpoint
@@ -101,7 +84,6 @@ CREATE INDEX "pago_negocio_idx" ON "pago" USING btree ("negocio_id");--> stateme
 CREATE UNIQUE INDEX "pago_turno_vigente_unique" ON "pago" USING btree ("turno_id") WHERE "pago"."estado" IN ('pendiente', 'aprobado');--> statement-breakpoint
 CREATE INDEX "pago_reembolso_pendiente_idx" ON "pago" USING btree ("reembolso_solicitado_at") WHERE "pago"."estado" = 'reembolso_pendiente';--> statement-breakpoint
 CREATE UNIQUE INDEX "webhook_evento_proveedor_evento_unique" ON "webhook_evento" USING btree ("proveedor","evento_id");--> statement-breakpoint
-CREATE INDEX "webhook_evento_fallido_idx" ON "webhook_evento" USING btree ("reproceso_proximo_at") WHERE "webhook_evento"."fallido_at" IS NOT NULL AND "webhook_evento"."procesado_at" IS NULL;--> statement-breakpoint
 CREATE INDEX "turno_pendiente_vence_idx" ON "turno" USING btree ("vence_at") WHERE "turno"."estado" = 'pendiente_sena';--> statement-breakpoint
 ALTER TABLE "config_turnos" ADD CONSTRAINT "config_turnos_sena_plazo_check" CHECK ("config_turnos"."sena_plazo_pago_minutos" BETWEEN 5 AND 1440);--> statement-breakpoint
 ALTER TABLE "turno" ADD CONSTRAINT "turno_vence_at_check" CHECK (("turno"."estado" = 'pendiente_sena') = ("turno"."vence_at" IS NOT NULL));--> statement-breakpoint
@@ -265,7 +247,7 @@ $$;
 --           'monto_distinto' (un pago de MP que no pudo ser la sena del turno: se
 --           guarda ya en reembolso; solo lo permite la politica de turnia_worker).
 --   UPDATE: id, negocio_id, proveedor, monto y creado_at inmutables;
---           preferencia_id y link_pago se fijan una vez (solo pendiente); mp_payment_id se
+--           preferencia_id se fija una vez (solo pendiente); mp_payment_id se
 --           fija una vez al pasar a aprobado (evita "ocupar" ids ajenos);
 --           aprobado_at/reembolso_* se fijan una vez; turno_id solo se mueve
 --           para un pago aprobado hacia un turno reservado con la misma sena
@@ -291,12 +273,6 @@ DECLARE
   t record;
 BEGIN
   IF TG_OP = 'INSERT' THEN
-    -- Preferencia y link de pago los escribe SOLO el worker, con un UPDATE posterior: ningun
-    -- INSERT (de ningun rol) puede traerlos (defensa en profundidad sobre los GRANT por columna).
-    IF NEW.preferencia_id IS NOT NULL OR NEW.link_pago IS NOT NULL OR NEW.link_error IS NOT NULL THEN
-      RAISE EXCEPTION 'pago cannot be inserted with preferencia_id, link_pago or link_error'
-        USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_insert_sin_link';
-    END IF;
     IF NEW.estado = 'reembolso_pendiente' THEN
       IF NEW.reembolso_motivo IS NULL OR NEW.reembolso_motivo NOT IN ('pago_duplicado', 'monto_distinto') THEN
         RAISE EXCEPTION 'pago can only be inserted already refundable for pago_duplicado or monto_distinto'
@@ -327,9 +303,6 @@ BEGIN
      OR NEW.creado_at IS DISTINCT FROM OLD.creado_at
      OR (OLD.preferencia_id IS NOT NULL AND NEW.preferencia_id IS DISTINCT FROM OLD.preferencia_id)
      OR (OLD.estado <> 'pendiente' AND NEW.preferencia_id IS DISTINCT FROM OLD.preferencia_id)
-     -- T6: el link de pago se fija una vez, solo mientras el pago esta pendiente.
-     OR (OLD.link_pago IS NOT NULL AND NEW.link_pago IS DISTINCT FROM OLD.link_pago)
-     OR (OLD.estado <> 'pendiente' AND NEW.link_pago IS DISTINCT FROM OLD.link_pago)
      OR (OLD.mp_payment_id IS NOT NULL AND NEW.mp_payment_id IS DISTINCT FROM OLD.mp_payment_id)
      OR (NEW.mp_payment_id IS DISTINCT FROM OLD.mp_payment_id AND NEW.estado <> 'aprobado')
      OR (OLD.aprobado_at IS NOT NULL AND NEW.aprobado_at IS DISTINCT FROM OLD.aprobado_at)
@@ -363,14 +336,6 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'pago %: invalid transition % -> %', OLD.id, OLD.estado, NEW.estado
       USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_estado_transicion';
-  END IF;
-
-  -- reembolso_rechazos (rechazos definitivos de MP: rotan la clave de idempotencia del reembolso):
-  -- nunca baja y sube de a 1.
-  IF NEW.reembolso_rechazos < OLD.reembolso_rechazos
-     OR NEW.reembolso_rechazos > OLD.reembolso_rechazos + 1 THEN
-    RAISE EXCEPTION 'pago %: reembolso_rechazos only grows by one', OLD.id
-      USING ERRCODE = 'check_violation', CONSTRAINT = 'pago_reembolso_rechazos';
   END IF;
 
   -- Reintento de reembolso acotado: a los 5 intentos fallidos no se reintenta mas.
@@ -439,51 +404,14 @@ CREATE POLICY mp_cuenta_worker_update ON mp_cuenta FOR UPDATE TO turnia_worker
   USING (true) WITH CHECK (true);
 --> statement-breakpoint
 
--- Estado de la conexion para CUALQUIER miembro (el staff no tiene politica sobre
--- mp_cuenta y no debe ver tokens, ni cifrados): solo { conectado, conectado_at }
--- del negocio activo. SECURITY DEFINER con row_security = off (como es_miembro);
--- search_path fijado con pg_temp al final y todo calificado con public.; EXECUTE
--- solo para turnia_app. Sin contexto de tenant, o sin ser miembro del negocio
--- activo, devuelve conectado = false (no revela nada).
-CREATE OR REPLACE FUNCTION public.mp_conexion_estado()
-RETURNS TABLE (conectado boolean, conectado_at timestamptz)
-LANGUAGE plpgsql
-STABLE
-SECURITY DEFINER
-SET search_path = pg_catalog, public, pg_temp
-SET row_security = off
-AS $$
-BEGIN
-  -- plpgsql (no sql): el cuerpo no se planifica al crear la funcion, asi que un migrador dueño sin
-  -- BYPASSRLS puede correr la migracion (mp_cuenta tiene FORCE RLS). En ejecucion es igual que es_miembro.
-  RETURN QUERY
-  SELECT (c.negocio_id IS NOT NULL), c.conectado_at
-  FROM (SELECT 1) AS uno
-  LEFT JOIN public.mp_cuenta AS c
-    ON c.negocio_id = public.app_setting_uuid('app.negocio_id')
-   AND public.es_miembro(c.negocio_id);
-END;
-$$;
---> statement-breakpoint
-REVOKE ALL ON FUNCTION public.mp_conexion_estado() FROM PUBLIC;
---> statement-breakpoint
-GRANT EXECUTE ON FUNCTION public.mp_conexion_estado() TO turnia_app;
---> statement-breakpoint
-
 -- pago: cualquier miembro lee e inserta (el staff reserva); turnia_app solo
 -- puede mover pendiente -> rechazado (cancelar un pendiente_sena) y aprobado ->
--- reembolso_pendiente (cancelar con pago) y trasladar el pago a un turno
--- reprogramado. NUNCA aprobar ni tocar mp_payment_id/monto
+-- reembolso_pendiente (cancelar con pago), fijar preferencia_id y trasladar el
+-- pago a un turno reprogramado. NUNCA aprobar ni tocar mp_payment_id/monto
 -- (column grants + politicas + trigger pago_validar). Sin DELETE.
--- INSERT solo de las tres columnas que reservarConSena necesita (estado nace 'pendiente'): ni
--- preferencia_id, link_pago, link_error, mp_payment_id ni reembolso_* (nadie con turnia_app planta
--- un link de pago ajeno). UPDATE sin preferencia_id: las preferencias las crea el worker.
--- Un INSERT de drizzle nombra TODAS las columnas (DEFAULT) y falla con 42501: usar columnas explicitas.
-GRANT SELECT ON pago TO turnia_app;
+GRANT SELECT, INSERT ON pago TO turnia_app;
 --> statement-breakpoint
-GRANT INSERT (negocio_id, turno_id, monto) ON pago TO turnia_app;
---> statement-breakpoint
-GRANT UPDATE (estado, turno_id, reembolso_motivo, reembolso_solicitado_at, actualizado_at)
+GRANT UPDATE (estado, preferencia_id, turno_id, reembolso_motivo, reembolso_solicitado_at, actualizado_at)
   ON pago TO turnia_app;
 --> statement-breakpoint
 CREATE POLICY pago_select ON pago FOR SELECT TO turnia_app
@@ -504,14 +432,12 @@ CREATE POLICY pago_update ON pago FOR UPDATE TO turnia_app
 -- mp_payment_id y aprobado_at no figuran en su column grant y
 -- pago_aprobado_check exige ambos en un pago aprobado (23514).
 -- Worker: confirma (pendiente | rechazado -> aprobado), rechaza al vencer y
--- registra y reintenta reembolsos, y (T6) guarda preferencia_id + link_pago, o el
--- link_error cuando no hay link; ni monto, ni turno, ni negocio. turnia_app NO tiene
--- GRANT sobre link_pago/link_error: el link que ve el cliente solo lo escribe el worker.
+-- registra y reintenta reembolsos; ni monto, ni turno, ni negocio, ni preferencia.
 -- INSERT: solo pagos que nacen ya en reembolso (pago_duplicado / monto_distinto,
 -- ver la politica pago_worker_insert); jamas un pendiente ni un aprobado.
 GRANT SELECT, UPDATE (estado, mp_payment_id, aprobado_at, reembolso_id, reembolso_motivo,
                       reembolso_solicitado_at, reembolsado_at, reembolso_intentos,
-                      reembolso_rechazos, ultimo_error, actualizado_at, preferencia_id, link_pago, link_error)
+                      ultimo_error, actualizado_at)
   ON pago TO turnia_worker;
 --> statement-breakpoint
 GRANT INSERT (negocio_id, turno_id, monto, estado, mp_payment_id, aprobado_at,
@@ -544,23 +470,8 @@ CREATE POLICY turno_worker_update ON turno FOR UPDATE TO turnia_worker
   USING (true) WITH CHECK (true);
 --> statement-breakpoint
 
--- T6: el worker arma la preferencia (titulo "Sena: <servicio> en <negocio>"): lee
--- SOLO los nombres de negocio y servicio, nada mas.
-GRANT SELECT (id, nombre) ON negocio TO turnia_worker;
---> statement-breakpoint
-GRANT SELECT (id, nombre) ON servicio TO turnia_worker;
---> statement-breakpoint
-CREATE POLICY negocio_worker_select ON negocio FOR SELECT TO turnia_worker USING (true);
---> statement-breakpoint
-CREATE POLICY servicio_worker_select ON servicio FOR SELECT TO turnia_worker USING (true);
---> statement-breakpoint
-
 -- webhook_evento: global, solo turnia_worker. turnia_app no tiene GRANT ni politica.
--- fallido_at / reproceso_* / abandonado_at: un evento cuyos reintentos se agotaron queda "fallido"
--- (no final) y la reconciliacion lo reintenta con backoff hasta 72 h.
-GRANT SELECT, INSERT, UPDATE (procesado_at, resultado, fallido_at, reproceso_intentos,
-                              reproceso_proximo_at, abandonado_at)
-  ON webhook_evento TO turnia_worker;
+GRANT SELECT, INSERT, UPDATE (procesado_at, resultado) ON webhook_evento TO turnia_worker;
 --> statement-breakpoint
 CREATE POLICY webhook_evento_worker_select ON webhook_evento FOR SELECT TO turnia_worker USING (true);
 --> statement-breakpoint
