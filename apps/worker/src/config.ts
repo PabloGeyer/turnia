@@ -73,3 +73,28 @@ export function getWebhookMaxBytes(env: NodeJS.ProcessEnv = process.env): number
   }
   return n;
 }
+
+/**
+ * Public URL Mercado Pago calls for each payment (`notification_url` of the preference). Required
+ * in production and must be https; outside production it falls back to the local webhook endpoint
+ * (enough for the simulated provider).
+ */
+export function getNotificationUrl(env: NodeJS.ProcessEnv = process.env): string {
+  const raw = env.MP_NOTIFICATION_URL?.trim();
+  if (!raw) {
+    if (env.NODE_ENV === "production") {
+      throw new Error("MP_NOTIFICATION_URL must be set in production");
+    }
+    return `http://localhost:${getHealthPort(env)}/webhooks/mercadopago`;
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error("MP_NOTIFICATION_URL must be a valid URL");
+  }
+  if (env.NODE_ENV === "production" && url.protocol !== "https:") {
+    throw new Error("MP_NOTIFICATION_URL must be an https URL in production");
+  }
+  return raw;
+}

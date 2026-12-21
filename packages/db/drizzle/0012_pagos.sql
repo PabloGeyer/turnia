@@ -35,6 +35,8 @@ CREATE TABLE "pago" (
 	"turno_id" uuid NOT NULL,
 	"proveedor" text DEFAULT 'mercadopago' NOT NULL,
 	"preferencia_id" text,
+	"link_pago" text,
+	"link_error" text,
 	"mp_payment_id" text,
 	"monto" integer NOT NULL,
 	"estado" "pago_estado" DEFAULT 'pendiente' NOT NULL,
@@ -59,7 +61,10 @@ CREATE TABLE "pago" (
           OR "pago"."reembolso_motivo" IN ('cancelado_cliente', 'cancelado_negocio', 'pago_tardio', 'pago_duplicado', 'monto_distinto'))
         AND ("pago"."estado" = 'reembolsado') = ("pago"."reembolso_id" IS NOT NULL AND "pago"."reembolsado_at" IS NOT NULL)),
 	CONSTRAINT "pago_reembolso_intentos_check" CHECK ("pago"."reembolso_intentos" >= 0),
-	CONSTRAINT "pago_ultimo_error_check" CHECK (length("pago"."ultimo_error") <= 100)
+	CONSTRAINT "pago_ultimo_error_check" CHECK (length("pago"."ultimo_error") <= 100),
+	CONSTRAINT "pago_link_check" CHECK ("pago"."link_pago" IS NULL OR ("pago"."link_pago" ~ '^https://[^/@[:space:]]+(/[^[:space:]]*)?$' AND length("pago"."link_pago") <= 2048)),
+	CONSTRAINT "pago_link_consistente_check" CHECK ("pago"."link_pago" IS NULL OR ("pago"."preferencia_id" IS NOT NULL AND "pago"."link_error" IS NULL)),
+	CONSTRAINT "pago_link_error_check" CHECK (length("pago"."link_error") <= 100)
 );
 --> statement-breakpoint
 CREATE TABLE "webhook_evento" (
@@ -247,7 +252,7 @@ $$;
 --           'monto_distinto' (un pago de MP que no pudo ser la sena del turno: se
 --           guarda ya en reembolso; solo lo permite la politica de turnia_worker).
 --   UPDATE: id, negocio_id, proveedor, monto y creado_at inmutables;
---           preferencia_id se fija una vez (solo pendiente); mp_payment_id se
+--           preferencia_id y link_pago se fijan una vez (solo pendiente); mp_payment_id se
 --           fija una vez al pasar a aprobado (evita "ocupar" ids ajenos);
 --           aprobado_at/reembolso_* se fijan una vez; turno_id solo se mueve
 --           para un pago aprobado hacia un turno reservado con la misma sena
@@ -303,6 +308,9 @@ BEGIN
      OR NEW.creado_at IS DISTINCT FROM OLD.creado_at
      OR (OLD.preferencia_id IS NOT NULL AND NEW.preferencia_id IS DISTINCT FROM OLD.preferencia_id)
      OR (OLD.estado <> 'pendiente' AND NEW.preferencia_id IS DISTINCT FROM OLD.preferencia_id)
+     -- T6: el link de pago se fija una vez, solo mientras el pago esta pendiente.
+     OR (OLD.link_pago IS NOT NULL AND NEW.link_pago IS DISTINCT FROM OLD.link_pago)
+     OR (OLD.estado <> 'pendiente' AND NEW.link_pago IS DISTINCT FROM OLD.link_pago)
      OR (OLD.mp_payment_id IS NOT NULL AND NEW.mp_payment_id IS DISTINCT FROM OLD.mp_payment_id)
      OR (NEW.mp_payment_id IS DISTINCT FROM OLD.mp_payment_id AND NEW.estado <> 'aprobado')
      OR (OLD.aprobado_at IS NOT NULL AND NEW.aprobado_at IS DISTINCT FROM OLD.aprobado_at)
@@ -432,12 +440,14 @@ CREATE POLICY pago_update ON pago FOR UPDATE TO turnia_app
 -- mp_payment_id y aprobado_at no figuran en su column grant y
 -- pago_aprobado_check exige ambos en un pago aprobado (23514).
 -- Worker: confirma (pendiente | rechazado -> aprobado), rechaza al vencer y
--- registra y reintenta reembolsos; ni monto, ni turno, ni negocio, ni preferencia.
+-- registra y reintenta reembolsos, y (T6) guarda preferencia_id + link_pago, o el
+-- link_error cuando no hay link; ni monto, ni turno, ni negocio. turnia_app NO tiene
+-- GRANT sobre link_pago/link_error: el link que ve el cliente solo lo escribe el worker.
 -- INSERT: solo pagos que nacen ya en reembolso (pago_duplicado / monto_distinto,
 -- ver la politica pago_worker_insert); jamas un pendiente ni un aprobado.
 GRANT SELECT, UPDATE (estado, mp_payment_id, aprobado_at, reembolso_id, reembolso_motivo,
                       reembolso_solicitado_at, reembolsado_at, reembolso_intentos,
-                      ultimo_error, actualizado_at)
+                      ultimo_error, actualizado_at, preferencia_id, link_pago, link_error)
   ON pago TO turnia_worker;
 --> statement-breakpoint
 GRANT INSERT (negocio_id, turno_id, monto, estado, mp_payment_id, aprobado_at,
@@ -468,6 +478,17 @@ CREATE POLICY turno_worker_select ON turno FOR SELECT TO turnia_worker USING (tr
 --> statement-breakpoint
 CREATE POLICY turno_worker_update ON turno FOR UPDATE TO turnia_worker
   USING (true) WITH CHECK (true);
+--> statement-breakpoint
+
+-- T6: el worker arma la preferencia (titulo "Sena: <servicio> en <negocio>"): lee
+-- SOLO los nombres de negocio y servicio, nada mas.
+GRANT SELECT (id, nombre) ON negocio TO turnia_worker;
+--> statement-breakpoint
+GRANT SELECT (id, nombre) ON servicio TO turnia_worker;
+--> statement-breakpoint
+CREATE POLICY negocio_worker_select ON negocio FOR SELECT TO turnia_worker USING (true);
+--> statement-breakpoint
+CREATE POLICY servicio_worker_select ON servicio FOR SELECT TO turnia_worker USING (true);
 --> statement-breakpoint
 
 -- webhook_evento: global, solo turnia_worker. turnia_app no tiene GRANT ni politica.

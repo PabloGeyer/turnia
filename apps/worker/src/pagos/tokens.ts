@@ -21,27 +21,6 @@ export interface DepsPagos {
 /** Refresh the access token when it expires within this margin. */
 const MARGEN_EXPIRACION_MS = 5 * 60_000;
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/**
- * Convention for the `external_reference` of the payment link (`crearLinkDePago`): the web app must
- * create it with this function. It lets the worker find the turno of a payment without trusting the
- * webhook body (the reference comes from the payment queried to MP).
- */
-export function referenciaExterna(negocioId: string, turnoId: string): string {
-  return `${negocioId}:${turnoId}`;
-}
-
-export function parsearReferencia(
-  referencia: string | null | undefined,
-): { negocioId: string; turnoId: string } | null {
-  const partes = referencia?.split(":") ?? [];
-  const [negocioId, turnoId] = partes;
-  if (partes.length !== 2 || !negocioId || !turnoId) return null;
-  if (!UUID.test(negocioId) || !UUID.test(turnoId)) return null;
-  return { negocioId: negocioId.toLowerCase(), turnoId: turnoId.toLowerCase() };
-}
-
 /** The negocio that connected this Mercado Pago account, or null. */
 export async function negocioDeMpUser(db: WorkerDb, mpUserId: string): Promise<string | null> {
   const [fila] = await db

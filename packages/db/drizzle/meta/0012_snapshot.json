@@ -650,6 +650,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "link_pago": {
+          "name": "link_pago",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "link_error": {
+          "name": "link_error",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "mp_payment_id": {
           "name": "mp_payment_id",
           "type": "text",
@@ -835,6 +847,18 @@
         "pago_ultimo_error_check": {
           "name": "pago_ultimo_error_check",
           "value": "length(\"pago\".\"ultimo_error\") <= 100"
+        },
+        "pago_link_check": {
+          "name": "pago_link_check",
+          "value": "\"pago\".\"link_pago\" IS NULL OR (\"pago\".\"link_pago\" ~ '^https://[^/@[:space:]]+(/[^[:space:]]*)?$' AND length(\"pago\".\"link_pago\") <= 2048)"
+        },
+        "pago_link_consistente_check": {
+          "name": "pago_link_consistente_check",
+          "value": "\"pago\".\"link_pago\" IS NULL OR (\"pago\".\"preferencia_id\" IS NOT NULL AND \"pago\".\"link_error\" IS NULL)"
+        },
+        "pago_link_error_check": {
+          "name": "pago_link_error_check",
+          "value": "length(\"pago\".\"link_error\") <= 100"
         }
       },
       "isRLSEnabled": false

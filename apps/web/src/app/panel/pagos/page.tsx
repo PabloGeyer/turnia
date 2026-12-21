@@ -3,7 +3,12 @@ import { redirect } from "next/navigation";
 import { getAppDb } from "@/server/db";
 import { cargarPanel } from "@/server/negocios/panel";
 import { leerCuenta, listarPagos } from "@/server/pagos/cuenta";
-import { etiquetaEstadoPago, mascararMpUserId, mensajeMp } from "@/server/pagos/mensajes";
+import {
+  etiquetaEstadoPago,
+  etiquetaLinkPago,
+  mascararMpUserId,
+  mensajeMp,
+} from "@/server/pagos/mensajes";
 import { proveedorPagos } from "@/server/pagos/proveedor";
 import { conectarMpAction, desconectarMpAction } from "./actions";
 
@@ -90,16 +95,33 @@ export default async function PagosPage({
               <th>Turno</th>
               <th>Seña</th>
               <th>Estado</th>
+              <th>Link de pago</th>
             </tr>
           </thead>
           <tbody>
-            {pagos.map((p) => (
-              <tr key={p.id}>
-                <td>{fecha.format(p.turnoInicio)}</td>
-                <td>{pesos.format(p.monto)}</td>
-                <td>{etiquetaEstadoPago(p.estado)}</td>
-              </tr>
-            ))}
+            {pagos.map((p) => {
+              const etiquetaLink = etiquetaLinkPago({
+                estado: p.estado,
+                link: p.linkPago,
+                linkError: p.linkError,
+              });
+              return (
+                <tr key={p.id}>
+                  <td>{fecha.format(p.turnoInicio)}</td>
+                  <td>{pesos.format(p.monto)}</td>
+                  <td>{etiquetaEstadoPago(p.estado)}</td>
+                  <td>
+                    {p.estado === "pendiente" && p.linkPago ? (
+                      <a href={p.linkPago} target="_blank" rel="noopener noreferrer">
+                        {etiquetaLink}
+                      </a>
+                    ) : (
+                      etiquetaLink
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       )}

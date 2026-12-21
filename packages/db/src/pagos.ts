@@ -1,5 +1,5 @@
 import { puedeReintentarReembolso, REEMBOLSO_INTENTOS_MAXIMO } from "@turnia/core";
-import { and, asc, eq, inArray, lt, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lt, lte, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import {
   conReintentos,
@@ -138,6 +138,21 @@ function validarMonto(valor: unknown): number {
     throw new PagoError("datos_invalidos", "monto debe ser un entero positivo (pesos)");
   }
   return valor;
+}
+
+const LINK_MAX = 2048;
+
+/** A payment link: absolute https URL, no credentials, no whitespace, bounded (also enforced by `pago_link_check`). */
+function validarLink(valor: unknown): string {
+  if (typeof valor === "string" && valor.length > 0 && valor.length <= LINK_MAX) {
+    try {
+      const u = new URL(valor);
+      if (u.protocol === "https:" && !u.username && !u.password && !/\s/.test(valor)) return valor;
+    } catch {
+      // falls through to the domain error
+    }
+  }
+  throw new PagoError("datos_invalidos", "link no es una URL https válida");
 }
 
 const LIMITE_MAX = 1000;
@@ -280,6 +295,187 @@ export async function registrarPreferencia(
   } catch (error) {
     throw traducirErrorPago(error);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Link de pago de la seña (T6, S1, S5)
+// ---------------------------------------------------------------------------
+
+/**
+ * What the worker needs to create the Mercado Pago preference of a seña: amounts and plazo come
+ * from the database (never from the job payload) and only the names the checkout title shows.
+ * No data of the client.
+ */
+export interface PagoParaLink {
+  pagoId: string;
+  negocioId: string;
+  turnoId: string;
+  monto: number;
+  estado: Pago["estado"];
+  preferenciaId: string | null;
+  link: string | null;
+  turnoEstado: Turno["estado"];
+  venceAt: Date | null;
+  negocioNombre: string;
+  servicioNombre: string;
+}
+
+/** `turnia_worker`: reads a pago with its turno plazo and the negocio/servicio names; null when it does not exist. */
+export async function leerPagoParaLink(db: Db, pagoId: string): Promise<PagoParaLink | null> {
+  const id = validarUuid(pagoId, "pagoId");
+  try {
+    const [f] = await db
+      .select({
+        pagoId: schema.pago.id,
+        negocioId: schema.pago.negocioId,
+        turnoId: schema.pago.turnoId,
+        monto: schema.pago.monto,
+        estado: schema.pago.estado,
+        preferenciaId: schema.pago.preferenciaId,
+        link: schema.pago.linkPago,
+        turnoEstado: schema.turno.estado,
+        venceAt: schema.turno.venceAt,
+        negocioNombre: schema.negocio.nombre,
+        servicioNombre: schema.servicio.nombre,
+      })
+      .from(schema.pago)
+      .innerJoin(
+        schema.turno,
+        and(
+          eq(schema.turno.id, schema.pago.turnoId),
+          eq(schema.turno.negocioId, schema.pago.negocioId),
+        ),
+      )
+      .innerJoin(schema.negocio, eq(schema.negocio.id, schema.pago.negocioId))
+      .innerJoin(schema.servicio, eq(schema.servicio.id, schema.turno.servicioId))
+      .where(eq(schema.pago.id, id));
+    return f ?? null;
+  } catch (error) {
+    throw traducirErrorPago(error);
+  }
+}
+
+/**
+ * Same lock order as every pago writer (the turno, then the pago), then `fn` decides under the
+ * lock. For the worker (no tenant): the pago is found by id.
+ */
+async function conPagoBloqueado<T>(
+  db: Db,
+  pagoId: string,
+  fn: (tx: Db, pago: Pago) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    const [previo] = await tx
+      .select({ turnoId: schema.pago.turnoId, negocioId: schema.pago.negocioId })
+      .from(schema.pago)
+      .where(eq(schema.pago.id, pagoId));
+    if (!previo) throw new PagoError("pago_no_encontrado", "El pago no existe");
+    await tx
+      .select({ id: schema.turno.id })
+      .from(schema.turno)
+      .where(and(eq(schema.turno.id, previo.turnoId), eq(schema.turno.negocioId, previo.negocioId)))
+      .for("update");
+    const [pago] = await tx.select().from(schema.pago).where(eq(schema.pago.id, pagoId));
+    if (!pago) throw new PagoError("pago_no_encontrado", "El pago no existe");
+    return fn(tx, pago);
+  });
+}
+
+/**
+ * `turnia_worker`: stores the Mercado Pago preference and its payment URL on a still-pending pago
+ * (the only writer of `link_pago`: whoever can read the tokens creates the link). Set once:
+ * repeating the same preference and link is a no-op; a different preference is
+ * `preferencia_ya_registrada`; a pago that is no longer `pendiente` is `pago_no_pendiente`. Clears
+ * a previous `link_error`.
+ */
+export async function registrarLinkDePago(
+  db: Db,
+  input: { pagoId: string; preferenciaId: string; link: string; ahora: Date },
+): Promise<Pago> {
+  const pagoId = validarUuid(input.pagoId, "pagoId");
+  const preferenciaId = validarIdExterno(input.preferenciaId, "preferenciaId");
+  const link = validarLink(input.link);
+  const ahora = validarAhora(input.ahora);
+  try {
+    return await conPagoBloqueado(db, pagoId, async (tx, pago) => {
+      if (pago.preferenciaId === preferenciaId && pago.linkPago === link) return pago;
+      if (pago.preferenciaId !== null || pago.linkPago !== null) {
+        throw new PagoError("preferencia_ya_registrada", "El pago ya tiene una preferencia");
+      }
+      if (pago.estado !== "pendiente") {
+        throw new PagoError("pago_no_pendiente", "El pago ya no está pendiente");
+      }
+      return escribirPago(tx, pagoId, {
+        preferenciaId,
+        linkPago: link,
+        linkError: null,
+        actualizadoAt: ahora,
+      });
+    });
+  } catch (error) {
+    throw traducirErrorPago(error);
+  }
+}
+
+/**
+ * `turnia_worker`: records why a pending pago has no payment link (`mp_no_conectado`, a permanent
+ * provider error…) so the panel can say it; the turno keeps following its normal expiry. A pago that
+ * already has a link or is no longer pending is returned untouched. `codigo` is sanitized and capped at 100 characters.
+ */
+export async function marcarLinkNoDisponible(
+  db: Db,
+  input: { pagoId: string; codigo: string; ahora: Date },
+): Promise<Pago> {
+  const pagoId = validarUuid(input.pagoId, "pagoId");
+  const ahora = validarAhora(input.ahora);
+  const codigo = sanitizarError(input.codigo);
+  try {
+    return await conPagoBloqueado(db, pagoId, async (tx, pago) => {
+      if (pago.estado !== "pendiente" || pago.linkPago !== null) return pago;
+      if (pago.linkError === codigo) return pago;
+      return escribirPago(tx, pagoId, { linkError: codigo, actualizadoAt: ahora });
+    });
+  } catch (error) {
+    throw traducirErrorPago(error);
+  }
+}
+
+export interface LinkSena {
+  /** Estado del pago de la seña. */
+  estado: Pago["estado"];
+  /** URL de Mercado Pago, o null mientras no exista. */
+  link: string | null;
+  /** Código corto cuando no se pudo crear (p. ej. `mp_no_conectado`), o null. */
+  linkError: string | null;
+}
+
+/**
+ * `turnia_app`: the seña of a turno as a member of the active negocio sees it (the live pago —
+ * pendiente/aprobado — first, else the latest). null when the turno has no pago in this negocio.
+ */
+export async function obtenerLinkSena(
+  db: Db,
+  ctx: TenantContext,
+  turnoId: string,
+): Promise<LinkSena | null> {
+  const id = assertUuid(turnoId, "turnoId");
+  return withTenant(db, ctx, async (tx) => {
+    const [f] = await tx
+      .select({
+        estado: schema.pago.estado,
+        link: schema.pago.linkPago,
+        linkError: schema.pago.linkError,
+      })
+      .from(schema.pago)
+      .where(and(eq(schema.pago.turnoId, id), eq(schema.pago.negocioId, ctx.negocioId)))
+      .orderBy(
+        sql`(${schema.pago.estado} IN ('pendiente', 'aprobado')) DESC`,
+        desc(schema.pago.creadoAt),
+        desc(schema.pago.id),
+      )
+      .limit(1);
+    return f ?? null;
+  });
 }
 
 // ---------------------------------------------------------------------------

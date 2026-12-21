@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   getHealthHost,
   getHealthPort,
+  getNotificationUrl,
   getPagosTokensKey,
   getRedisUrl,
   getWebhookMaxBytes,
@@ -90,5 +91,26 @@ describe("configuración de pagos (Fase 4)", () => {
     expect(getWebhookMaxBytes({})).toBe(65536);
     expect(getWebhookMaxBytes({ WEBHOOK_MAX_BYTES: "1024" })).toBe(1024);
     expect(() => getWebhookMaxBytes({ WEBHOOK_MAX_BYTES: "0" })).toThrow();
+  });
+
+  it("MP_NOTIFICATION_URL: https y obligatoria en producción; en desarrollo cae al webhook local", () => {
+    const url = "https://turnia.example/webhooks/mercadopago";
+    expect(getNotificationUrl({ MP_NOTIFICATION_URL: url })).toBe(url);
+    expect(getNotificationUrl({ MP_NOTIFICATION_URL: ` ${url} `, NODE_ENV: "production" })).toBe(
+      url,
+    );
+    expect(getNotificationUrl({})).toBe("http://localhost:3001/webhooks/mercadopago");
+    expect(getNotificationUrl({ WORKER_HEALTH_PORT: "4000" })).toBe(
+      "http://localhost:4000/webhooks/mercadopago",
+    );
+    expect(() => getNotificationUrl({ NODE_ENV: "production" })).toThrow(
+      "MP_NOTIFICATION_URL must be set in production",
+    );
+    expect(() =>
+      getNotificationUrl({ NODE_ENV: "production", MP_NOTIFICATION_URL: "http://x.example/w" }),
+    ).toThrow("MP_NOTIFICATION_URL must be an https URL in production");
+    expect(() => getNotificationUrl({ MP_NOTIFICATION_URL: "no es una url" })).toThrow(
+      "MP_NOTIFICATION_URL must be a valid URL",
+    );
   });
 });

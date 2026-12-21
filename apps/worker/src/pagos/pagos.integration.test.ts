@@ -2,16 +2,24 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { cifrarToken, descifrarToken } from "@turnia/core";
+import {
+  cifrarToken,
+  descifrarToken,
+  encolarCrearLinkSena,
+  mensajeLinkSena,
+  referenciaExterna,
+} from "@turnia/core";
 import {
   cancelarTurno,
   getDatabaseUrl,
+  obtenerLinkSena,
   registrarWebhookEvento,
   reservarConSena,
   schema,
 } from "@turnia/db";
 import { tolerateForcedTermination } from "@turnia/db/testing";
 import {
+  type CrearLinkInput,
   crearProveedorPagosFalso,
   ErrorPagos,
   type ProveedorPagos,
@@ -25,8 +33,8 @@ import { getRedisUrl } from "../config.js";
 import { crearConexionRedis } from "../ejemplo.js";
 import { createHealthServer } from "../health.js";
 import { crearSistemaPagos, type SistemaPagos } from "./cola.js";
+import { ejecutarCrearLinkSena } from "./crear-link.js";
 import { ejecutarReembolsos, ejecutarReintentos } from "./reembolsos.js";
-import { referenciaExterna } from "./tokens.js";
 import { ejecutarVencer } from "./vencer.js";
 import { crearManejadorWebhook, eventoIdDe, WEBHOOK_PATH } from "./webhook.js";
 
@@ -42,6 +50,7 @@ const workerRole = `turnia_wk_worker_${sufijo}`;
 const rolePassword = randomBytes(24).toString("hex");
 const CLAVE = new Uint8Array(randomBytes(32));
 const SECRETO = "secreto-webhook-de-prueba";
+const NOTIFICATION_URL = "https://turnia.example/webhooks/mercadopago";
 
 function conBase(url: string, db: string): string {
   const u = new URL(url);
@@ -248,6 +257,8 @@ let falso: ProveedorPagosFalso;
 let proveedor: ProveedorPagos;
 let consultas: string[];
 let fallosConsulta: ErrorPagos[];
+let creaciones: CrearLinkInput[];
+let fallosLink: ErrorPagos[];
 let refrescos: string[];
 let sistema: SistemaPagos;
 let cerrarServidor: () => Promise<void>;
@@ -257,6 +268,7 @@ const log = (evento: string, datos: Record<string, unknown> = {}) => {
   logs.push({ evento, datos });
 };
 const deps = () => ({ db: workerDb, proveedor, clave: CLAVE, ahora: () => reloj, log });
+const depsLink = () => ({ ...deps(), notificationUrl: NOTIFICATION_URL });
 
 beforeEach(async () => {
   await q("delete from pago");
@@ -267,6 +279,8 @@ beforeEach(async () => {
   consultas = [];
   refrescos = [];
   fallosConsulta = [];
+  creaciones = [];
+  fallosLink = [];
   falso = crearProveedorPagosFalso();
   proveedor = {
     ...falso,
@@ -280,11 +294,17 @@ beforeEach(async () => {
       refrescos.push(i.refreshToken);
       return falso.refrescarToken(i);
     },
+    async crearLinkDePago(i) {
+      creaciones.push(i);
+      const fallo = fallosLink.shift();
+      if (fallo) throw fallo;
+      return falso.crearLinkDePago(i);
+    },
   };
   sistema = crearSistemaPagos({
     conexion,
     nombreCola: `pagos-test-${randomUUID()}`,
-    ...deps(),
+    ...depsLink(),
     reintentos: { intentos: 3, esperaMs: 20 },
     // The tests drive the refund job by hand, so it must not race with an automatic one.
     dispararReembolsos: false,
@@ -724,7 +744,7 @@ describe("reembolso inmediato", () => {
     const auto = crearSistemaPagos({
       conexion,
       nombreCola: `pagos-test-${randomUUID()}`,
-      ...deps(),
+      ...depsLink(),
       reintentos: { intentos: 3, esperaMs: 20 },
     });
     try {
@@ -756,5 +776,247 @@ describe("programación de jobs repetibles", () => {
     const nombres = schedulers.map(({ name }) => name).sort();
     expect(nombres).toEqual(["reembolsos", "reintentar-reembolsos", "vencer-pendientes"]);
     expect(schedulers.find(({ name }) => name === "vencer-pendientes")?.every).toBe(60_000);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T6: link de pago de la seña, de punta a punta (S1, S5)
+// ---------------------------------------------------------------------------
+
+describe("crear-link-sena (S1, S5)", () => {
+  async function esperarLink(turnoId: string, ms = 10_000) {
+    const limite = Date.now() + ms;
+    while (Date.now() < limite) {
+      const [p] = await pagoDeTurno(turnoId);
+      if (p?.link_pago || p?.link_error) return p;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error("el link no se creó a tiempo");
+  }
+  const encolar = (t: Tenant, pagoId: string) =>
+    encolarCrearLinkSena(sistema.queue, { negocioId: t.negocioId, pagoId });
+
+  it("reservarConSena → job → el pago tiene preferencia y link → pago simulado por webhook → turno reservado", async () => {
+    const t = await crearTenant();
+    const { turno, pago } = await reservar(t);
+    expect(
+      await obtenerLinkSena(appDb, { usuarioId: t.staff, negocioId: t.negocioId }, turno.id),
+    ).toEqual({
+      estado: "pendiente",
+      link: null,
+      linkError: null,
+    });
+
+    await encolar(t, pago.id);
+    const conLink = await esperarLink(turno.id);
+
+    expect(falso.links).toHaveLength(1);
+    expect(conLink).toMatchObject({
+      preferencia_id: falso.links[0]?.preferenciaId,
+      link_error: null,
+      estado: "pendiente",
+    });
+    expect(String(conLink.link_pago)).toMatch(/^https:\/\//);
+    // Lo que se le pidió a MP: la referencia compartida, el plazo del turno, la URL de notificación,
+    // el monto de la seña y el token descifrado del negocio.
+    expect(creaciones).toHaveLength(1);
+    expect(creaciones[0]).toMatchObject({
+      externalReference: referenciaExterna(t.negocioId, turno.id),
+      notificationUrl: NOTIFICATION_URL,
+      monto: 3000,
+      turnoId: turno.id,
+      negocioNombre: "Negocio",
+      servicio: "Corte",
+      accessToken: "falso-access-semilla",
+      idempotencyKey: expect.stringContaining(pago.id),
+    });
+    expect(creaciones[0]?.venceAt.getTime()).toBe(min(AHORA, 30).getTime());
+    expect(textoLogs()).not.toContain("falso-access-semilla");
+    expect(textoLogs()).not.toContain(CLIENTE.telefono);
+
+    // El miembro ve el link y el mensaje de S5.
+    const visto = await obtenerLinkSena(
+      appDb,
+      { usuarioId: t.staff, negocioId: t.negocioId },
+      turno.id,
+    );
+    expect(visto).toMatchObject({ estado: "pendiente", link: conLink.link_pago, linkError: null });
+    expect(mensajeLinkSena({ monto: 3000, link: String(visto?.link) })).toBe(
+      `Para confirmarlo, aboná la seña de $3.000 acá: ${conLink.link_pago}`,
+    );
+
+    // El cliente paga ese link y MP avisa por webhook.
+    const paymentId = falso.simularPago(String(conLink.preferencia_id), {
+      fechaAprobacion: min(AHORA, 5),
+    });
+    reloj = min(AHORA, 6);
+    const { res, eventoId } = await entregar(paymentId, t.mpUserId);
+    expect(res.status).toBe(200);
+    expect(await esperarProcesado(eventoId)).toBe("confirmado");
+    expect(await turnoDe(turno.id)).toMatchObject({ estado: "reservado", vence_at: null });
+    expect((await pagoDeTurno(turno.id))[0]).toMatchObject({
+      estado: "aprobado",
+      mp_payment_id: paymentId,
+    });
+  });
+
+  it("sin Mercado Pago conectado: el pago queda marcado, no se llama a MP y el turno vence normal", async () => {
+    const t = await crearTenant();
+    await q("delete from mp_cuenta where negocio_id = $1", [t.negocioId]);
+    const { turno, pago } = await reservar(t);
+
+    await encolar(t, pago.id);
+    const marcado = await esperarLink(turno.id);
+
+    expect(marcado).toMatchObject({
+      link_pago: null,
+      preferencia_id: null,
+      link_error: "mp_no_conectado",
+    });
+    expect(creaciones).toEqual([]);
+    expect(
+      await obtenerLinkSena(appDb, { usuarioId: t.staff, negocioId: t.negocioId }, turno.id),
+    ).toEqual({
+      estado: "pendiente",
+      link: null,
+      linkError: "mp_no_conectado",
+    });
+    expect(await turnoDe(turno.id)).toMatchObject({ estado: "pendiente_sena" });
+    reloj = min(AHORA, 31);
+    expect((await ejecutarVencer(deps())).vencidos).toBe(1);
+    expect(await turnoDe(turno.id)).toMatchObject({ estado: "cancelado" });
+  });
+
+  it("job duplicado (misma cola, o dos ejecuciones a la vez): una sola preferencia", async () => {
+    const t = await crearTenant();
+    const { turno, pago } = await reservar(t);
+
+    await Promise.all([encolar(t, pago.id), encolar(t, pago.id), encolar(t, pago.id)]);
+    await esperarLink(turno.id);
+    // Dos ejecuciones simultáneas por fuera de la cola (p. ej. un reintento de BullMQ que se pisa).
+    const job = {
+      data: { negocioId: t.negocioId, pagoId: pago.id },
+      attemptsMade: 0,
+      opts: { attempts: 3 },
+    };
+    await Promise.all([
+      ejecutarCrearLinkSena(depsLink(), job),
+      ejecutarCrearLinkSena(depsLink(), job),
+    ]);
+
+    expect(falso.links).toHaveLength(1);
+    const [p] = await pagoDeTurno(turno.id);
+    expect(p?.preferencia_id).toBe(falso.links[0]?.preferenciaId);
+    // Una vez guardado el link, repetir el job no vuelve a llamar a MP.
+    const antes = creaciones.length;
+    await ejecutarCrearLinkSena(depsLink(), job);
+    expect(creaciones).toHaveLength(antes);
+  });
+
+  it("dos ejecuciones simultáneas desde cero terminan con una sola preferencia y el mismo link", async () => {
+    const t = await crearTenant();
+    const { turno, pago } = await reservar(t);
+    const job = {
+      data: { negocioId: t.negocioId, pagoId: pago.id },
+      attemptsMade: 0,
+      opts: { attempts: 3 },
+    };
+
+    await Promise.all([
+      ejecutarCrearLinkSena(depsLink(), job),
+      ejecutarCrearLinkSena(depsLink(), job),
+    ]);
+
+    expect(falso.links).toHaveLength(1);
+    expect(new Set(creaciones.map((c) => c.idempotencyKey)).size).toBe(1);
+    expect((await pagoDeTurno(turno.id))[0]).toMatchObject({
+      preferencia_id: falso.links[0]?.preferenciaId,
+    });
+  });
+
+  it("un pago que ya no está pendiente (el turno venció) no recibe link ni llama a MP", async () => {
+    const t = await crearTenant();
+    const { turno, pago } = await reservar(t);
+    reloj = min(AHORA, 31);
+    await ejecutarVencer(deps());
+
+    const r = await ejecutarCrearLinkSena(depsLink(), {
+      data: { negocioId: t.negocioId, pagoId: pago.id },
+      attemptsMade: 0,
+      opts: { attempts: 3 },
+    });
+
+    expect(r).toBe("no_pendiente");
+    expect(creaciones).toEqual([]);
+    expect((await pagoDeTurno(turno.id))[0]).toMatchObject({ link_pago: null, link_error: null });
+  });
+
+  it("error transitorio de MP: se reintenta sin marcar nada; en el último intento queda el código", async () => {
+    const t = await crearTenant();
+    const { turno, pago } = await reservar(t);
+    const datos = { negocioId: t.negocioId, pagoId: pago.id };
+    fallosLink.push(new ErrorPagos("red", "Sin conexión"), new ErrorPagos("red", "Sin conexión"));
+
+    await expect(
+      ejecutarCrearLinkSena(depsLink(), { data: datos, attemptsMade: 0, opts: { attempts: 3 } }),
+    ).rejects.toThrow("mp_red");
+    expect((await pagoDeTurno(turno.id))[0]).toMatchObject({ link_pago: null, link_error: null });
+
+    await expect(
+      ejecutarCrearLinkSena(depsLink(), { data: datos, attemptsMade: 2, opts: { attempts: 3 } }),
+    ).rejects.toThrow("mp_red");
+    expect((await pagoDeTurno(turno.id))[0]).toMatchObject({
+      link_pago: null,
+      link_error: "mp_red",
+    });
+
+    // MP vuelve: el mismo job (otra pasada) crea el link y limpia el error.
+    await ejecutarCrearLinkSena(depsLink(), {
+      data: datos,
+      attemptsMade: 0,
+      opts: { attempts: 3 },
+    });
+    expect((await pagoDeTurno(turno.id))[0]).toMatchObject({ link_error: null });
+    expect((await pagoDeTurno(turno.id))[0]?.link_pago).toMatch(/^https:/);
+  });
+
+  it("error permanente de MP (token inválido): no reintenta y deja el código en el pago", async () => {
+    const t = await crearTenant();
+    const { turno, pago } = await reservar(t);
+    fallosLink.push(new ErrorPagos("token_invalido", "Token inválido", 401));
+
+    await expect(
+      ejecutarCrearLinkSena(depsLink(), {
+        data: { negocioId: t.negocioId, pagoId: pago.id },
+        attemptsMade: 0,
+        opts: { attempts: 3 },
+      }),
+    ).rejects.toMatchObject({ name: "UnrecoverableError" });
+    expect((await pagoDeTurno(turno.id))[0]).toMatchObject({
+      link_pago: null,
+      link_error: "mp_token_invalido",
+    });
+  });
+
+  it("payload inválido o de otro negocio: no hace nada", async () => {
+    const t = await crearTenant();
+    const otro = await crearTenant();
+    const { turno, pago } = await reservar(t);
+    await expect(
+      ejecutarCrearLinkSena(depsLink(), {
+        data: { negocioId: "x", pagoId: pago.id },
+        attemptsMade: 0,
+        opts: { attempts: 3 },
+      }),
+    ).rejects.toMatchObject({ name: "UnrecoverableError" });
+    await expect(
+      ejecutarCrearLinkSena(depsLink(), {
+        data: { negocioId: otro.negocioId, pagoId: pago.id },
+        attemptsMade: 0,
+        opts: { attempts: 3 },
+      }),
+    ).rejects.toMatchObject({ name: "UnrecoverableError" });
+    expect(creaciones).toEqual([]);
+    expect((await pagoDeTurno(turno.id))[0]).toMatchObject({ link_pago: null });
   });
 });

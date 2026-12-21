@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { codigoErrorProveedor, etiquetaEstadoPago, mascararMpUserId, mensajeMp } from "./mensajes";
+import {
+  codigoErrorProveedor,
+  etiquetaEstadoPago,
+  etiquetaLinkPago,
+  mascararMpUserId,
+  mensajeMp,
+} from "./mensajes";
 
 describe("mensajes de Mercado Pago", () => {
   it("cada código conocido tiene mensaje en español y los desconocidos se ignoran", () => {
@@ -32,6 +38,26 @@ describe("mensajes de Mercado Pago", () => {
     expect(etiquetaEstadoPago("reembolso_pendiente")).toBe("Reembolso pendiente");
     expect(etiquetaEstadoPago("reembolsado")).toBe("Reembolsado");
     expect(etiquetaEstadoPago("otro")).toBe("Estado desconocido");
+  });
+
+  it("qué decir del link de pago de una seña (S1, S5)", () => {
+    expect(
+      etiquetaLinkPago({ estado: "pendiente", link: "https://mp.example/x", linkError: null }),
+    ).toBe("Link de pago");
+    expect(etiquetaLinkPago({ estado: "pendiente", link: null, linkError: null })).toBe(
+      "Creando el link de pago…",
+    );
+    expect(
+      etiquetaLinkPago({ estado: "pendiente", link: null, linkError: "mp_no_conectado" }),
+    ).toBe("Mercado Pago no conectado");
+    expect(etiquetaLinkPago({ estado: "pendiente", link: null, linkError: "mp_red" })).toBe(
+      "No pudimos crear el link de pago",
+    );
+    // Un pago que ya no espera la seña no muestra link.
+    expect(
+      etiquetaLinkPago({ estado: "aprobado", link: "https://mp.example/x", linkError: null }),
+    ).toBe("");
+    expect(etiquetaLinkPago({ estado: "rechazado", link: null, linkError: null })).toBe("");
   });
 
   it("enmascara el id de MP dejando solo los últimos 4", () => {

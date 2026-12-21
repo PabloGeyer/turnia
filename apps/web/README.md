@@ -140,6 +140,13 @@ proveedor). Sin `GROQ_API_KEY` el banner dice "Modo de prueba: la transcripción
 - **Desconectar** (`desconectarMpAction`): dueño solamente; **borra la fila** de `mp_cuenta` (los tokens dejan de existir en
   Turnia). No hay (en `@turnia/pagos`) una llamada para revocar el acceso en Mercado Pago: el mensaje le indica al dueño
   hacerlo desde su cuenta de MP.
+- **Link de pago de la seña (Fase 4 · T6, S1, S5).** Quien reserva con seña usa `reservarConSenaYEncolar`
+  (`src/server/pagos/reservar-con-sena.ts`): llama a `reservarConSena` y, si hay pago, encola `crear-link-sena` en la cola
+  `pagos` (nombre, payload y opciones de `@turnia/core`; el productor con BullMQ vive solo en `src/server/pagos/encolar-link.ts`,
+  que usa `REDIS_URL`). La reserva nunca depende de Redis: si la cola falla o tarda más de 3 s se registra
+  `pago.link_no_encolado` (solo el id del pago) y el turno sigue su vencimiento normal. El worker crea el link (la web no lee
+  tokens). `/panel/pagos` muestra por cada seña pendiente el enlace "Link de pago", "Creando el link de pago…" o el motivo
+  ("Mercado Pago no conectado"). `obtenerLinkSena` (de `@turnia/db`) devuelve `{ estado, link, linkError }` a cualquier miembro.
 - **Staff.** `mp_cuenta` no tiene política para el staff (RLS), así que no puede saber si está conectada: ve "Solo el dueño
   puede conectar Mercado Pago" y los pagos. Mostrarle "conectado / no conectado" requiere una función `SECURITY DEFINER` en
   `packages/db` (pendiente).

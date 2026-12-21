@@ -4,6 +4,7 @@ import { crearProveedorPagosDesdeEnv } from "@turnia/pagos";
 import {
   getHealthHost,
   getHealthPort,
+  getNotificationUrl,
   getPagosTokensKey,
   getRedisUrl,
   getWebhookMaxBytes,
@@ -59,6 +60,7 @@ const pagos = (() => {
     db,
     proveedor,
     clave: clavePagos,
+    notificationUrl: getNotificationUrl(),
     ahora: () => new Date(),
     log: logPagos,
   });

@@ -24,7 +24,18 @@ export {
   verificarFirmaMP,
 } from "./firma-mp.js";
 export { claveIdempotencia } from "./idempotencia.js";
+export {
+  COLA_PAGOS,
+  type ColaMinima,
+  encolarCrearLinkSena,
+  JOB_CREAR_LINK_SENA,
+  mensajeLinkSena,
+  type OpcionesJobLinkSena,
+  opcionesJobLinkSena,
+  PayloadCrearLinkSena,
+} from "./link-sena.js";
 export { type DecisionReembolso, decidirReembolso, type MotivoReembolso } from "./reembolso.js";
+export { parsearReferencia, referenciaExterna } from "./referencia.js";
 export {
   estaVencido,
   PLAZO_SENA_MIN_MAXIMO,

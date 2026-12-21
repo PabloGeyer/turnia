@@ -65,6 +65,8 @@ export interface PagoDelPanel {
   monto: number;
   creadoAt: Date;
   turnoInicio: Date;
+  linkPago: string | null;
+  linkError: string | null;
 }
 
 /** Últimos 20 pagos del negocio activo (los miembros, incluido el staff, pueden leerlos). */
@@ -77,6 +79,8 @@ export async function listarPagos(db: Db, ctx: TenantContext): Promise<PagoDelPa
         monto: schema.pago.monto,
         creadoAt: schema.pago.creadoAt,
         turnoInicio: schema.turno.inicio,
+        linkPago: schema.pago.linkPago,
+        linkError: schema.pago.linkError,
       })
       .from(schema.pago)
       .innerJoin(schema.turno, eq(schema.turno.id, schema.pago.turnoId))

@@ -59,3 +59,20 @@ export function etiquetaEstadoPago(estado: string): string {
 export function mascararMpUserId(id: string): string {
   return id.length <= 4 ? "••••" : `••••${id.slice(-4)}`;
 }
+
+/**
+ * Qué mostrar del link de pago de una seña: el texto del enlace cuando existe, el motivo cuando no
+ * se pudo crear (`mp_no_conectado` → "Mercado Pago no conectado": el turno vence solo, S6), o ""
+ * si el pago ya no espera la seña.
+ */
+export function etiquetaLinkPago(p: {
+  estado: string;
+  link: string | null;
+  linkError: string | null;
+}): string {
+  if (p.estado !== "pendiente") return "";
+  if (p.link) return "Link de pago";
+  if (p.linkError === "mp_no_conectado") return "Mercado Pago no conectado";
+  if (p.linkError) return "No pudimos crear el link de pago";
+  return "Creando el link de pago…";
+}

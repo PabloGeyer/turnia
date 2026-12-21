@@ -386,6 +386,26 @@ El formato del texto cifrado de los tokens no se valida.
 
 Tests: `src/pagos.integration.test.ts`.
 
+### Link de pago de la seña (Fase 4 · T6)
+
+`pago.link_pago` (URL https de Mercado Pago, ≤ 2048, sin credenciales ni espacios: CHECK `pago_link_check`) y
+`pago.link_error` (código corto ≤ 100: `mp_no_conectado`, `mp_red`…). El link exige `preferencia_id` y excluye a
+`link_error` (`pago_link_consistente_check`). **Solo lo escribe el worker** (es quien lee los tokens de `mp_cuenta`):
+`turnia_app` no tiene `GRANT` sobre esas columnas (`42501`: que el staff no pueda poner un link ajeno que el cliente
+terminaría pagando) y `turnia_worker` recibe `UPDATE (preferencia_id, link_pago, link_error)`. El trigger `pago_validar`
+fija el link una vez y solo mientras el pago está `pendiente`. Para armar el título de la preferencia el worker lee
+`negocio(id, nombre)` y `servicio(id, nombre)` (grant por columna + política `TO turnia_worker`).
+
+| Función | Rol | Qué hace |
+|---|---|---|
+| `leerPagoParaLink(db, pagoId)` | worker | Monto, estado, plazo del turno (`venceAt`), preferencia/link y nombres de negocio y servicio; sin datos del cliente. |
+| `registrarLinkDePago(db, { pagoId, preferenciaId, link, ahora })` | worker | Guarda preferencia + link de un pago `pendiente` (bajo el lock del turno). Repetir lo mismo no cambia nada; otra preferencia → `preferencia_ya_registrada`; pago ya no pendiente → `pago_no_pendiente`; link inválido → `datos_invalidos`. Limpia `link_error`. |
+| `marcarLinkNoDisponible(db, { pagoId, codigo, ahora })` | worker | Deja el código (sanitizado) en un pago pendiente sin link; el turno sigue su vencimiento normal. |
+| `obtenerLinkSena(db, ctx, turnoId)` | app | `{ estado, link, linkError }` del pago vigente del turno para cualquier miembro del negocio activo; `null` si no hay pago (o es de otro negocio). |
+
+`registrarPreferencia` (app) sigue existiendo y no escribe el link: el único camino que guarda `link_pago` es
+`registrarLinkDePago`.
+
 ## Configuración (Fase 3 · T2)
 
 `src/config.ts` (exportado desde `@turnia/db`) lee y aplica la configuración completa del negocio con la

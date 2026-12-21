@@ -1,5 +1,7 @@
+import { COLA_PAGOS, JOB_CREAR_LINK_SENA } from "@turnia/core";
 import { type Job, Queue, UnrecoverableError, Worker } from "bullmq";
 import type { Redis } from "ioredis";
+import { type DepsLink, ejecutarCrearLinkSena } from "./crear-link.js";
 import { ejecutarProcesarPago, JOB_PROCESAR_PAGO } from "./procesar-pago.js";
 import {
   ejecutarReembolsos,
@@ -11,9 +13,12 @@ import type { DepsPagos } from "./tokens.js";
 import { ejecutarVencer, JOB_VENCER_PENDIENTES } from "./vencer.js";
 import type { EventoPago } from "./webhook.js";
 
-export const QUEUE_PAGOS = "pagos";
+/** Same queue as the producers in the web app (`COLA_PAGOS` in `@turnia/core`). */
+export const QUEUE_PAGOS = COLA_PAGOS;
 
 export interface OpcionesSistemaPagos extends DepsPagos {
+  /** `notification_url` of the payment links (`MP_NOTIFICATION_URL`). */
+  notificationUrl: string;
   /** Connection with `maxRetriesPerRequest: null` (see `crearConexionRedis`). */
   conexion: Redis;
   nombreCola?: string;
@@ -45,12 +50,13 @@ export function crearSistemaPagos(o: OpcionesSistemaPagos): SistemaPagos {
     reintentarMs: 60_000,
   };
   const dispararReembolsos = o.dispararReembolsos ?? true;
-  const deps: DepsPagos = {
+  const deps: DepsLink = {
     db: o.db,
     proveedor: o.proveedor,
     clave: o.clave,
     ahora: o.ahora,
     log: o.log,
+    notificationUrl: o.notificationUrl,
   };
   const queue = new Queue(nombre, { connection: o.conexion });
 
@@ -67,6 +73,8 @@ export function crearSistemaPagos(o: OpcionesSistemaPagos): SistemaPagos {
         }
         return { resultado: r.resultado };
       }
+      case JOB_CREAR_LINK_SENA:
+        return { resultado: await ejecutarCrearLinkSena(deps, job) };
       case JOB_VENCER_PENDIENTES:
         return ejecutarVencer(deps);
       case JOB_REEMBOLSOS:

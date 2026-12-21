@@ -427,6 +427,10 @@ export const pago = pgTable(
     turnoId: uuid("turno_id").notNull(),
     proveedor: text("proveedor").notNull().default("mercadopago"),
     preferenciaId: text("preferencia_id"),
+    // URL de pago de Mercado Pago (https). La escribe SOLO el worker (único con acceso a los
+    // tokens) una vez; `linkError` es un código corto cuando no se pudo crear (p. ej. mp_no_conectado).
+    linkPago: text("link_pago"),
+    linkError: text("link_error"),
     mpPaymentId: text("mp_payment_id"),
     // Pesos enteros: el snapshot de `turno.sena_monto`.
     monto: integer("monto").notNull(),
@@ -481,6 +485,15 @@ export const pago = pgTable(
     ),
     check("pago_reembolso_intentos_check", sql`${table.reembolsoIntentos} >= 0`),
     check("pago_ultimo_error_check", sql`length(${table.ultimoError}) <= 100`),
+    check(
+      "pago_link_check",
+      sql`${table.linkPago} IS NULL OR (${table.linkPago} ~ '^https://[^/@[:space:]]+(/[^[:space:]]*)?$' AND length(${table.linkPago}) <= 2048)`,
+    ),
+    check(
+      "pago_link_consistente_check",
+      sql`${table.linkPago} IS NULL OR (${table.preferenciaId} IS NOT NULL AND ${table.linkError} IS NULL)`,
+    ),
+    check("pago_link_error_check", sql`length(${table.linkError}) <= 100`),
   ],
 );
 

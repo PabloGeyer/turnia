@@ -16,6 +16,7 @@
     "@turnia/db": "workspace:*",
     "@turnia/pagos": "workspace:*",
     "better-auth": "catalog:",
+    "bullmq": "catalog:",
     "ioredis": "catalog:",
     "next": "catalog:",
     "pg": "catalog:",

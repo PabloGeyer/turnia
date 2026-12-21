@@ -1,13 +1,9 @@
+import { parsearReferencia } from "@turnia/core";
 import { cerrarWebhookEvento, confirmarPago } from "@turnia/db";
 import { type Job, UnrecoverableError } from "bullmq";
 import { z } from "zod";
 import { clasificar, FalloPermanente } from "./errores.js";
-import {
-  type DepsPagos,
-  negocioDeMpUser,
-  obtenerAccessToken,
-  parsearReferencia,
-} from "./tokens.js";
+import { type DepsPagos, negocioDeMpUser, obtenerAccessToken } from "./tokens.js";
 import type { EventoPago } from "./webhook.js";
 
 export const JOB_PROCESAR_PAGO = "procesar-pago";
