@@ -330,16 +330,34 @@ importers:
       '@turnia/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@turnia/db':
+        specifier: workspace:*
+        version: link:../../packages/db
+      '@turnia/pagos':
+        specifier: workspace:*
+        version: link:../../packages/pagos
       bullmq:
         specifier: 'catalog:'
         version: 6.7.14(ioredis@6.1.1)(pg@8.23.1)
+      drizzle-orm:
+        specifier: 'catalog:'
+        version: 0.45.4(@types/pg@8.23.1)(kysely@0.29.9)(pg@8.23.1)
       ioredis:
         specifier: 'catalog:'
         version: 6.1.1
+      pg:
+        specifier: 'catalog:'
+        version: 8.23.1
+      zod:
+        specifier: 'catalog:'
+        version: 4.6.7
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.12
+      '@types/pg':
+        specifier: 'catalog:'
+        version: 8.23.1
       tsx:
         specifier: 'catalog:'
         version: 4.23.15

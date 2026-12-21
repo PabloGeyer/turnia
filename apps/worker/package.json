@@ -12,11 +12,17 @@
   },
   "dependencies": {
     "@turnia/core": "workspace:*",
+    "@turnia/db": "workspace:*",
+    "@turnia/pagos": "workspace:*",
     "bullmq": "catalog:",
-    "ioredis": "catalog:"
+    "drizzle-orm": "catalog:",
+    "ioredis": "catalog:",
+    "pg": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",
+    "@types/pg": "catalog:",
     "tsx": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"

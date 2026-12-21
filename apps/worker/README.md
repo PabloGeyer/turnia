@@ -1,8 +1,8 @@
 # @turnia/worker
 
 Proceso BullMQ de Turnia. Se conecta a Redis, ejecuta los workers de las colas
-(hoy solo la cola de ejemplo `ejemplo`, que devuelve `{ recibido: mensaje }`) y
-expone un healthcheck HTTP.
+la cola de ejemplo `ejemplo` (devuelve `{ recibido: mensaje }`) y la cola `pagos`
+(Mercado Pago, ver abajo), y expone un healthcheck HTTP y el webhook de Mercado Pago.
 
 ## Variables de entorno
 
@@ -11,11 +11,49 @@ expone un healthcheck HTTP.
 | `REDIS_URL` | URL de Redis. Obligatoria en producción. | `redis://localhost:6379` (fuera de producción) |
 | `WORKER_HEALTH_PORT` | Puerto del healthcheck (entero 1-65535). | `3001` |
 | `WORKER_HEALTH_HOST` | Interfaz donde escucha el healthcheck. `0.0.0.0` sirve para contenedores; usa `127.0.0.1` para exponerlo solo en local. | `0.0.0.0` |
+| `WORKER_DATABASE_URL` | Postgres con un login que tenga `GRANT turnia_worker` (mínimo privilegio, ver `packages/db/README.md` "Pagos"). Obligatoria en producción. Fuera de producción cae a `DATABASE_URL` (superusuario local: **no** limita permisos; solo desarrollo). | — |
+| `PAGOS_TOKENS_KEY` | Clave AES-256 (32 bytes en base64, `openssl rand -base64 32`) con la que se descifran los tokens de `mp_cuenta`. La misma que usa `apps/web`. Obligatoria en producción; en desarrollo, si falta, los pagos quedan **desactivados** con un aviso. | — |
+| `MP_WEBHOOK_SECRET` | Secreto del webhook de Mercado Pago (verifica `x-signature`). Obligatoria en producción; sin ella el endpoint responde `503` (falla cerrado). | — |
+| `MP_CLIENT_ID` / `MP_CLIENT_SECRET` | Credenciales de la app de MP. Si faltan **ambas**, se usa el proveedor simulado y se avisa en el arranque (nunca simula ser real). | — |
+| `WEBHOOK_MAX_BYTES` | Tope del cuerpo del webhook. | `65536` |
 
 ## Healthcheck
 
 `GET /health` → `200 {"status":"ok","redis":"ok"}` si Redis responde a PING;
 `503 {"status":"error","redis":"down"}` si no. Si Redis no contesta en 2 s (o está caído), responde `503` sin esperar: el ping usa una conexión dedicada que falla rápido y no acumula comandos. Cualquier otra ruta → `404`.
+
+## Pagos (Fase 4 · T5)
+
+Cola BullMQ `pagos` (mismo proceso, mismo servidor HTTP que `/health`).
+
+**`POST /webhooks/mercadopago`** (público, sin autenticación de sesión; lo protege la firma). Orden: cuerpo crudo con tope
+(64 KB → `413`) → JSON y forma con Zod (`type`/`topic`, `data.id`; `400`) → `x-signature` + `x-request-id` con
+`verificarFirmaMP` y `MP_WEBHOOK_SECRET` (`401 {"status":"unauthorized"}` sin detalles; `ts` fuera de 5 min = replay) →
+`registrarWebhookEvento` (clave = hash de `claveIdempotencia("mercadopago","payment","<data.id>/<x-request-id>")`) →
+encola el job con `jobId` = esa clave (las entregas repetidas se colapsan) → `200`. Si registrar o encolar falla responde
+`500` para que MP reintente; una entrega ya procesada responde `200` sin encolar. Tipos que no son `payment`: `200`
+sin efecto. Del cuerpo solo se usan los ids (`data.id` y `user_id`, este último únicamente para elegir con qué cuenta
+consultar): el pago **siempre** se consulta a MP.
+
+**Jobs** (un único Worker, despacha por nombre):
+
+| Job | Cuándo | Qué hace |
+|---|---|---|
+| `procesar-pago` | por webhook | Busca el negocio por `user_id` → `mp_cuenta`, descifra el token (lo renueva con el proveedor si vence en < 5 min y guarda el cifrado nuevo, bajo lock de fila), `consultarPago` y, si está `aprobado`, `confirmarPago` con el monto y la fecha de aprobación que informa MP. El turno sale de `external_reference` = `referenciaExterna(negocioId, turnoId)` = `"<negocioId>:<turnoId>"` (**el link de pago debe crearse con esa referencia**; si el negocio no coincide con la cuenta, falla permanente). Cierra el `webhook_evento` con el resultado (`confirmado`, `tardio`, `ya_procesado`, `pago_distinto`, `monto_invalido`, `no_aprobado`, o el código del fallo). |
+| `vencer-pendientes` | cada 60 s | `vencerPendientes` en lotes de 100 hasta vaciar: cancela las señas vencidas y libera el horario (S6). |
+| `reembolsos` | cada 30 s y apenas hay un reembolso debido (pago tardío/duplicado/monto distinto) | Para cada pago `reembolso_pendiente`, `proveedor.reembolsar` con clave de idempotencia estable por pago y `registrarReembolso` (S7, S8: cancelaciones del negocio llegan acá). |
+| `reintentar-reembolsos` | cada 60 s | `reintentarReembolsosFallidos`: reintenta hasta 5 intentos; al agotarse registra la alerta `pago.reembolso_agotado` (solo `pagoId`, `negocioId`, `intentos`) una vez por proceso y no reintenta más. |
+
+**Reintentos de `procesar-pago`**: 6 intentos con backoff exponencial (2 s base) solo para errores transitorios (`red`,
+`rate_limit`, pago aún no visible en MP, errores de base). Los permanentes (token inválido, referencia que no
+corresponde, cuenta desconocida, monto inválido…) cierran el evento con su código y no reintentan. Agotados los intentos
+se cierra con `reintentos_agotados` y se loguea `pago.webhook_agotado`.
+
+**Logs**: una línea JSON por evento (`{"evento":"pago.…", …}`) con ids y códigos cortos; nunca tokens, nombres ni teléfonos.
+**Modo simulado**: sin `MP_CLIENT_ID`/`MP_CLIENT_SECRET` el proveedor es el falso (`crearProveedorPagosFalso`), con aviso
+al iniciar. **Concurrencia**: confirmar, vencer y reembolsar comparten el orden de locks de `@turnia/db`; el pago se
+confirma con la fecha de aprobación de MP, así un pago a tiempo procesado tarde (cola atrasada) no se pierde: si el turno
+ya se liberó, queda en reembolso.
 
 ## Ejecutar en local
 
@@ -29,7 +67,7 @@ Se detiene con SIGTERM/SIGINT (cierra worker, servidor de health y Redis, salida
 
 ## Tests
 
-Requieren Redis (`docker compose up -d redis`).
+Requieren Redis y Postgres (`docker compose up -d redis postgres`); los de pagos crean su propia base y roles de prueba.
 
 ```bash
 pnpm --filter @turnia/worker test

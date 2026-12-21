@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { getHealthHost, getHealthPort, getRedisUrl } from "./config.js";
+import {
+  getHealthHost,
+  getHealthPort,
+  getPagosTokensKey,
+  getRedisUrl,
+  getWebhookMaxBytes,
+  getWebhookSecret,
+  getWorkerDatabaseUrl,
+} from "./config.js";
 
 describe("getRedisUrl", () => {
   it("usa REDIS_URL cuando está definida", () => {
@@ -39,5 +47,48 @@ describe("getHealthHost", () => {
   it("usa 0.0.0.0 por defecto y respeta WORKER_HEALTH_HOST", () => {
     expect(getHealthHost({})).toBe("0.0.0.0");
     expect(getHealthHost({ WORKER_HEALTH_HOST: "127.0.0.1" })).toBe("127.0.0.1");
+  });
+});
+
+describe("configuración de pagos (Fase 4)", () => {
+  it("WORKER_DATABASE_URL tiene prioridad", () => {
+    expect(
+      getWorkerDatabaseUrl({ WORKER_DATABASE_URL: "postgres://w", DATABASE_URL: "postgres://d" }),
+    ).toBe("postgres://w");
+  });
+
+  it("fuera de producción cae a DATABASE_URL", () => {
+    expect(getWorkerDatabaseUrl({ DATABASE_URL: "postgres://d" })).toBe("postgres://d");
+  });
+
+  it("en producción exige WORKER_DATABASE_URL y no cae a DATABASE_URL", () => {
+    expect(() =>
+      getWorkerDatabaseUrl({ NODE_ENV: "production", DATABASE_URL: "postgres://d" }),
+    ).toThrow("WORKER_DATABASE_URL must be set in production");
+  });
+
+  it("MP_WEBHOOK_SECRET: obligatorio en producción, opcional (undefined) fuera", () => {
+    expect(getWebhookSecret({ MP_WEBHOOK_SECRET: "s" })).toBe("s");
+    expect(getWebhookSecret({})).toBeUndefined();
+    expect(getWebhookSecret({ MP_WEBHOOK_SECRET: "  " })).toBeUndefined();
+    expect(() => getWebhookSecret({ NODE_ENV: "production" })).toThrow(
+      "MP_WEBHOOK_SECRET must be set in production",
+    );
+  });
+
+  it("PAGOS_TOKENS_KEY: clave de 32 bytes en base64; en producción es obligatoria", () => {
+    const k = Buffer.alloc(32, 7).toString("base64");
+    expect(getPagosTokensKey({ PAGOS_TOKENS_KEY: k })?.length).toBe(32);
+    expect(getPagosTokensKey({})).toBeUndefined();
+    expect(() => getPagosTokensKey({ PAGOS_TOKENS_KEY: "corta" })).toThrow();
+    expect(() => getPagosTokensKey({ NODE_ENV: "production" })).toThrow(
+      "PAGOS_TOKENS_KEY must be set in production",
+    );
+  });
+
+  it("tope del cuerpo del webhook: 64 KB por defecto, configurable y validado", () => {
+    expect(getWebhookMaxBytes({})).toBe(65536);
+    expect(getWebhookMaxBytes({ WEBHOOK_MAX_BYTES: "1024" })).toBe(1024);
+    expect(() => getWebhookMaxBytes({ WEBHOOK_MAX_BYTES: "0" })).toThrow();
   });
 });
