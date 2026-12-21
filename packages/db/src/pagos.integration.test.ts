@@ -13,7 +13,7 @@ import {
   confirmarPago,
   listarReembolsosPendientes,
   PagoError,
-  registrarPreferencia,
+  registrarLinkDePago,
   registrarReembolso,
   registrarWebhookEvento,
   reintentarReembolsosFallidos,
@@ -538,25 +538,37 @@ describe("confirmarPago (S1, S6)", () => {
     expect(e).toBeInstanceOf(HorarioOcupadoError);
   });
 
-  it("también se puede confirmar por preferenciaId (registrada con registrarPreferencia)", async () => {
+  it("también se puede confirmar por preferenciaId (registrada por el worker con registrarLinkDePago)", async () => {
     const t = await crearTenant();
     const { turno, pago } = await conSena(t);
     const pagoId = (pago as { id: string }).id;
     const pref = `pref-${randomUUID().slice(0, 8)}`;
-    const conPref = await registrarPreferencia(appDb, asStaff(t), {
+    const conPref = await registrarLinkDePago(workerDb, {
       pagoId,
       preferenciaId: pref,
+      link: "https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id=x",
       ahora: min(AHORA, 1),
     });
     expect(conPref.preferenciaId).toBe(pref);
     // Repetir la misma preferencia es un no-op; otra distinta se rechaza.
     expect(
-      (await registrarPreferencia(appDb, asStaff(t), { pagoId, preferenciaId: pref, ahora: AHORA }))
-        .id,
+      (
+        await registrarLinkDePago(workerDb, {
+          pagoId,
+          preferenciaId: pref,
+          link: "https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id=x",
+          ahora: AHORA,
+        })
+      ).id,
     ).toBe(pagoId);
     expect(
       await codigoPago(
-        registrarPreferencia(appDb, asStaff(t), { pagoId, preferenciaId: "otra", ahora: AHORA }),
+        registrarLinkDePago(workerDb, {
+          pagoId,
+          preferenciaId: "otra",
+          link: "https://otro.example/pagar",
+          ahora: AHORA,
+        }),
       ),
     ).toBe("preferencia_ya_registrada");
     const r = await confirmarPago(workerDb, {
@@ -568,25 +580,6 @@ describe("confirmarPago (S1, S6)", () => {
     });
     expect(r.resultado).toBe("confirmado");
     expect(await turnoDe(turno.id)).toMatchObject({ estado: "reservado" });
-  });
-
-  it("registrarPreferencia sobre un pago de otro negocio o ya no pendiente falla sin cambios", async () => {
-    const a = await crearTenant();
-    const b = await crearTenant();
-    const { pago } = await conSena(a);
-    const pagoId = (pago as { id: string }).id;
-    expect(
-      await codigoPago(
-        registrarPreferencia(appDb, asStaff(b), { pagoId, preferenciaId: "x1", ahora: AHORA }),
-      ),
-    ).toBe("pago_no_encontrado");
-    await vencerPendientes(workerDb, { ahora: min(AHORA, 60), limite: 1000 });
-    expect(
-      await codigoPago(
-        registrarPreferencia(appDb, asStaff(a), { pagoId, preferenciaId: "x1", ahora: AHORA }),
-      ),
-    ).toBe("pago_no_pendiente");
-    expect((await pagoDe(pagoId)).preferencia_id).toBeNull();
   });
 
   it("después de vencer (turno todavía pendiente_sena): pago a reembolso_pendiente y el horario queda libre", async () => {
@@ -1322,6 +1315,47 @@ describe("registrarReembolso / listarReembolsosPendientes (S7)", () => {
     expect(await pagoDe(pagoId)).toEqual(fila);
   });
 
+  it("reembolso_rechazos cuenta solo los rechazos definitivos de MP (para rotar la clave de idempotencia) y nunca supera a los intentos", async () => {
+    const t = await crearTenant();
+    const pagoId = await conReembolsoPendiente(t);
+    const ahora = local(LUNES, "09:00");
+    const fallar = (definitivo: boolean | undefined) =>
+      registrarReembolso(workerDb, {
+        pagoId,
+        resultado: {
+          estado: "reembolso_fallido",
+          error: definitivo ? "mp_rechazado" : "mp_red",
+          ...(definitivo === undefined ? {} : { definitivo }),
+        },
+        ahora,
+      });
+    const reintentar = async () => {
+      await reintentarReembolsosFallidos(workerDb, { ahora, limite: 1000 });
+    };
+
+    expect((await fallar(false)).pago).toMatchObject({
+      reembolsoIntentos: 1,
+      reembolsoRechazos: 0,
+    });
+    await reintentar();
+    expect((await fallar(true)).pago).toMatchObject({ reembolsoIntentos: 2, reembolsoRechazos: 1 });
+    await reintentar();
+    expect((await fallar(undefined)).pago).toMatchObject({
+      reembolsoIntentos: 3,
+      reembolsoRechazos: 1,
+    });
+    expect(
+      await sqlstate(
+        adminDbPool.query("update pago set reembolso_rechazos = 99 where id = $1", [pagoId]),
+      ),
+    ).toBe("23514");
+    expect(
+      await sqlstate(
+        adminDbPool.query("update pago set reembolso_rechazos = 0 where id = $1", [pagoId]),
+      ),
+    ).toBe("23514");
+  });
+
   it("pendiente → fallido con error sanitizado; luego puede terminar reembolsado; reembolsado es final", async () => {
     const t = await crearTenant();
     const pagoId = await conReembolsoPendiente(t);
@@ -1408,6 +1442,7 @@ describe("webhook_evento: idempotencia de entregas (S3)", () => {
     ).toEqual({
       nuevo: true,
       procesado: false,
+      intento: 0,
     });
     // Un crash antes de cerrar: la repetición debe reprocesar.
     expect(
@@ -1415,6 +1450,7 @@ describe("webhook_evento: idempotencia de entregas (S3)", () => {
     ).toEqual({
       nuevo: false,
       procesado: false,
+      intento: 0,
     });
     await cerrarWebhookEvento(workerDb, {
       proveedor: "mercadopago",
@@ -1427,6 +1463,7 @@ describe("webhook_evento: idempotencia de entregas (S3)", () => {
     ).toEqual({
       nuevo: false,
       procesado: true,
+      intento: 0,
     });
     const filas = await q("select * from webhook_evento where evento_id = $1", [eventoId]);
     expect(filas).toHaveLength(1);
@@ -1699,8 +1736,12 @@ describe("pago: RLS y guards para turnia_app", () => {
     ) =>
       withTenant(appDb, ctx, (tx) =>
         tx.execute(
-          sql`insert into pago (negocio_id, turno_id, monto, estado)
-              values (${negocioId}, ${turnoId}, ${monto}, ${estado}::pago_estado)`,
+          // turnia_app solo puede insertar (negocio_id, turno_id, monto): nombrar `estado` ya es 42501.
+          estado === "pendiente"
+            ? sql`insert into pago (negocio_id, turno_id, monto)
+                  values (${negocioId}, ${turnoId}, ${monto})`
+            : sql`insert into pago (negocio_id, turno_id, monto, estado)
+                  values (${negocioId}, ${turnoId}, ${monto}, ${estado}::pago_estado)`,
         ),
       );
     // Ese turno ya tiene su pago (UNIQUE turno_id).
@@ -1710,8 +1751,18 @@ describe("pago: RLS y guards para turnia_app", () => {
     expect(await constraintOf(insertar(asStaff(a), otro.turno.id, a.negocioId, 2999))).toBe(
       "pago_monto_turno",
     );
+    // Un pago "aprobado" ni siquiera puede nombrarse al insertar (GRANT por columna).
+    expect(await sqlstate(insertar(asStaff(a), otro.turno.id, a.negocioId, 3000, "aprobado"))).toBe(
+      "42501",
+    );
+    // El guard sigue protegiendo a quien sí pueda escribir `estado` (p. ej. el rol dueño).
     expect(
-      await constraintOf(insertar(asStaff(a), otro.turno.id, a.negocioId, 3000, "aprobado")),
+      await constraintOf(
+        adminDbPool.query(
+          "insert into pago (negocio_id, turno_id, monto, estado) values ($1, $2, 3000, 'aprobado')",
+          [a.negocioId, otro.turno.id],
+        ),
+      ),
     ).toBe("pago_estado_inicial");
     // El turno de otro negocio no se ve (RLS) y el negocio del pago no coincide con el activo.
     expect(await constraintOf(insertar(asStaff(b), otro.turno.id, a.negocioId, 3000))).toBe(

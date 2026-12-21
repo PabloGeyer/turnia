@@ -231,7 +231,7 @@ Tests: `src/reservas.integration.test.ts`.
 
 ## Pagos (Fase 4 · T2)
 
-Señas con Mercado Pago (migración `0012_pagos.sql`, `src/pagos.ts`, exportado desde `@turnia/db`). Sin
+Señas con Mercado Pago (migraciones `0012_pagos.sql` y `0013_pagos_link_webhooks.sql`, `src/pagos.ts`, exportado desde `@turnia/db`). Sin
 credenciales reales todavía: la base y estas operaciones no hablan con Mercado Pago; quien las llama (worker,
 web) ya verificó el pago contra la API de MP con el token del negocio.
 
@@ -244,7 +244,7 @@ web) ya verificó el pago contra la API de MP con el token del negocio.
 | `config_turnos.sena_plazo_pago_minutos` | Plazo de pago, 30 por defecto, CHECK 5..1440 (S6). Todavía no lo expone `ConfigNegocio` de `@turnia/core` (el asistente no lo configura). |
 | `mp_cuenta` | 1:1 con `negocio`: `mp_user_id`, `access_token_cifrado`, `refresh_token_cifrado`, `expira_at`, `conectado_at`, `scope`. |
 | `pago` | `negocio_id`, `turno_id` (FK compuesta al mismo negocio; **un solo pago vigente por turno**: índice único parcial `pago_turno_vigente_unique` sobre `turno_id` `WHERE estado IN ('pendiente','aprobado')`), `proveedor` (`mercadopago`), `preferencia_id`, `mp_payment_id` (`UNIQUE(proveedor, mp_payment_id)`), `monto` (entero, = `turno.sena_monto`), `estado`, `aprobado_at`, `reembolso_motivo`/`reembolso_solicitado_at`/`reembolso_id`/`reembolsado_at`, `reembolso_intentos` (entero, 0 por defecto), `ultimo_error` (código corto, ≤ 100). |
-| `webhook_evento` | `proveedor`, `evento_id`, `recibido_at`, `procesado_at`, `resultado`; `UNIQUE(proveedor, evento_id)` para idempotencia. Global (sin negocio). |
+| `webhook_evento` | `proveedor`, `evento_id`, `recibido_at`, `procesado_at`, `resultado`; `UNIQUE(proveedor, evento_id)` para idempotencia. Global (sin negocio). Para reprocesar sin que MP reenvíe: `payment_id`, `mp_user_id`; y el estado **fallido** (reintentos agotados, no final): `fallido_at`, `reproceso_intentos`, `reproceso_proximo_at`, `abandonado_at` (CHECK: no puede estar `procesado_at` y `fallido_at` a la vez). |
 
 **Por qué no `ALTER TYPE ... ADD VALUE`.** El migrador de Drizzle corre todas las migraciones pendientes en una
 sola transacción y Postgres no deja usar un valor de enum recién agregado en esa misma transacción (55P04); la
@@ -252,11 +252,38 @@ exclusion constraint lo necesita. La migración recrea `turno_estado` (rename + 
 Consecuencia: el rol que migra debe ser **dueño de los tipos y funciones** además de las tablas (reemplaza
 `turno_validar()` y recrea el enum). Los tests que migran por etapas ocultan la 0011 **y las posteriores**.
 
+**Migración 0013 (T6) y la regla de inmutabilidad.** La 0012 ya estaba mergeada a main (PR #18): una base que la
+aplicó no vuelve a correrla. Por eso todo lo posterior (`pago.link_pago`/`link_error`/`reembolso_rechazos`, las
+columnas y el estado *fallido* de `webhook_evento`, el guard `pago_insert_sin_link` y el resto de `pago_validar()`,
+`mp_conexion_estado()`, los grants por columna de `turnia_app`/`turnia_worker` y las políticas de lectura de
+nombres de `negocio`/`servicio` para el worker) vive en `0013_pagos_link_webhooks.sql`, que parte del esquema de la
+0012 de main. Las columnas nuevas son `NULL` o `DEFAULT 0`: las filas existentes se conservan.
+`src/pagos.migracion0013.integration.test.ts` migra 0000→0012, siembra pagos/turnos/eventos, aplica la 0013 y compara
+el catálogo (columnas, constraints, índices, políticas, grants, funciones con su `proconfig`, triggers) con una base
+nueva 0000→0013: deben ser idénticos.
+
+**Regla: una migración mergeada a main nunca se edita; se agrega una nueva** (`pnpm --filter @turnia/db db:generate`
+y, para SQL a mano, `drizzle-kit generate --custom`).
+
 **Tokens (S3).** Se guardan como texto cifrado opaco (AES-256-GCM con `PAGOS_TOKENS_KEY`, en el código de la
 app): la base nunca ve el token en claro y no valida el formato del cifrado, solo que no esté vacío.
 `mp_cuenta` solo la ven y escriben los **owners** del negocio activo (`es_owner`); el staff no tiene ninguna
 política, ni de lectura (ve 0 filas) ni de escritura (`42501`). Otro negocio no ve nada. Para que el staff vea
-"conectado / no conectado" hará falta una función `SECURITY DEFINER` sin los tokens (T4).
+"conectado / no conectado" existe `mp_conexion_estado()` (abajo).
+
+**Cuenta de MP como repositorio (`src/mp-cuenta.ts`).** `apps/web` no toca `mp_cuenta` ni `schema`: llama a
+`conectarCuenta(db, ctx, cuenta)` (alta o reemplazo; solo owners, el staff recibe `42501`), `leerCuenta` (sin tokens, ni
+cifrados: `{ mpUserId, conectadoAt, expiraAt }`; el staff recibe `null`), `desconectarCuenta` (borra la fila; `false` si no había) y
+`listarUltimosPagos` (los 20 últimos pagos del negocio activo con `linkPago`/`linkError`; cualquier miembro). Mismas RLS y grants que
+antes: todo corre como `turnia_app` bajo `withTenant`.
+
+**`mp_conexion_estado()` / `estadoConexionMp(db, ctx)`.** Función `SECURITY DEFINER` (plpgsql, `row_security = off` como
+`es_miembro`) que devuelve **una fila con solo `{ conectado, conectado_at }`** del negocio activo si quien llama es miembro; sin
+contexto de tenant o sin ser miembro devuelve `conectado = false` (no revela nada). `search_path` fijado a
+`pg_catalog, public, pg_temp` (`pg_temp` al final), todo calificado con `public.`, `REVOKE ALL ... FROM PUBLIC` y `EXECUTE` solo para
+`turnia_app` (el worker no la ejecuta: `42501`). Nunca devuelve tokens, ni cifrados, ni el id de la cuenta. Es lo que usa el panel para el
+staff. Es plpgsql y no `LANGUAGE sql` a propósito: el cuerpo no se planifica al crear la función, así un migrador dueño sin `BYPASSRLS`
+puede correr la migración aunque `mp_cuenta` tenga `FORCE ROW LEVEL SECURITY`.
 
 **Rol `turnia_worker`** (mismo modelo que `turnia_auth`, 0004): `NOLOGIN NOSUPERUSER NOBYPASSRLS`; el login real
 se crea fuera de las migraciones con `GRANT turnia_worker TO <login>` y se usa en `apps/worker`. Trabaja sin tenant
@@ -265,9 +292,9 @@ limita son los GRANTs por columna:
 
 | Tabla | `turnia_worker` | `turnia_app` |
 |---|---|---|
-| `webhook_evento` | `SELECT`, `INSERT`, `UPDATE (procesado_at, resultado)`; sin `DELETE` | **nada** (`42501`, ni con tenant) |
+| `webhook_evento` | `SELECT`, `INSERT`, `UPDATE (procesado_at, resultado, fallido_at, reproceso_intentos, reproceso_proximo_at, abandonado_at)`; sin `DELETE` | **nada** (`42501`, ni con tenant) |
 | `mp_cuenta` | `SELECT (negocio_id, mp_user_id, access_token_cifrado, refresh_token_cifrado, expira_at)` y `UPDATE (access_token_cifrado, refresh_token_cifrado, expira_at)` (renovar tokens); no lee `scope` ni `conectado_at` | solo owners (`SELECT/INSERT/UPDATE/DELETE`) |
-| `pago` | `SELECT`; `UPDATE` de estado, `mp_payment_id`, `aprobado_at`, `reembolso_*`, `reembolso_intentos`, `ultimo_error`; `INSERT (negocio_id, turno_id, monto, estado, mp_payment_id, aprobado_at, reembolso_motivo, reembolso_solicitado_at, actualizado_at)` **solo** de pagos que nacen `reembolso_pendiente` con motivo `pago_duplicado`/`monto_distinto` (política `pago_worker_insert` + trigger); nunca `monto` (`42501`) | miembros: `SELECT`, `INSERT`; `UPDATE (estado, preferencia_id, turno_id, reembolso_motivo, reembolso_solicitado_at, actualizado_at)`, sin `DELETE` |
+| `pago` | `SELECT`; `UPDATE` de estado, `mp_payment_id`, `aprobado_at`, `reembolso_*`, `reembolso_intentos`, `reembolso_rechazos`, `ultimo_error`, `preferencia_id`, `link_pago`, `link_error`; `INSERT (negocio_id, turno_id, monto, estado, mp_payment_id, aprobado_at, reembolso_motivo, reembolso_solicitado_at, actualizado_at)` **solo** de pagos que nacen `reembolso_pendiente` con motivo `pago_duplicado`/`monto_distinto` (política `pago_worker_insert` + trigger); nunca `monto` (`42501`) | miembros: `SELECT`; `INSERT (negocio_id, turno_id, monto)` **únicamente** (el pago nace `pendiente`: nombrar `estado`, `preferencia_id`, `link_pago`, `link_error`, `mp_payment_id` o `reembolso_*` es `42501`; el trigger además rechaza —`pago_insert_sin_link`, `23514`— cualquier INSERT con preferencia, link o error); `UPDATE (estado, turno_id, reembolso_motivo, reembolso_solicitado_at, actualizado_at)`, sin `preferencia_id` ni `DELETE` |
 | `turno` | `SELECT (id, negocio_id, profesional_id, servicio_id, inicio, fin, estado, sena_monto, vence_at, cancelado_at)` y `UPDATE (estado, cancelado_at, vence_at)`. **Sin** `cliente_nombre`, `cliente_telefono`, `precio`, `ocupado_hasta` ni `created_at`: `SELECT *` o leer el teléfono falla con `42501` | igual que antes (0008) |
 
 Además `EXECUTE` en `app_setting_uuid`, `es_miembro` y `es_owner` (las políticas PUBLIC de `turno` las evalúan
@@ -293,6 +320,9 @@ fijado, tablas con `public.`, mismo criterio que 0010):
   de estados contra el trigger y los compara con la tabla de core, así que no pueden divergir.
 - `reembolso_intentos` (`pago_reembolso_intentos`): nunca baja y sube de a 1; con 5 intentos fallidos el pago queda
   `reembolso_fallido` y la base rechaza `fallido → pendiente`.
+- `reembolso_rechazos` (`pago_reembolso_rechazos`, CHECK `<= reembolso_intentos`): cuántos de esos intentos MP los **rechazó definitivamente**
+  (un error de red, rate limit o timeout no cuenta); nunca baja y sube de a 1. El worker rota la clave de idempotencia del
+  reembolso solo cuando sube (ver `apps/worker`).
 - CHECKs de consistencia: `aprobado`/`reembolso_*` ⇔ `mp_payment_id` y `aprobado_at`; `reembolso_*` ⇔ motivo
   (`cancelado_cliente`, `cancelado_negocio`, `pago_tardio`, `pago_duplicado`, `monto_distinto`) y `reembolso_solicitado_at`; `reembolsado` ⇔
   `reembolso_id` y `reembolsado_at`.
@@ -314,8 +344,8 @@ cualquier otra salida de `pendiente_sena` y `reservado → pendiente_sena` se re
   `vence_at = min(ahora + sena_plazo_pago_minutos, inicio)` (nunca más allá del inicio) y crea el `pago`
   `pendiente` por el snapshot de `sena_monto`, en la misma transacción. Con seña 0 es idéntico a `reservarTurno`
   (`reservado`, sin `vence_at`, `pago: null`).
-- `registrarPreferencia(db, ctx, { pagoId, preferenciaId, ahora })`: guarda la preferencia del link (una vez;
-  repetir la misma es no-op).
+- `registrarPreferencia` **se eliminó**: `turnia_app` ya no puede escribir `preferencia_id` (ni insertar un pago con
+  preferencia o link); las preferencias y el link los guarda solo el worker con `registrarLinkDePago` (ver "Link de pago de la seña").
 - `cancelarTurno(db, ctx, { turnoId, ahora, quienCancela? })` — **cambio compatible**: `quienCancela` es
   `"cliente"` (default, comportamiento anterior) o `"negocio"`. Negocio: siempre reembolsable (S8,
   `reembolsable: true`, `reembolso = sena_monto`). Cliente: según `sena_reembolsable_hasta_horas`. Con un pago
@@ -352,13 +382,22 @@ cualquier otra salida de `pendiente_sena` y `reservado → pendiente_sena` se re
   los `reembolso_fallido` con menos de 5 intentos (para que el worker vuelva a pedir el reembolso a MP; llamarlo
   periódicamente). Los que ya gastaron los 5 intentos quedan `reembolso_fallido`, vuelven en `agotados` para
   informarlos (alerta / panel) y **no se reintentan más solos**.
-- `registrarWebhookEvento` / `cerrarWebhookEvento`: `UNIQUE(proveedor, evento_id)`. La entrega repetida devuelve
-  `nuevo: false`; si `procesado` es `false` el primer intento no terminó y hay que reprocesar (`confirmarPago` es
-  idempotente).
+- `registrarWebhookEvento` / `cerrarWebhookEvento`: `UNIQUE(proveedor, evento_id)`. Guarda `paymentId` y `userId` de la
+  entrega (para reprocesarla sin MP). La entrega repetida devuelve `nuevo: false`; si `procesado` es `false` el primer intento
+  no terminó y hay que reprocesar (`confirmarPago` es idempotente). Devuelve además `intento`: 0 en la primera pasada; si el
+  evento estaba `fallido`, la reentrega **empieza la pasada siguiente** (`intento` 1, 2…, para que su job no se colapse con el
+  fallido) y empuja el backoff de la reconciliación. `cerrarWebhookEvento` limpia el estado fallido.
+- **Un evento con los reintentos agotados NO es final** (el cliente pudo pagar): `marcarWebhookFallido` lo deja `fallido`
+  (`resultado` = código, `procesado_at` nulo) con la próxima pasada a `esperaReprocesoMs` (5 min, duplicando, tope 6 h).
+  `reclamarWebhooksFallidos(db, { ahora, limite })` → `{ reprocesar, abandonados }` es una pasada de reconciliación:
+  devuelve los vencidos (recibidos hace menos de 72 h, con `payment_id`) y los **reprograma ya** (es un lease: si quien llama
+  muere antes de encolar, se reintenta en la próxima fecha); los de más de 72 h salen **una sola vez** en `abandonados`
+  (la alerta) y no vuelven a reprocesarse por esta vía (una reentrega de MP todavía puede). Pasadas simultáneas no
+  reciben el mismo evento (`SKIP LOCKED`).
 
 **Concurrencia.** Todo camino que escribe `pago` bloquea primero la fila del `turno` (`FOR UPDATE`) y después la del
 pago: un solo orden de locks, sin deadlocks entre `confirmarPago`, `vencerPendientes`, `cancelarTurno`,
-`registrarReembolso` y `registrarPreferencia`. Las reservas siguen serializadas por el advisory lock por
+`registrarReembolso` y `registrarLinkDePago`. Las reservas siguen serializadas por el advisory lock por
 profesional. Los tests corren 10 veces confirmar ∥ vencer y confirmar ∥ cancelar sobre el mismo turno.
 
 **Constantes duplicadas a unificar** con `@turnia/core`: los motivos de reembolso (`cancelado_cliente`,
@@ -385,6 +424,29 @@ El formato del texto cifrado de los tokens no se valida.
   `reprogramarTurno`).
 
 Tests: `src/pagos.integration.test.ts`.
+
+### Link de pago de la seña (Fase 4 · T6)
+
+`pago.link_pago` (URL https de Mercado Pago, ≤ 2048, sin credenciales ni espacios: CHECK `pago_link_check`) y
+`pago.link_error` (código corto ≤ 100: `mp_no_conectado`, `mp_red`…). El link exige `preferencia_id` y excluye a
+`link_error` (`pago_link_consistente_check`). **Solo lo escribe el worker** (es quien lee los tokens de `mp_cuenta`):
+`turnia_app` no tiene `GRANT` sobre esas columnas (`42501`: que el staff no pueda poner un link ajeno que el cliente
+terminaría pagando) y `turnia_worker` recibe `UPDATE (preferencia_id, link_pago, link_error)`. El trigger `pago_validar`
+fija el link una vez y solo mientras el pago está `pendiente`. Para armar el título de la preferencia el worker lee
+`negocio(id, nombre)` y `servicio(id, nombre)` (grant por columna + política `TO turnia_worker`).
+
+| Función | Rol | Qué hace |
+|---|---|---|
+| `leerPagoParaLink(db, pagoId)` | worker | Monto, estado, plazo del turno (`venceAt`), preferencia/link y nombres de negocio y servicio; sin datos del cliente. |
+| `registrarLinkDePago(db, { pagoId, preferenciaId, link, ahora })` | worker | Guarda preferencia + link de un pago `pendiente` (bajo el lock del turno). Repetir lo mismo no cambia nada; otra preferencia → `preferencia_ya_registrada`; pago ya no pendiente → `pago_no_pendiente`; link inválido → `datos_invalidos`. Limpia `link_error`. |
+| `marcarLinkNoDisponible(db, { pagoId, codigo, ahora })` | worker | Deja el código (sanitizado) en un pago pendiente sin link; el turno sigue su vencimiento normal. |
+| `obtenerLinkSena(db, ctx, turnoId)` | app | `{ estado, link, linkError }` del pago vigente del turno para cualquier miembro del negocio activo; `null` si no hay pago (o es de otro negocio). |
+
+`listarPagosSinLink(db, { ahora, limite, minAntiguedadMs })` (worker) devuelve los pagos `pendiente` sin link ni error cuyo turno sigue
+`pendiente_sena` con plazo por delante y que tienen más de `minAntiguedadMs`: son los que perdieron su job (Redis caído al reservar); el
+worker los vuelve a encolar. **El único camino que guarda `preferencia_id` y `link_pago` es `registrarLinkDePago`** (worker): `turnia_app`
+no puede escribirlos ni con UPDATE ni con INSERT (grants por columna + trigger), así que ningún miembro puede plantar un link ajeno.
+Los `INSERT` de `reservarConSena` usan SQL con columnas explícitas (un `insert` de drizzle nombra todas las columnas y chocaría con el grant).
 
 ## Configuración (Fase 3 · T2)
 

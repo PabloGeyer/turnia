@@ -79,6 +79,17 @@ Reglas puras (sin I/O; solo `node:crypto`). Instantes en ms epoch UTC.
   Errores tipados `CifradoError` (`codigo`): clave inválida, formato, versión, descifrado fallido.
 - **Idempotencia**: `claveIdempotencia(proveedor, tipo, id)` → `proveedor:tipo:id` (escapado)
   para la unicidad de `webhook_evento`.
+- **Referencia del pago (S1)**: `referenciaExterna(negocioId, turnoId)` → `"<negocioId>:<turnoId>"` y su inverso
+  `parsearReferencia(ref)` (solo `<uuid>:<uuid>`, ids en minúscula; si no, `null`). Única fuente de verdad: el worker crea el
+  link de pago con esa `external_reference` y la parsea del pago que consulta a MP.
+- **Reconciliación de webhooks (S3)**: un webhook con los reintentos agotados no es final. `RECONCILIACION_PLAZO_MS` (72 h) y
+  `esperaReprocesoMs(n)` (5 min, duplicando, tope 6 h = `RECONCILIACION_TOPE_ESPERA_MS`) fijan el backoff acotado con el que se lo
+  vuelve a encolar antes de alertar.
+- **Link de la seña (S1, S5)**: contrato compartido entre web (productor) y worker (consumidor) sin traer Redis ni BullMQ
+  al paquete: `COLA_PAGOS = "pagos"`, `JOB_CREAR_LINK_SENA = "crear-link-sena"`, `PayloadCrearLinkSena` (Zod estricto:
+  solo `negocioId` y `pagoId`, uuid), `opcionesJobLinkSena(pagoId)` (`jobId` estable por pago, 6 intentos, backoff exponencial
+  de 2 s) y `encolarCrearLinkSena(cola, payload)` (valida y llama a `cola.add`; `cola` es cualquier objeto con `add`, p. ej. una
+  `Queue` de BullMQ). `mensajeLinkSena({ monto, link })` arma "Para confirmarlo, aboná la seña de $3.000 acá: <link>".
 
 ## Configuración del negocio (`config/`)
 

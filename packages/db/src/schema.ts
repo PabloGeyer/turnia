@@ -427,6 +427,10 @@ export const pago = pgTable(
     turnoId: uuid("turno_id").notNull(),
     proveedor: text("proveedor").notNull().default("mercadopago"),
     preferenciaId: text("preferencia_id"),
+    // URL de pago de Mercado Pago (https). La escribe SOLO el worker (único con acceso a los
+    // tokens) una vez; `linkError` es un código corto cuando no se pudo crear (p. ej. mp_no_conectado).
+    linkPago: text("link_pago"),
+    linkError: text("link_error"),
     mpPaymentId: text("mp_payment_id"),
     // Pesos enteros: el snapshot de `turno.sena_monto`.
     monto: integer("monto").notNull(),
@@ -444,6 +448,9 @@ export const pago = pgTable(
     reembolsadoAt: timestamp("reembolsado_at", { withTimezone: true }),
     // Intentos de reembolso ya resueltos (reembolsado o fallido); con 5 fallos ya no se reintenta solo.
     reembolsoIntentos: integer("reembolso_intentos").notNull().default(0),
+    // Rechazos DEFINITIVOS de MP entre esos intentos: rotan la clave de idempotencia del reembolso
+    // (un error transitorio reusa la clave; un rechazo, no). Siempre <= reembolso_intentos.
+    reembolsoRechazos: integer("reembolso_rechazos").notNull().default(0),
     // Código corto y sanitizado (nunca texto del proveedor ni SQL).
     ultimoError: text("ultimo_error"),
   },
@@ -480,7 +487,20 @@ export const pago = pgTable(
         AND (${table.estado} = 'reembolsado') = (${table.reembolsoId} IS NOT NULL AND ${table.reembolsadoAt} IS NOT NULL)`,
     ),
     check("pago_reembolso_intentos_check", sql`${table.reembolsoIntentos} >= 0`),
+    check(
+      "pago_reembolso_rechazos_check",
+      sql`${table.reembolsoRechazos} >= 0 AND ${table.reembolsoRechazos} <= ${table.reembolsoIntentos}`,
+    ),
     check("pago_ultimo_error_check", sql`length(${table.ultimoError}) <= 100`),
+    check(
+      "pago_link_check",
+      sql`${table.linkPago} IS NULL OR (${table.linkPago} ~ '^https://[^/@[:space:]]+(/[^[:space:]]*)?$' AND length(${table.linkPago}) <= 2048)`,
+    ),
+    check(
+      "pago_link_consistente_check",
+      sql`${table.linkPago} IS NULL OR (${table.preferenciaId} IS NOT NULL AND ${table.linkError} IS NULL)`,
+    ),
+    check("pago_link_error_check", sql`length(${table.linkError}) <= 100`),
   ],
 );
 
@@ -497,9 +517,36 @@ export const webhookEvento = pgTable(
     recibidoAt: timestamp("recibido_at", { withTimezone: true }).notNull().default(sql`now()`),
     procesadoAt: timestamp("procesado_at", { withTimezone: true }),
     resultado: text("resultado"),
+    // Para reprocesarlo sin que MP lo vuelva a mandar: ids que vinieron en la entrega (la fuente de
+    // verdad sigue siendo la consulta del pago a MP).
+    paymentId: text("payment_id"),
+    mpUserId: text("mp_user_id"),
+    // Reintentos agotados: NO es final (un cliente pudo pagar). Sigue fallido hasta que un job lo
+    // procese bien (`procesado_at`); la reconciliación lo reintenta con backoff hasta 72 h y la
+    // reentrega de MP lo reprocesa. `reproceso_*` llevan la cuenta y la próxima pasada.
+    fallidoAt: timestamp("fallido_at", { withTimezone: true }),
+    reprocesoIntentos: integer("reproceso_intentos").notNull().default(0),
+    reprocesoProximoAt: timestamp("reproceso_proximo_at", { withTimezone: true }),
+    abandonadoAt: timestamp("abandonado_at", { withTimezone: true }),
   },
   (table) => [
     uniqueIndex("webhook_evento_proveedor_evento_unique").on(table.proveedor, table.eventoId),
+    index("webhook_evento_fallido_idx")
+      .on(table.reprocesoProximoAt)
+      .where(sql`${table.fallidoAt} IS NOT NULL AND ${table.procesadoAt} IS NULL`),
+    check(
+      "webhook_evento_payment_id_check",
+      sql`${table.paymentId} IS NULL OR ${table.paymentId} ~ '^[A-Za-z0-9_-]{1,64}$'`,
+    ),
+    check(
+      "webhook_evento_user_id_check",
+      sql`${table.mpUserId} IS NULL OR ${table.mpUserId} ~ '^[0-9]{1,20}$'`,
+    ),
+    check(
+      "webhook_evento_estado_check",
+      sql`${table.procesadoAt} IS NULL OR ${table.fallidoAt} IS NULL`,
+    ),
+    check("webhook_evento_reproceso_check", sql`${table.reprocesoIntentos} >= 0`),
     check("webhook_evento_proveedor_check", sql`${table.proveedor} = 'mercadopago'`),
     check("webhook_evento_evento_id_check", sql`length(${table.eventoId}) BETWEEN 1 AND 128`),
     check("webhook_evento_resultado_check", sql`length(${table.resultado}) <= 100`),

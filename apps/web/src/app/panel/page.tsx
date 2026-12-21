@@ -44,7 +44,7 @@ export default async function PanelPage({
           </form>
         ) : null}
         <Link href="/panel/negocios/nuevo">Crear otro negocio</Link>{" "}
-        <Link href="/panel/asistente">Asistente</Link>
+        <Link href="/panel/asistente">Asistente</Link> <Link href="/panel/pagos">Pagos</Link>
       </header>
       <h1>{activo.nombre}</h1>
       <p>

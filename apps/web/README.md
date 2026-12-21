@@ -112,6 +112,48 @@ audio y las transcripciones no se loguean ni se guardan (solo se registra el tip
 proveedor). Sin `GROQ_API_KEY` el banner dice "Modo de prueba: la transcripción de audio es simulada"
 (y se combina con el del modelo falso). `Permissions-Policy` permite el micrófono solo al propio sitio.
 
+## Mercado Pago (Fase 4 · T4)
+
+`/panel/pagos` (enlazado desde `/panel`): conectar y desconectar la cuenta de Mercado Pago del negocio activo y ver los
+últimos 20 pagos de seña (pendiente de seña / seña pagada / reembolso pendiente / reembolsado; los miembros los leen).
+
+- **Variables.** `MP_CLIENT_ID` + `MP_CLIENT_SECRET` (las dos, si no se usa el proveedor simulado), `MP_REDIRECT_URI`
+  (opcional; por defecto `${BETTER_AUTH_URL}/api/pagos/mp/callback`, y es la URL que hay que registrar en la app de MP) y
+  `PAGOS_TOKENS_KEY` (32 bytes en base64, `openssl rand -base64 32`). **En producción `PAGOS_TOKENS_KEY` es obligatoria**: sin
+  ella conectar falla cerrado (`?mp=config`). Solo con `NODE_ENV !== "production"` se usa una clave fija de desarrollo (no
+  secreta). Una clave presente pero mal formada falla en cualquier entorno.
+- **Modo de prueba (S10).** Sin credenciales el proveedor es el simulado y la página lo dice ("Modo de prueba: Mercado Pago
+  simulado"). "Conectar" vuelve directo al callback con un código de prueba (no hay pantalla de MP) y guarda tokens falsos.
+- **Inicio** (`conectarMpAction`, server action: Next.js exige mismo origen). Solo el dueño. Genera `state` (32 bytes
+  aleatorios) y PKCE S256; guarda state + verifier + usuario + negocio + vencimiento (10 min) en una cookie `turnia_mp_oauth`
+  (`httpOnly`, `SameSite=Lax` —el callback es una navegación de primer nivel—, `Secure` en producción, `path` del callback),
+  cifrada con AES-256-GCM (subclave derivada de `PAGOS_TOKENS_KEY`): en la URL solo viaja `state` y el `code_challenge`.
+- **Callback** (`GET /api/pagos/mp/callback`, `src/server/pagos/callback.ts`), en orden: sesión verificada → clave →
+  parámetros (Zod) → `state` (cookie, coincidencia exacta, no vencido, mismo usuario y negocio, un solo uso) → dueño del
+  negocio activo → parámetro `error` de MP → intercambio del código con `code_verifier` → cifrado de access/refresh →
+  upsert en `mp_cuenta` (`conectarCuenta` de `@turnia/db`, con `withTenant`; RLS exige dueño). Siempre redirige a
+  `/panel/pagos?mp=<código>` (`conectado|desconectado|cancelado|estado|solo_owner|config|error`; cualquier otro valor se
+  ignora) y borra la cookie. No se loguea ningún token, código ni state, y los tokens nunca llegan al cliente (ni cifrados:
+  la página solo lee `mp_user_id` enmascarado, `conectado_at` y `expira_at`).
+- **Un solo uso.** La cookie se borra en la respuesta y además el proceso recuerda los `state` consumidos. Ese registro es
+  **por proceso**: con varias instancias, el segundo uso lo frena la cookie (que solo tiene el navegador que inició el flujo).
+- **Desconectar** (`desconectarMpAction`): dueño solamente; **borra la fila** de `mp_cuenta` (los tokens dejan de existir en
+  Turnia). No hay (en `@turnia/pagos`) una llamada para revocar el acceso en Mercado Pago: el mensaje le indica al dueño
+  hacerlo desde su cuenta de MP.
+- **Link de pago de la seña (Fase 4 · T6, S1, S5).** Quien reserva con seña usa `reservarConSenaYEncolar`
+  (`src/server/pagos/reservar-con-sena.ts`): llama a `reservarConSena` y, si hay pago, encola `crear-link-sena` en la cola
+  `pagos` (nombre, payload y opciones de `@turnia/core`; el productor con BullMQ vive solo en `src/server/pagos/encolar-link.ts`,
+  que usa `REDIS_URL`). `reservarConSenaYEncolar` y `obtenerLinkSena` son los puntos de entrada documentados: **todavía no tienen un llamador de producción** (la UI de reservas llega con el bot en la Fase 5; acá no se construye una). La reserva nunca depende de Redis: si la cola falla o tarda más de 3 s se registra
+  `pago.link_no_encolado` (solo el id del pago) y el turno sigue su vencimiento normal, y el job `encolar-links-pendientes` del worker lo vuelve a encolar en el siguiente minuto. El worker crea el link (la web no lee
+  tokens). `/panel/pagos` muestra por cada seña pendiente el enlace "Link de pago", "Creando el link de pago…" o el motivo
+  ("Mercado Pago no conectado"). `obtenerLinkSena` (de `@turnia/db`) devuelve `{ estado, link, linkError }` a cualquier miembro.
+- **Staff.** `mp_cuenta` no tiene política para el staff (RLS): no lee tokens ni el id de la cuenta. Aun así `/panel/pagos` le
+  muestra "Mercado Pago está conectado desde el …" o "no está conectado" con `estadoConexionMp` (función `SECURITY DEFINER`
+  `mp_conexion_estado()` de `@turnia/db`, que devuelve solo `{ conectado, conectado_at }`), y los pagos.
+- **Acceso a `mp_cuenta`.** Las lecturas y escrituras (`conectarCuenta`, `leerCuenta`, `desconectarCuenta`, `estadoConexionMp`,
+  `listarUltimosPagos`) viven en `packages/db/src/mp-cuenta.ts`; `src/server/pagos/cuenta.ts` solo las reexporta: la web no usa
+  `schema` ni arma consultas.
+
 ## Autenticación
 
 Implementada con [Better Auth](https://www.better-auth.com) sobre la tabla

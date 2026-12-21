@@ -1,5 +1,10 @@
-import { puedeReintentarReembolso, REEMBOLSO_INTENTOS_MAXIMO } from "@turnia/core";
-import { and, asc, eq, inArray, lt, lte, sql } from "drizzle-orm";
+import {
+  esperaReprocesoMs,
+  puedeReintentarReembolso,
+  RECONCILIACION_PLAZO_MS,
+  REEMBOLSO_INTENTOS_MAXIMO,
+} from "@turnia/core";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import {
   conReintentos,
@@ -18,7 +23,7 @@ type Db = NodePgDatabase<typeof schema>;
  * Fase 4 (T2): pagos de seña con Mercado Pago.
  *
  * Dos contextos de base de datos:
- *   - `reservarConSena` y `registrarPreferencia` corren como `turnia_app` bajo
+ *   - `reservarConSena` corre como `turnia_app` bajo
  *     `withTenant` (un miembro del negocio activo; RLS aplica).
  *   - `confirmarPago`, `vencerPendientes`, `registrarReembolso`,
  *     `listarReembolsosPendientes` y los helpers de `webhook_evento` corren como
@@ -140,6 +145,29 @@ function validarMonto(valor: unknown): number {
   return valor;
 }
 
+/** Seller user id of Mercado Pago: digits only. */
+function validarUserIdMp(valor: unknown): string {
+  if (typeof valor !== "string" || !/^[0-9]{1,20}$/.test(valor)) {
+    throw new PagoError("datos_invalidos", "userId no es un identificador válido");
+  }
+  return valor;
+}
+
+const LINK_MAX = 2048;
+
+/** A payment link: absolute https URL, no credentials, no whitespace, bounded (also enforced by `pago_link_check`). */
+function validarLink(valor: unknown): string {
+  if (typeof valor === "string" && valor.length > 0 && valor.length <= LINK_MAX) {
+    try {
+      const u = new URL(valor);
+      if (u.protocol === "https:" && !u.username && !u.password && !/\s/.test(valor)) return valor;
+    } catch {
+      // falls through to the domain error
+    }
+  }
+  throw new PagoError("datos_invalidos", "link no es una URL https válida");
+}
+
 const LIMITE_MAX = 1000;
 
 function validarLimite(valor: unknown): number {
@@ -203,7 +231,7 @@ async function escribirPago(
 }
 
 // ---------------------------------------------------------------------------
-// reservarConSena / registrarPreferencia (turnia_app, withTenant)
+// reservarConSena (turnia_app, withTenant)
 // ---------------------------------------------------------------------------
 
 export interface ReservaConSena {
@@ -230,56 +258,201 @@ export async function reservarConSena(
   return conReintentos(db, ctx, async (tx) => {
     const turno = await reservarEnTx(tx, ctx, input, undefined, { conSena: true });
     if (turno.estado !== "pendiente_sena") return { turno, pago: null };
-    const [pago] = await tx
-      .insert(schema.pago)
-      .values({ negocioId: ctx.negocioId, turnoId: turno.id, monto: turno.senaMonto })
-      .returning();
-    if (!pago) throw new Error("el insert del pago no devolvió la fila");
+    // Raw INSERT with an explicit column list: turnia_app's column-level INSERT grant covers only
+    // (negocio_id, turno_id, monto); drizzle's `insert` would name every column (`DEFAULT`) and trip
+    // the privilege check. The pago is born `pendiente` with no preferencia, link or error.
+    const insertado = await tx.execute<{ id: string }>(
+      sql`insert into pago (negocio_id, turno_id, monto)
+          values (${ctx.negocioId}, ${turno.id}, ${turno.senaMonto})
+          returning id`,
+    );
+    const pagoId = insertado.rows[0]?.id;
+    if (!pagoId) throw new Error("el insert del pago no devolvió la fila");
+    const [pago] = await tx.select().from(schema.pago).where(eq(schema.pago.id, pagoId));
+    if (!pago) throw new Error("el pago insertado no se pudo leer");
     return { turno, pago };
   });
 }
 
+// ---------------------------------------------------------------------------
+// Link de pago de la seña (T6, S1, S5)
+// ---------------------------------------------------------------------------
+
 /**
- * Stores the Mercado Pago preference id of a still-pending pago (the link was created).
- * Set once: repeating the same id is a no-op; a different one is `preferencia_ya_registrada`.
+ * What the worker needs to create the Mercado Pago preference of a seña: amounts and plazo come
+ * from the database (never from the job payload) and only the names the checkout title shows.
+ * No data of the client.
  */
-export async function registrarPreferencia(
+export interface PagoParaLink {
+  pagoId: string;
+  negocioId: string;
+  turnoId: string;
+  monto: number;
+  estado: Pago["estado"];
+  preferenciaId: string | null;
+  link: string | null;
+  turnoEstado: Turno["estado"];
+  venceAt: Date | null;
+  negocioNombre: string;
+  servicioNombre: string;
+}
+
+/** `turnia_worker`: reads a pago with its turno plazo and the negocio/servicio names; null when it does not exist. */
+export async function leerPagoParaLink(db: Db, pagoId: string): Promise<PagoParaLink | null> {
+  const id = validarUuid(pagoId, "pagoId");
+  try {
+    const [f] = await db
+      .select({
+        pagoId: schema.pago.id,
+        negocioId: schema.pago.negocioId,
+        turnoId: schema.pago.turnoId,
+        monto: schema.pago.monto,
+        estado: schema.pago.estado,
+        preferenciaId: schema.pago.preferenciaId,
+        link: schema.pago.linkPago,
+        turnoEstado: schema.turno.estado,
+        venceAt: schema.turno.venceAt,
+        negocioNombre: schema.negocio.nombre,
+        servicioNombre: schema.servicio.nombre,
+      })
+      .from(schema.pago)
+      .innerJoin(
+        schema.turno,
+        and(
+          eq(schema.turno.id, schema.pago.turnoId),
+          eq(schema.turno.negocioId, schema.pago.negocioId),
+        ),
+      )
+      .innerJoin(schema.negocio, eq(schema.negocio.id, schema.pago.negocioId))
+      .innerJoin(schema.servicio, eq(schema.servicio.id, schema.turno.servicioId))
+      .where(eq(schema.pago.id, id));
+    return f ?? null;
+  } catch (error) {
+    throw traducirErrorPago(error);
+  }
+}
+
+/**
+ * Same lock order as every pago writer (the turno, then the pago), then `fn` decides under the
+ * lock. For the worker (no tenant): the pago is found by id.
+ */
+async function conPagoBloqueado<T>(
   db: Db,
-  ctx: TenantContext,
-  input: { pagoId: string; preferenciaId: string; ahora: Date },
+  pagoId: string,
+  fn: (tx: Db, pago: Pago) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    const [previo] = await tx
+      .select({ turnoId: schema.pago.turnoId, negocioId: schema.pago.negocioId })
+      .from(schema.pago)
+      .where(eq(schema.pago.id, pagoId));
+    if (!previo) throw new PagoError("pago_no_encontrado", "El pago no existe");
+    await tx
+      .select({ id: schema.turno.id })
+      .from(schema.turno)
+      .where(and(eq(schema.turno.id, previo.turnoId), eq(schema.turno.negocioId, previo.negocioId)))
+      .for("update");
+    const [pago] = await tx.select().from(schema.pago).where(eq(schema.pago.id, pagoId));
+    if (!pago) throw new PagoError("pago_no_encontrado", "El pago no existe");
+    return fn(tx, pago);
+  });
+}
+
+/**
+ * `turnia_worker`: stores the Mercado Pago preference and its payment URL on a still-pending pago
+ * (the only writer of `link_pago`: whoever can read the tokens creates the link). Set once:
+ * repeating the same preference and link is a no-op; a different preference is
+ * `preferencia_ya_registrada`; a pago that is no longer `pendiente` is `pago_no_pendiente`. Clears
+ * a previous `link_error`.
+ */
+export async function registrarLinkDePago(
+  db: Db,
+  input: { pagoId: string; preferenciaId: string; link: string; ahora: Date },
 ): Promise<Pago> {
   const pagoId = validarUuid(input.pagoId, "pagoId");
   const preferenciaId = validarIdExterno(input.preferenciaId, "preferenciaId");
+  const link = validarLink(input.link);
   const ahora = validarAhora(input.ahora);
   try {
-    return await withTenant(db, ctx, async (tx) => {
-      // Same lock order as everywhere else: the turno, then the pago.
-      const [previo] = await tx
-        .select({ turnoId: schema.pago.turnoId })
-        .from(schema.pago)
-        .where(and(eq(schema.pago.id, pagoId), eq(schema.pago.negocioId, ctx.negocioId)));
-      if (!previo) throw new PagoError("pago_no_encontrado", "El pago no existe");
-      await tx
-        .select({ id: schema.turno.id })
-        .from(schema.turno)
-        .where(and(eq(schema.turno.id, previo.turnoId), eq(schema.turno.negocioId, ctx.negocioId)))
-        .for("update");
-      // The turno lock above serializes every writer of its pago, so a plain read is enough
-      // (turnia_app's UPDATE policy hides finished pagos from a row lock).
-      const [pago] = await tx.select().from(schema.pago).where(eq(schema.pago.id, pagoId));
-      if (!pago) throw new PagoError("pago_no_encontrado", "El pago no existe");
-      if (pago.preferenciaId === preferenciaId) return pago;
-      if (pago.preferenciaId !== null) {
+    return await conPagoBloqueado(db, pagoId, async (tx, pago) => {
+      if (pago.preferenciaId === preferenciaId && pago.linkPago === link) return pago;
+      if (pago.preferenciaId !== null || pago.linkPago !== null) {
         throw new PagoError("preferencia_ya_registrada", "El pago ya tiene una preferencia");
       }
       if (pago.estado !== "pendiente") {
         throw new PagoError("pago_no_pendiente", "El pago ya no está pendiente");
       }
-      return escribirPago(tx, pagoId, { preferenciaId, actualizadoAt: ahora });
+      return escribirPago(tx, pagoId, {
+        preferenciaId,
+        linkPago: link,
+        linkError: null,
+        actualizadoAt: ahora,
+      });
     });
   } catch (error) {
     throw traducirErrorPago(error);
   }
+}
+
+/**
+ * `turnia_worker`: records why a pending pago has no payment link (`mp_no_conectado`, a permanent
+ * provider error…) so the panel can say it; the turno keeps following its normal expiry. A pago that
+ * already has a link or is no longer pending is returned untouched. `codigo` is sanitized and capped at 100 characters.
+ */
+export async function marcarLinkNoDisponible(
+  db: Db,
+  input: { pagoId: string; codigo: string; ahora: Date },
+): Promise<Pago> {
+  const pagoId = validarUuid(input.pagoId, "pagoId");
+  const ahora = validarAhora(input.ahora);
+  const codigo = sanitizarError(input.codigo);
+  try {
+    return await conPagoBloqueado(db, pagoId, async (tx, pago) => {
+      if (pago.estado !== "pendiente" || pago.linkPago !== null) return pago;
+      if (pago.linkError === codigo) return pago;
+      return escribirPago(tx, pagoId, { linkError: codigo, actualizadoAt: ahora });
+    });
+  } catch (error) {
+    throw traducirErrorPago(error);
+  }
+}
+
+export interface LinkSena {
+  /** Estado del pago de la seña. */
+  estado: Pago["estado"];
+  /** URL de Mercado Pago, o null mientras no exista. */
+  link: string | null;
+  /** Código corto cuando no se pudo crear (p. ej. `mp_no_conectado`), o null. */
+  linkError: string | null;
+}
+
+/**
+ * `turnia_app`: the seña of a turno as a member of the active negocio sees it (the live pago —
+ * pendiente/aprobado — first, else the latest). null when the turno has no pago in this negocio.
+ */
+export async function obtenerLinkSena(
+  db: Db,
+  ctx: TenantContext,
+  turnoId: string,
+): Promise<LinkSena | null> {
+  const id = assertUuid(turnoId, "turnoId");
+  return withTenant(db, ctx, async (tx) => {
+    const [f] = await tx
+      .select({
+        estado: schema.pago.estado,
+        link: schema.pago.linkPago,
+        linkError: schema.pago.linkError,
+      })
+      .from(schema.pago)
+      .where(and(eq(schema.pago.turnoId, id), eq(schema.pago.negocioId, ctx.negocioId)))
+      .orderBy(
+        sql`(${schema.pago.estado} IN ('pendiente', 'aprobado')) DESC`,
+        desc(schema.pago.creadoAt),
+        desc(schema.pago.id),
+      )
+      .limit(1);
+    return f ?? null;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -585,7 +758,15 @@ export interface ReembolsoRegistrado {
 export type ResultadoReembolso =
   | { estado: "reembolsado"; reembolsoId: string }
   /** `error` is a short code ("mp_rechazado", "timeout"…); it is sanitized and capped at 100 characters. */
-  | { estado: "reembolso_fallido"; error: string };
+  | {
+      estado: "reembolso_fallido";
+      error: string;
+      /**
+       * Mercado Pago definitively rejected the refund (not a network, rate-limit or timeout error):
+       * counts in `reembolso_rechazos`, which rotates the idempotency key of the next attempt.
+       */
+      definitivo?: boolean;
+    };
 
 /**
  * Records the outcome of the refund request: `reembolso_pendiente → reembolsado |
@@ -655,6 +836,11 @@ export async function registrarReembolso(
           : {
               estado: "reembolso_fallido",
               reembolsoIntentos,
+              // Only a definite rejection rotates the idempotency key; a transient failure (network,
+              // rate limit, timeout) must retry with the same key so MP cannot refund twice.
+              reembolsoRechazos:
+                pago.reembolsoRechazos +
+                (pago.estado === "reembolso_pendiente" && r.definitivo ? 1 : 0),
               ultimoError: sanitizarError(r.error),
               actualizadoAt: ahora,
             },
@@ -740,6 +926,55 @@ export async function reintentarReembolsosFallidos(
 }
 
 // ---------------------------------------------------------------------------
+// Links de pago que faltan (turnia_worker)
+// ---------------------------------------------------------------------------
+
+/**
+ * Pagos `pendiente` that still have neither link nor error, whose turno is `pendiente_sena` with
+ * time left and that were created at least `minAntiguedadMs` ago (the job enqueued by the web app
+ * normally finishes sooner; this finds the ones whose enqueue was lost, e.g. Redis down). Oldest
+ * first, up to `limite`. The caller enqueues `crear-link-sena` with the stable jobId of the pago, so
+ * a pago that already has a job in the queue collapses instead of duplicating.
+ */
+export async function listarPagosSinLink(
+  db: Db,
+  input: { ahora: Date; limite: number; minAntiguedadMs: number },
+): Promise<{ pagoId: string; negocioId: string }[]> {
+  const ahora = validarAhora(input.ahora);
+  const limite = validarLimite(input.limite);
+  if (!Number.isSafeInteger(input.minAntiguedadMs) || input.minAntiguedadMs < 0) {
+    throw new PagoError("datos_invalidos", "minAntiguedadMs debe ser un entero no negativo");
+  }
+  const hasta = new Date(ahora.getTime() - input.minAntiguedadMs);
+  try {
+    return await db
+      .select({ pagoId: schema.pago.id, negocioId: schema.pago.negocioId })
+      .from(schema.pago)
+      .innerJoin(
+        schema.turno,
+        and(
+          eq(schema.turno.id, schema.pago.turnoId),
+          eq(schema.turno.negocioId, schema.pago.negocioId),
+        ),
+      )
+      .where(
+        and(
+          eq(schema.pago.estado, "pendiente"),
+          isNull(schema.pago.linkPago),
+          isNull(schema.pago.linkError),
+          eq(schema.turno.estado, "pendiente_sena"),
+          gt(schema.turno.venceAt, ahora),
+          lte(schema.pago.creadoAt, hasta),
+        ),
+      )
+      .orderBy(asc(schema.pago.creadoAt), asc(schema.pago.id))
+      .limit(limite);
+  } catch (error) {
+    throw traducirErrorPago(error);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // webhook_evento (turnia_worker): idempotencia de las entregas
 // ---------------------------------------------------------------------------
 
@@ -748,48 +983,100 @@ export interface EventoWebhook {
   nuevo: boolean;
   /** Already fully processed (only meaningful when `nuevo` is false). */
   procesado: boolean;
+  /**
+   * Which pass this delivery belongs to: 0 for the first one; a redelivery of a `fallido` event
+   * (retries exhausted, never closed) starts the next pass (1, 2…), so its job is not collapsed
+   * with the failed one in the queue. A redelivery of an event still in progress keeps the
+   * current number (the queue collapses the duplicate).
+   */
+  intento: number;
 }
 
 /**
- * Registers a webhook delivery (`UNIQUE(proveedor, evento_id)`). A repeated delivery returns
- * `nuevo: false`: when `procesado` is true the caller can ack and skip; when false the first
- * attempt never finished (crash) and the caller should process it again — `confirmarPago`
- * is idempotent, so reprocessing is safe.
+ * Registers a webhook delivery (`UNIQUE(proveedor, evento_id)`) with the ids needed to process it
+ * again later without MP (`paymentId`, seller `userId`). A repeated delivery returns `nuevo: false`:
+ * when `procesado` is true the caller can ack and skip; otherwise it must (re)enqueue with the
+ * returned `intento`. A `fallido` event (retries exhausted) is NEVER final: its redelivery starts
+ * the next pass and pushes the reconciliation backoff forward — `confirmarPago` is idempotent, so
+ * reprocessing is safe.
  */
 export async function registrarWebhookEvento(
   db: Db,
-  input: { proveedor: "mercadopago"; eventoId: string; ahora: Date },
+  input: {
+    proveedor: "mercadopago";
+    eventoId: string;
+    paymentId?: string;
+    userId?: string | null;
+    ahora: Date;
+  },
 ): Promise<EventoWebhook> {
   if (input.proveedor !== "mercadopago") {
     throw new PagoError("datos_invalidos", "proveedor no soportado");
   }
   const eventoId = validarIdExterno(input.eventoId, "eventoId");
+  const paymentId =
+    input.paymentId === undefined ? null : validarIdExterno(input.paymentId, "paymentId");
+  const userId = input.userId == null ? null : validarUserIdMp(input.userId);
   const ahora = validarAhora(input.ahora);
   try {
     return await db.transaction(async (tx) => {
       const [nuevo] = await tx
         .insert(schema.webhookEvento)
-        .values({ proveedor: input.proveedor, eventoId, recibidoAt: ahora })
+        .values({
+          proveedor: input.proveedor,
+          eventoId,
+          recibidoAt: ahora,
+          paymentId,
+          mpUserId: userId,
+        })
         .onConflictDoNothing()
         .returning({ id: schema.webhookEvento.id });
-      if (nuevo) return { nuevo: true, procesado: false };
+      if (nuevo) return { nuevo: true, procesado: false, intento: 0 };
       const [existente] = await tx
-        .select({ procesadoAt: schema.webhookEvento.procesadoAt })
+        .select({
+          procesadoAt: schema.webhookEvento.procesadoAt,
+          fallidoAt: schema.webhookEvento.fallidoAt,
+          intentos: schema.webhookEvento.reprocesoIntentos,
+        })
         .from(schema.webhookEvento)
         .where(
           and(
             eq(schema.webhookEvento.proveedor, input.proveedor),
             eq(schema.webhookEvento.eventoId, eventoId),
           ),
+        )
+        .for("update");
+      if (!existente) throw new Error("el evento desapareció");
+      if (existente.procesadoAt != null) {
+        return { nuevo: false, procesado: true, intento: existente.intentos };
+      }
+      if (existente.fallidoAt == null) {
+        return { nuevo: false, procesado: false, intento: existente.intentos };
+      }
+      const intento = existente.intentos + 1;
+      await tx
+        .update(schema.webhookEvento)
+        .set({
+          reprocesoIntentos: intento,
+          reprocesoProximoAt: new Date(ahora.getTime() + esperaReprocesoMs(intento)),
+        })
+        .where(
+          and(
+            eq(schema.webhookEvento.proveedor, input.proveedor),
+            eq(schema.webhookEvento.eventoId, eventoId),
+          ),
         );
-      return { nuevo: false, procesado: existente?.procesadoAt != null };
+      return { nuevo: false, procesado: false, intento };
     });
   } catch (error) {
     throw traducirErrorPago(error);
   }
 }
 
-/** Marks a webhook delivery as processed with a short result code (e.g. "confirmado"). Idempotent. */
+/**
+ * Marks a webhook delivery as processed with a short result code (e.g. "confirmado"). Idempotent.
+ * A previously `fallido` event stops being so.
+ */
 export async function cerrarWebhookEvento(
   db: Db,
   input: { proveedor: "mercadopago"; eventoId: string; resultado: string; ahora: Date },
@@ -802,7 +1089,12 @@ export async function cerrarWebhookEvento(
   try {
     const filas = await db
       .update(schema.webhookEvento)
-      .set({ procesadoAt: ahora, resultado: sanitizarError(input.resultado) })
+      .set({
+        procesadoAt: ahora,
+        resultado: sanitizarError(input.resultado),
+        fallidoAt: null,
+        reprocesoProximoAt: null,
+      })
       .where(
         and(
           eq(schema.webhookEvento.proveedor, input.proveedor),
@@ -811,6 +1103,137 @@ export async function cerrarWebhookEvento(
       )
       .returning({ id: schema.webhookEvento.id });
     if (filas.length === 0) throw new PagoError("pago_no_encontrado", "El evento no existe");
+  } catch (error) {
+    throw traducirErrorPago(error);
+  }
+}
+
+/**
+ * The retries of an event are exhausted (MP unreachable, database down…) but it was NOT handled:
+ * the client may have paid. It stays `fallido` — never `procesado` — with the code in `resultado`
+ * and the next reconciliation pass scheduled with backoff (`esperaReprocesoMs`). A no-op for an
+ * event that was meanwhile processed.
+ */
+export async function marcarWebhookFallido(
+  db: Db,
+  input: { proveedor: "mercadopago"; eventoId: string; resultado: string; ahora: Date },
+): Promise<void> {
+  if (input.proveedor !== "mercadopago") {
+    throw new PagoError("datos_invalidos", "proveedor no soportado");
+  }
+  const eventoId = validarIdExterno(input.eventoId, "eventoId");
+  const ahora = validarAhora(input.ahora);
+  try {
+    await db.transaction(async (tx) => {
+      const [e] = await tx
+        .select({
+          procesadoAt: schema.webhookEvento.procesadoAt,
+          intentos: schema.webhookEvento.reprocesoIntentos,
+        })
+        .from(schema.webhookEvento)
+        .where(
+          and(
+            eq(schema.webhookEvento.proveedor, input.proveedor),
+            eq(schema.webhookEvento.eventoId, eventoId),
+          ),
+        )
+        .for("update");
+      if (!e) throw new PagoError("pago_no_encontrado", "El evento no existe");
+      if (e.procesadoAt != null) return;
+      await tx
+        .update(schema.webhookEvento)
+        .set({
+          fallidoAt: ahora,
+          resultado: sanitizarError(input.resultado),
+          reprocesoProximoAt: new Date(ahora.getTime() + esperaReprocesoMs(e.intentos)),
+        })
+        .where(
+          and(
+            eq(schema.webhookEvento.proveedor, input.proveedor),
+            eq(schema.webhookEvento.eventoId, eventoId),
+          ),
+        );
+    });
+  } catch (error) {
+    throw traducirErrorPago(error);
+  }
+}
+
+export interface WebhookAReprocesar {
+  eventoId: string;
+  paymentId: string;
+  userId: string | null;
+  /** Pass number (≥ 1): the jobId of the queue must differ from the failed one. */
+  intento: number;
+}
+
+/**
+ * One reconciliation pass over the `fallido` events (S3). Returns the ones due (`reproceso_proximo_at`
+ * reached, received less than 72 h ago, with a `payment_id`), up to `limite`, and reschedules each
+ * one with the next backoff right away — it is a lease: if the caller dies before enqueueing, the
+ * event is simply tried again at the new time; it only stops being `fallido` when a job closes it.
+ * Events older than 72 h are abandoned: returned ONCE in `abandonados` (the alert) and never
+ * reprocessed by this pass again (a redelivery from MP still can). Concurrent callers never get
+ * the same event (`FOR UPDATE SKIP LOCKED`).
+ */
+export async function reclamarWebhooksFallidos(
+  db: Db,
+  input: { ahora: Date; limite: number },
+): Promise<{ reprocesar: WebhookAReprocesar[]; abandonados: string[] }> {
+  const ahora = validarAhora(input.ahora);
+  const limite = validarLimite(input.limite);
+  const desde = new Date(ahora.getTime() - RECONCILIACION_PLAZO_MS);
+  const pendiente = and(
+    isNotNull(schema.webhookEvento.fallidoAt),
+    isNull(schema.webhookEvento.procesadoAt),
+    isNull(schema.webhookEvento.abandonadoAt),
+  );
+  try {
+    return await db.transaction(async (tx) => {
+      const abandonados = await tx
+        .update(schema.webhookEvento)
+        .set({ abandonadoAt: ahora })
+        .where(and(pendiente, lte(schema.webhookEvento.recibidoAt, desde)))
+        .returning({ eventoId: schema.webhookEvento.eventoId });
+      const due = await tx
+        .select({
+          id: schema.webhookEvento.id,
+          eventoId: schema.webhookEvento.eventoId,
+          paymentId: schema.webhookEvento.paymentId,
+          userId: schema.webhookEvento.mpUserId,
+          intentos: schema.webhookEvento.reprocesoIntentos,
+        })
+        .from(schema.webhookEvento)
+        .where(
+          and(
+            pendiente,
+            gt(schema.webhookEvento.recibidoAt, desde),
+            isNotNull(schema.webhookEvento.paymentId),
+            lte(schema.webhookEvento.reprocesoProximoAt, ahora),
+          ),
+        )
+        .orderBy(asc(schema.webhookEvento.reprocesoProximoAt), asc(schema.webhookEvento.id))
+        .limit(limite)
+        .for("update", { skipLocked: true });
+      const reprocesar: WebhookAReprocesar[] = [];
+      for (const e of due) {
+        const intento = e.intentos + 1;
+        await tx
+          .update(schema.webhookEvento)
+          .set({
+            reprocesoIntentos: intento,
+            reprocesoProximoAt: new Date(ahora.getTime() + esperaReprocesoMs(intento)),
+          })
+          .where(eq(schema.webhookEvento.id, e.id));
+        reprocesar.push({
+          eventoId: e.eventoId,
+          paymentId: e.paymentId as string,
+          userId: e.userId,
+          intento,
+        });
+      }
+      return { reprocesar, abandonados: abandonados.map((a) => a.eventoId) };
+    });
   } catch (error) {
     throw traducirErrorPago(error);
   }
