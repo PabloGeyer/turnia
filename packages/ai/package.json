@@ -12,6 +12,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
+    "eval": "tsc -p tsconfig.evals.json && node node_modules/.cache/evals/evals/run.js",
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
