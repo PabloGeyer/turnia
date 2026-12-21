@@ -1675,6 +1675,43 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "payment_id": {
+          "name": "payment_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "mp_user_id": {
+          "name": "mp_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "fallido_at": {
+          "name": "fallido_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reproceso_intentos": {
+          "name": "reproceso_intentos",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "reproceso_proximo_at": {
+          "name": "reproceso_proximo_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "abandonado_at": {
+          "name": "abandonado_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -1698,6 +1735,22 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "webhook_evento_fallido_idx": {
+          "name": "webhook_evento_fallido_idx",
+          "columns": [
+            {
+              "expression": "reproceso_proximo_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"webhook_evento\".\"fallido_at\" IS NOT NULL AND \"webhook_evento\".\"procesado_at\" IS NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {},
@@ -1705,6 +1758,22 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
+        "webhook_evento_payment_id_check": {
+          "name": "webhook_evento_payment_id_check",
+          "value": "\"webhook_evento\".\"payment_id\" IS NULL OR \"webhook_evento\".\"payment_id\" ~ '^[A-Za-z0-9_-]{1,64}$'"
+        },
+        "webhook_evento_user_id_check": {
+          "name": "webhook_evento_user_id_check",
+          "value": "\"webhook_evento\".\"mp_user_id\" IS NULL OR \"webhook_evento\".\"mp_user_id\" ~ '^[0-9]{1,20}$'"
+        },
+        "webhook_evento_estado_check": {
+          "name": "webhook_evento_estado_check",
+          "value": "\"webhook_evento\".\"procesado_at\" IS NULL OR \"webhook_evento\".\"fallido_at\" IS NULL"
+        },
+        "webhook_evento_reproceso_check": {
+          "name": "webhook_evento_reproceso_check",
+          "value": "\"webhook_evento\".\"reproceso_intentos\" >= 0"
+        },
         "webhook_evento_proveedor_check": {
           "name": "webhook_evento_proveedor_check",
           "value": "\"webhook_evento\".\"proveedor\" = 'mercadopago'"

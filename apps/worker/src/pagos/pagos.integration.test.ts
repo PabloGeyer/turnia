@@ -34,6 +34,7 @@ import { crearConexionRedis } from "../ejemplo.js";
 import { createHealthServer } from "../health.js";
 import { crearSistemaPagos, type SistemaPagos } from "./cola.js";
 import { ejecutarCrearLinkSena } from "./crear-link.js";
+import { ejecutarReconciliar } from "./reconciliar.js";
 import { ejecutarReembolsos, ejecutarReintentos } from "./reembolsos.js";
 import { ejecutarVencer } from "./vencer.js";
 import { crearManejadorWebhook, eventoIdDe, WEBHOOK_PATH } from "./webhook.js";
@@ -312,8 +313,14 @@ beforeEach(async () => {
   const manejador = crearManejadorWebhook({
     secret: SECRETO,
     ahora: () => Date.now(),
-    registrar: (eventoId) =>
-      registrarWebhookEvento(workerDb, { proveedor: "mercadopago", eventoId, ahora: new Date() }),
+    registrar: (e) =>
+      registrarWebhookEvento(workerDb, {
+        proveedor: "mercadopago",
+        eventoId: e.eventoId,
+        paymentId: e.paymentId,
+        userId: e.userId,
+        ahora: reloj,
+      }),
     encolar: (e) => sistema.encolarEvento(e),
     log,
   });
@@ -350,7 +357,7 @@ async function entregar(paymentId: string, userId: string, requestId = randomUUI
       user_id: userId,
     }),
   });
-  return { res, eventoId: eventoIdDe(paymentId, requestId) };
+  return { res, eventoId: eventoIdDe(paymentId, requestId, userId), requestId };
 }
 
 async function esperarProcesado(eventoId: string, ms = 10_000): Promise<string | null> {
@@ -363,6 +370,16 @@ async function esperarProcesado(eventoId: string, ms = 10_000): Promise<string |
     await new Promise((r) => setTimeout(r, 25));
   }
   throw new Error("el evento no se procesó a tiempo");
+}
+
+async function esperarFallido(eventoId: string, ms = 10_000) {
+  const limite = Date.now() + ms;
+  while (Date.now() < limite) {
+    const [f] = await q("select * from webhook_evento where evento_id = $1", [eventoId]);
+    if (f?.fallido_at) return f;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error("el evento no quedó fallido a tiempo");
 }
 
 const textoLogs = () => JSON.stringify(logs);
@@ -540,7 +557,7 @@ describe("webhook → cola → confirmar pago (S1, S3, S4)", () => {
     expect(await turnoDe(turno.id)).toMatchObject({ estado: "pendiente_sena" });
   });
 
-  it("errores transitorios que no ceden: tras el último intento cierra el evento y deja una alerta", async () => {
+  it("errores transitorios que no ceden: tras el último intento el evento queda fallido (NO procesado) y deja una alerta", async () => {
     const t = await crearTenant();
     const { turno } = await reservar(t);
     const paymentId = await pagarEnMp(falso, t, turno.id, { fechaAprobacion: min(AHORA, 5) });
@@ -548,9 +565,13 @@ describe("webhook → cola → confirmar pago (S1, S3, S4)", () => {
 
     const { eventoId } = await entregar(paymentId, t.mpUserId);
 
-    expect(await esperarProcesado(eventoId)).toBe("reintentos_agotados");
+    expect(await esperarFallido(eventoId)).toMatchObject({
+      resultado: "reintentos_agotados",
+      procesado_at: null,
+    });
     expect(consultas).toHaveLength(3);
     expect(logs.some((l) => l.evento === "pago.webhook_agotado")).toBe(true);
+    expect(await turnoDe(turno.id)).toMatchObject({ estado: "pendiente_sena" });
   });
 
   it("renueva el token vencido, guarda el nuevo cifrado y consulta con el token nuevo", async () => {
@@ -658,7 +679,7 @@ describe("reembolsos (S7, S8)", () => {
     expect(falso.reembolsos[0]?.paymentId).toBe(paymentId);
   });
 
-  it("la clave de idempotencia del reembolso es estable por pago (un reintento no duplica en MP)", async () => {
+  it("la clave de idempotencia del reembolso es estable dentro de un intento y distinta en cada reintento tras un rechazo de MP", async () => {
     const t = await crearTenant();
     const { turno } = await pagadoYReservado(t);
     await cancelaNegocio(t, turno.id, min(AHORA, 60));
@@ -674,14 +695,42 @@ describe("reembolsos (S7, S8)", () => {
     falso.fallarReembolsos(true);
     await ejecutarReembolsos(deps());
     await ejecutarReintentos(deps());
+    await ejecutarReembolsos(deps());
+    await ejecutarReintentos(deps());
     falso.fallarReembolsos(false);
     await ejecutarReembolsos(deps());
 
-    expect(claves).toHaveLength(2);
-    expect(new Set(claves).size).toBe(1);
+    // Tres intentos, tres claves: reusar la del primero haría que MP repita el rechazo guardado.
+    expect(claves).toHaveLength(3);
+    expect(new Set(claves).size).toBe(3);
+    expect(claves.every((c) => c.length <= 64 && /^[A-Za-z0-9_-]+$/.test(c))).toBe(true);
     expect(await pagoDeTurno(turno.id)).toMatchObject([
-      { estado: "reembolsado", reembolso_intentos: 2 },
+      { estado: "reembolsado", reembolso_intentos: 3 },
     ]);
+    expect(falso.reembolsos).toHaveLength(1);
+  });
+
+  it("dentro de un mismo intento la clave es la misma (dos corridas a la vez: un solo reembolso en MP)", async () => {
+    const t = await crearTenant();
+    const { turno } = await pagadoYReservado(t);
+    await cancelaNegocio(t, turno.id, min(AHORA, 60));
+    const claves: string[] = [];
+    const original = proveedor.reembolsar;
+    proveedor = {
+      ...proveedor,
+      reembolsar: async (i) => {
+        claves.push(i.idempotencyKey);
+        await new Promise((r) => setTimeout(r, 30));
+        return original(i);
+      },
+    };
+
+    await Promise.all([ejecutarReembolsos(deps()), ejecutarReembolsos(deps())]);
+
+    expect(claves).toHaveLength(2);
+    expect(claves[0]).toBe(claves[1]);
+    expect(falso.reembolsos).toHaveLength(1);
+    expect(await pagoDeTurno(turno.id)).toMatchObject([{ estado: "reembolsado" }]);
   });
 
   it("un reembolso que falla se reintenta hasta 5 veces; después queda agotado, con alerta y sin más llamadas a MP", async () => {
@@ -748,9 +797,9 @@ describe("reembolso inmediato", () => {
       reintentos: { intentos: 3, esperaMs: 20 },
     });
     try {
-      const eventoId = eventoIdDe(paymentId, "req-auto");
+      const eventoId = eventoIdDe(paymentId, "req-auto", t.mpUserId);
       await registrarWebhookEvento(workerDb, { proveedor: "mercadopago", eventoId, ahora: reloj });
-      await auto.encolarEvento({ eventoId, paymentId, userId: t.mpUserId });
+      await auto.encolarEvento({ eventoId, paymentId, userId: t.mpUserId, intento: 0 });
       expect(await esperarProcesado(eventoId)).toBe("tardio");
 
       const limite = Date.now() + 10_000;
@@ -768,13 +817,18 @@ describe("reembolso inmediato", () => {
 });
 
 describe("programación de jobs repetibles", () => {
-  it("programar() deja vencer-pendientes, reembolsos y reintentar-reembolsos como repetibles e idempotentes", async () => {
+  it("programar() deja vencer-pendientes, reembolsos, reintentar-reembolsos y reconciliar-webhooks como repetibles e idempotentes", async () => {
     await sistema.programar();
     await sistema.programar();
 
     const schedulers = await sistema.queue.getJobSchedulers();
     const nombres = schedulers.map(({ name }) => name).sort();
-    expect(nombres).toEqual(["reembolsos", "reintentar-reembolsos", "vencer-pendientes"]);
+    expect(nombres).toEqual([
+      "reconciliar-webhooks",
+      "reembolsos",
+      "reintentar-reembolsos",
+      "vencer-pendientes",
+    ]);
     expect(schedulers.find(({ name }) => name === "vencer-pendientes")?.every).toBe(60_000);
   });
 });
@@ -1018,5 +1072,195 @@ describe("crear-link-sena (S1, S5)", () => {
     ).rejects.toMatchObject({ name: "UnrecoverableError" });
     expect(creaciones).toEqual([]);
     expect((await pagoDeTurno(turno.id))[0]).toMatchObject({ link_pago: null });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fixes de la verificación de T4/T5
+// ---------------------------------------------------------------------------
+
+describe("un webhook cuyos reintentos se agotaron NO es final (S3)", () => {
+  async function agotado() {
+    const t = await crearTenant();
+    const { turno } = await reservar(t);
+    const paymentId = await pagarEnMp(falso, t, turno.id, { fechaAprobacion: min(AHORA, 5) });
+    reloj = min(AHORA, 6);
+    for (let i = 0; i < 3; i++) fallosConsulta.push(new ErrorPagos("red", "Sin conexión"));
+    const entrega = await entregar(paymentId, t.mpUserId);
+    await esperarFallido(entrega.eventoId);
+    expect(consultas).toHaveLength(3);
+    return { t, turno, paymentId, ...entrega };
+  }
+
+  it("la reentrega de MP lo reprocesa: el cliente que pagó termina con su turno confirmado", async () => {
+    const { t, turno, paymentId, eventoId, requestId } = await agotado();
+    expect(await turnoDe(turno.id)).toMatchObject({ estado: "pendiente_sena" });
+
+    // MP vuelve y reenvía la MISMA notificación (mismo x-request-id).
+    const otra = await entregar(paymentId, t.mpUserId, requestId);
+
+    expect(otra.res.status).toBe(200);
+    expect(otra.eventoId).toBe(eventoId);
+    expect(await esperarProcesado(eventoId)).toBe("confirmado");
+    expect(await turnoDe(turno.id)).toMatchObject({ estado: "reservado" });
+    expect(
+      (await q("select fallido_at from webhook_evento where evento_id = $1", [eventoId]))[0],
+    ).toMatchObject({ fallido_at: null });
+    // Una vez procesado, otra reentrega ya no hace nada.
+    const antes = consultas.length;
+    await entregar(paymentId, t.mpUserId, requestId);
+    expect(consultas).toHaveLength(antes);
+  });
+
+  it("la reconciliación lo recupera cuando MP vuelve, sin esperar reenvíos", async () => {
+    const { turno, eventoId } = await agotado();
+
+    // Todavía no toca (5 min de espera desde el fallo).
+    reloj = min(AHORA, 8);
+    expect(await ejecutarReconciliar(deps(), (e) => sistema.encolarEvento(e))).toEqual({
+      reprocesados: 0,
+      abandonados: 0,
+    });
+    expect(await turnoDe(turno.id)).toMatchObject({ estado: "pendiente_sena" });
+
+    reloj = min(AHORA, 12);
+    expect(await ejecutarReconciliar(deps(), (e) => sistema.encolarEvento(e))).toEqual({
+      reprocesados: 1,
+      abandonados: 0,
+    });
+    expect(await esperarProcesado(eventoId)).toBe("confirmado");
+    expect(await turnoDe(turno.id)).toMatchObject({ estado: "reservado" });
+    // Ya cerrado: la próxima pasada no encuentra nada.
+    reloj = min(AHORA, 60 * 24);
+    expect((await ejecutarReconciliar(deps(), (e) => sistema.encolarEvento(e))).reprocesados).toBe(
+      0,
+    );
+  });
+
+  it("si MP sigue caído la reconciliación vuelve a intentar con más espera (backoff) y no pierde el evento", async () => {
+    const { turno, eventoId } = await agotado();
+    for (let i = 0; i < 3; i++) fallosConsulta.push(new ErrorPagos("red", "Sin conexión"));
+
+    reloj = min(AHORA, 12);
+    await ejecutarReconciliar(deps(), (e) => sistema.encolarEvento(e));
+    const f1 = await (async () => {
+      const limite = Date.now() + 10_000;
+      for (;;) {
+        const [f] = await q("select * from webhook_evento where evento_id = $1", [eventoId]);
+        if (f && Number(f.reproceso_intentos) >= 1 && consultas.length >= 6) return f;
+        if (Date.now() > limite) throw new Error("el reproceso no corrió");
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    })();
+    expect(f1.procesado_at).toBeNull();
+    expect(f1.fallido_at).not.toBeNull();
+    expect(await turnoDe(turno.id)).toMatchObject({ estado: "pendiente_sena" });
+
+    // Más tarde, con MP de vuelta, se recupera.
+    reloj = min(AHORA, 29);
+    await ejecutarReconciliar(deps(), (e) => sistema.encolarEvento(e));
+    expect(await esperarProcesado(eventoId)).toBe("confirmado");
+  });
+
+  it("pasadas las 72 h se abandona con una sola alerta sin datos del cliente y no se reprocesa más", async () => {
+    const { eventoId } = await agotado();
+    const consultasAntes = consultas.length;
+    reloj = new Date(AHORA.getTime() + 73 * 3_600_000);
+
+    const r = await ejecutarReconciliar(deps(), (e) => sistema.encolarEvento(e));
+    await ejecutarReconciliar(deps(), (e) => sistema.encolarEvento(e));
+
+    expect(r).toEqual({ reprocesados: 0, abandonados: 1 });
+    const alertas = logs.filter((l) => l.evento === "pago.webhook_abandonado");
+    expect(alertas).toHaveLength(1);
+    expect(alertas[0]?.datos).toEqual({ eventoId });
+    expect(textoLogs()).not.toContain(CLIENTE.telefono);
+    expect(textoLogs()).not.toContain(CLIENTE.nombre);
+    expect(consultas).toHaveLength(consultasAntes);
+  });
+});
+
+describe("el user_id del cuerpo no puede quemar el evento real (S3)", () => {
+  it("una reentrega capturada y reenviada con otro user_id es otro evento; el real se procesa igual", async () => {
+    const t = await crearTenant();
+    const { turno } = await reservar(t);
+    const paymentId = await pagarEnMp(falso, t, turno.id, { fechaAprobacion: min(AHORA, 5) });
+    reloj = min(AHORA, 6);
+    const requestId = randomUUID();
+
+    // El atacante reenvía lo capturado (firma válida, x-request-id igual) con otro user_id.
+    const forjado = await entregar(paymentId, "999999", requestId);
+    expect(await esperarProcesado(forjado.eventoId)).toBe("cuenta_desconocida");
+
+    const real = await entregar(paymentId, t.mpUserId, requestId);
+    expect(real.eventoId).not.toBe(forjado.eventoId);
+    expect(await esperarProcesado(real.eventoId)).toBe("confirmado");
+    expect(await turnoDe(turno.id)).toMatchObject({ estado: "reservado" });
+  });
+});
+
+describe("la misma cuenta de MP conectada en dos negocios (S3)", () => {
+  async function dosNegociosMismaCuenta() {
+    const a = await crearTenant();
+    const b = await crearTenant();
+    await q("update mp_cuenta set mp_user_id = $1 where negocio_id = $2", [
+      a.mpUserId,
+      b.negocioId,
+    ]);
+    await conectarMp(a.negocioId, a.mpUserId, {
+      expiraAt: min(AHORA, 60 * 24 * 30),
+      access: "falso-access-a",
+    });
+    await conectarMp(b.negocioId, a.mpUserId, {
+      expiraAt: min(AHORA, 60 * 24 * 30),
+      access: "falso-access-b",
+    });
+    const primero = [a, b].sort((x, y) => x.negocioId.localeCompare(y.negocioId))[0] as Tenant;
+    return { a, b, tokenPrimero: primero === a ? "falso-access-a" : "falso-access-b" };
+  }
+
+  it("el pago se confirma en el negocio de su external_reference, sea cual sea el que se consulte primero", async () => {
+    const { a, b, tokenPrimero } = await dosNegociosMismaCuenta();
+    for (const t of [a, b]) {
+      const { turno } = await reservar(t, t === a ? "10:00" : "11:00");
+      const paymentId = await pagarEnMp(falso, t, turno.id, { fechaAprobacion: min(AHORA, 5) });
+      reloj = min(AHORA, 6);
+
+      const { eventoId } = await entregar(paymentId, a.mpUserId);
+
+      expect(await esperarProcesado(eventoId)).toBe("confirmado");
+      expect(await turnoDe(turno.id)).toMatchObject({ estado: "reservado" });
+      expect((await pagoDeTurno(turno.id))[0]).toMatchObject({ estado: "aprobado" });
+    }
+    // Se consultó con el token de un negocio de esa cuenta (el primero, determinístico).
+    expect(consultas).toEqual([tokenPrimero, tokenPrimero]);
+  });
+
+  it("una referencia a un negocio que NO comparte esa cuenta es una referencia inválida", async () => {
+    const { a } = await dosNegociosMismaCuenta();
+    const ajeno = await crearTenant();
+    const { turno } = await reservar(ajeno, "12:00");
+    const paymentId = await pagarEnMp(falso, ajeno, turno.id, { fechaAprobacion: min(AHORA, 5) });
+    reloj = min(AHORA, 6);
+
+    const { eventoId } = await entregar(paymentId, a.mpUserId);
+
+    expect(await esperarProcesado(eventoId)).toBe("referencia_invalida");
+    expect(await turnoDe(turno.id)).toMatchObject({ estado: "pendiente_sena" });
+  });
+
+  it("si el token del primer negocio ya no sirve, prueba con el otro de la misma cuenta", async () => {
+    const { a, b, tokenPrimero } = await dosNegociosMismaCuenta();
+    const { turno } = await reservar(b, "13:00");
+    const paymentId = await pagarEnMp(falso, b, turno.id, { fechaAprobacion: min(AHORA, 5) });
+    reloj = min(AHORA, 6);
+    fallosConsulta.push(new ErrorPagos("token_invalido", "Token inválido", 401));
+
+    const { eventoId } = await entregar(paymentId, a.mpUserId);
+
+    expect(await esperarProcesado(eventoId)).toBe("confirmado");
+    expect(consultas).toHaveLength(2);
+    expect(consultas[0]).toBe(tokenPrimero);
+    expect(consultas[1]).not.toBe(tokenPrimero);
   });
 });

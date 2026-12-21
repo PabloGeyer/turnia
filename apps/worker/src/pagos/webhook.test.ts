@@ -28,7 +28,9 @@ async function armar(
   o: {
     secreto?: string | undefined;
     maxBytes?: number;
-    registrar?: (id: string) => Promise<{ nuevo: boolean; procesado: boolean }>;
+    registrar?: (
+      e: EventoPago,
+    ) => Promise<{ nuevo: boolean; procesado: boolean; intento?: number }>;
     encolar?: (e: EventoPago) => Promise<void>;
   } = {},
 ): Promise<Armado> {
@@ -40,10 +42,10 @@ async function armar(
     ...(o.maxBytes === undefined ? {} : { maxBytes: o.maxBytes }),
     registrar:
       o.registrar ??
-      (async (id) => {
-        const nuevo = !registrados.includes(id);
-        registrados.push(id);
-        return { nuevo, procesado: false };
+      (async (e) => {
+        const nuevo = !registrados.includes(e.eventoId);
+        registrados.push(e.eventoId);
+        return { nuevo, procesado: false, intento: 0 };
       }),
     encolar:
       o.encolar ??
@@ -96,16 +98,56 @@ describe(`POST ${WEBHOOK_PATH}`, () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: "ok" });
-    expect(t.registrados).toEqual([eventoIdDe("123456", "req-1")]);
+    expect(t.registrados).toEqual([eventoIdDe("123456", "req-1", "9988")]);
     expect(t.encolados).toEqual([
-      { eventoId: eventoIdDe("123456", "req-1"), paymentId: "123456", userId: "9988" },
+      {
+        eventoId: eventoIdDe("123456", "req-1", "9988"),
+        paymentId: "123456",
+        userId: "9988",
+        intento: 0,
+      },
     ]);
   });
 
   it("el eventoId es un id seguro para la base (hex, ≤ 64) y estable", () => {
-    expect(eventoIdDe("123456", "req-1")).toMatch(/^[0-9a-f]{64}$/);
-    expect(eventoIdDe("123456", "req-1")).toBe(eventoIdDe("123456", "req-1"));
-    expect(eventoIdDe("123456", "req-1")).not.toBe(eventoIdDe("123456", "req-2"));
+    expect(eventoIdDe("123456", "req-1", "9988")).toMatch(/^[0-9a-f]{64}$/);
+    expect(eventoIdDe("123456", "req-1", "9988")).toBe(eventoIdDe("123456", "req-1", "9988"));
+    expect(eventoIdDe("123456", "req-1", "9988")).not.toBe(eventoIdDe("123456", "req-2", "9988"));
+  });
+
+  it("el user_id del cuerpo forma parte del eventoId: un reenvío firmado con otro user_id no pisa el evento real (S3)", () => {
+    const real = eventoIdDe("123456", "req-1", "9988");
+    expect(eventoIdDe("123456", "req-1", "1111")).not.toBe(real);
+    expect(eventoIdDe("123456", "req-1", null)).not.toBe(real);
+    expect(eventoIdDe("123456", "req-1", null)).toMatch(/^[0-9a-f]{64}$/);
+    expect(eventoIdDe("123456", "req-1", null)).toBe(eventoIdDe("123456", "req-1", null));
+  });
+
+  it("la misma firma con otro user_id registra otro evento (el real sigue intacto)", async () => {
+    const t = await armar();
+
+    expect((await post(t.base)).status).toBe(200);
+    const forjado = await post(t.base, {
+      body: { type: "payment", data: { id: "123456" }, user_id: "1111" },
+    });
+
+    expect(forjado.status).toBe(200);
+    expect(t.registrados).toEqual([
+      eventoIdDe("123456", "req-1", "9988"),
+      eventoIdDe("123456", "req-1", "1111"),
+    ]);
+  });
+
+  it("la reentrega de un evento fallido se encola con el intento que devuelve el registro", async () => {
+    const t = await armar({
+      registrar: async () => ({ nuevo: false, procesado: false, intento: 2 }),
+    });
+
+    expect((await post(t.base)).status).toBe(200);
+
+    expect(t.encolados).toMatchObject([
+      { eventoId: eventoIdDe("123456", "req-1", "9988"), intento: 2 },
+    ]);
   });
 
   it("entrega repetida sin procesar: 200 y se encola con el mismo eventoId (la cola lo colapsa)", async () => {
@@ -115,8 +157,8 @@ describe(`POST ${WEBHOOK_PATH}`, () => {
     expect((await post(t.base)).status).toBe(200);
 
     expect(t.encolados.map((e) => e.eventoId)).toEqual([
-      eventoIdDe("123456", "req-1"),
-      eventoIdDe("123456", "req-1"),
+      eventoIdDe("123456", "req-1", "9988"),
+      eventoIdDe("123456", "req-1", "9988"),
     ]);
   });
 

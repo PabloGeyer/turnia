@@ -1408,6 +1408,7 @@ describe("webhook_evento: idempotencia de entregas (S3)", () => {
     ).toEqual({
       nuevo: true,
       procesado: false,
+      intento: 0,
     });
     // Un crash antes de cerrar: la repetición debe reprocesar.
     expect(
@@ -1415,6 +1416,7 @@ describe("webhook_evento: idempotencia de entregas (S3)", () => {
     ).toEqual({
       nuevo: false,
       procesado: false,
+      intento: 0,
     });
     await cerrarWebhookEvento(workerDb, {
       proveedor: "mercadopago",
@@ -1427,6 +1429,7 @@ describe("webhook_evento: idempotencia de entregas (S3)", () => {
     ).toEqual({
       nuevo: false,
       procesado: true,
+      intento: 0,
     });
     const filas = await q("select * from webhook_evento where evento_id = $1", [eventoId]);
     expect(filas).toHaveLength(1);

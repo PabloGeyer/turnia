@@ -1,7 +1,7 @@
 import { cifrarToken, descifrarToken } from "@turnia/core";
 import { schema } from "@turnia/db";
 import type { ProveedorPagos } from "@turnia/pagos";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { FalloPermanente } from "./errores.js";
 import type { LogPagos } from "./webhook.js";
@@ -21,13 +21,17 @@ export interface DepsPagos {
 /** Refresh the access token when it expires within this margin. */
 const MARGEN_EXPIRACION_MS = 5 * 60_000;
 
-/** The negocio that connected this Mercado Pago account, or null. */
-export async function negocioDeMpUser(db: WorkerDb, mpUserId: string): Promise<string | null> {
-  const [fila] = await db
+/**
+ * Every negocio that connected this Mercado Pago account (the same seller can be connected to more
+ * than one negocio), in a stable order. Empty when none did.
+ */
+export async function negociosDeMpUser(db: WorkerDb, mpUserId: string): Promise<string[]> {
+  const filas = await db
     .select({ negocioId: schema.mpCuenta.negocioId })
     .from(schema.mpCuenta)
-    .where(eq(schema.mpCuenta.mpUserId, mpUserId));
-  return fila?.negocioId ?? null;
+    .where(eq(schema.mpCuenta.mpUserId, mpUserId))
+    .orderBy(asc(schema.mpCuenta.negocioId));
+  return filas.map((f) => f.negocioId);
 }
 
 /**

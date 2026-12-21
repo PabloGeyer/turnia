@@ -74,9 +74,19 @@ CREATE TABLE "webhook_evento" (
 	"recibido_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"procesado_at" timestamp with time zone,
 	"resultado" text,
+	"payment_id" text,
+	"mp_user_id" text,
+	"fallido_at" timestamp with time zone,
+	"reproceso_intentos" integer DEFAULT 0 NOT NULL,
+	"reproceso_proximo_at" timestamp with time zone,
+	"abandonado_at" timestamp with time zone,
 	CONSTRAINT "webhook_evento_proveedor_check" CHECK ("webhook_evento"."proveedor" = 'mercadopago'),
 	CONSTRAINT "webhook_evento_evento_id_check" CHECK (length("webhook_evento"."evento_id") BETWEEN 1 AND 128),
-	CONSTRAINT "webhook_evento_resultado_check" CHECK (length("webhook_evento"."resultado") <= 100)
+	CONSTRAINT "webhook_evento_resultado_check" CHECK (length("webhook_evento"."resultado") <= 100),
+	CONSTRAINT "webhook_evento_payment_id_check" CHECK ("webhook_evento"."payment_id" IS NULL OR "webhook_evento"."payment_id" ~ '^[A-Za-z0-9_-]{1,64}$'),
+	CONSTRAINT "webhook_evento_user_id_check" CHECK ("webhook_evento"."mp_user_id" IS NULL OR "webhook_evento"."mp_user_id" ~ '^[0-9]{1,20}$'),
+	CONSTRAINT "webhook_evento_estado_check" CHECK ("webhook_evento"."procesado_at" IS NULL OR "webhook_evento"."fallido_at" IS NULL),
+	CONSTRAINT "webhook_evento_reproceso_check" CHECK ("webhook_evento"."reproceso_intentos" >= 0)
 );
 --> statement-breakpoint
 ALTER TABLE "config_turnos" ADD COLUMN "sena_plazo_pago_minutos" integer DEFAULT 30 NOT NULL;--> statement-breakpoint
@@ -89,6 +99,7 @@ CREATE INDEX "pago_negocio_idx" ON "pago" USING btree ("negocio_id");--> stateme
 CREATE UNIQUE INDEX "pago_turno_vigente_unique" ON "pago" USING btree ("turno_id") WHERE "pago"."estado" IN ('pendiente', 'aprobado');--> statement-breakpoint
 CREATE INDEX "pago_reembolso_pendiente_idx" ON "pago" USING btree ("reembolso_solicitado_at") WHERE "pago"."estado" = 'reembolso_pendiente';--> statement-breakpoint
 CREATE UNIQUE INDEX "webhook_evento_proveedor_evento_unique" ON "webhook_evento" USING btree ("proveedor","evento_id");--> statement-breakpoint
+CREATE INDEX "webhook_evento_fallido_idx" ON "webhook_evento" USING btree ("reproceso_proximo_at") WHERE "webhook_evento"."fallido_at" IS NOT NULL AND "webhook_evento"."procesado_at" IS NULL;--> statement-breakpoint
 CREATE INDEX "turno_pendiente_vence_idx" ON "turno" USING btree ("vence_at") WHERE "turno"."estado" = 'pendiente_sena';--> statement-breakpoint
 ALTER TABLE "config_turnos" ADD CONSTRAINT "config_turnos_sena_plazo_check" CHECK ("config_turnos"."sena_plazo_pago_minutos" BETWEEN 5 AND 1440);--> statement-breakpoint
 ALTER TABLE "turno" ADD CONSTRAINT "turno_vence_at_check" CHECK (("turno"."estado" = 'pendiente_sena') = ("turno"."vence_at" IS NOT NULL));--> statement-breakpoint
@@ -492,7 +503,11 @@ CREATE POLICY servicio_worker_select ON servicio FOR SELECT TO turnia_worker USI
 --> statement-breakpoint
 
 -- webhook_evento: global, solo turnia_worker. turnia_app no tiene GRANT ni politica.
-GRANT SELECT, INSERT, UPDATE (procesado_at, resultado) ON webhook_evento TO turnia_worker;
+-- fallido_at / reproceso_* / abandonado_at: un evento cuyos reintentos se agotaron queda "fallido"
+-- (no final) y la reconciliacion lo reintenta con backoff hasta 72 h.
+GRANT SELECT, INSERT, UPDATE (procesado_at, resultado, fallido_at, reproceso_intentos,
+                              reproceso_proximo_at, abandonado_at)
+  ON webhook_evento TO turnia_worker;
 --> statement-breakpoint
 CREATE POLICY webhook_evento_worker_select ON webhook_evento FOR SELECT TO turnia_worker USING (true);
 --> statement-breakpoint

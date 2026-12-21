@@ -244,7 +244,7 @@ web) ya verificó el pago contra la API de MP con el token del negocio.
 | `config_turnos.sena_plazo_pago_minutos` | Plazo de pago, 30 por defecto, CHECK 5..1440 (S6). Todavía no lo expone `ConfigNegocio` de `@turnia/core` (el asistente no lo configura). |
 | `mp_cuenta` | 1:1 con `negocio`: `mp_user_id`, `access_token_cifrado`, `refresh_token_cifrado`, `expira_at`, `conectado_at`, `scope`. |
 | `pago` | `negocio_id`, `turno_id` (FK compuesta al mismo negocio; **un solo pago vigente por turno**: índice único parcial `pago_turno_vigente_unique` sobre `turno_id` `WHERE estado IN ('pendiente','aprobado')`), `proveedor` (`mercadopago`), `preferencia_id`, `mp_payment_id` (`UNIQUE(proveedor, mp_payment_id)`), `monto` (entero, = `turno.sena_monto`), `estado`, `aprobado_at`, `reembolso_motivo`/`reembolso_solicitado_at`/`reembolso_id`/`reembolsado_at`, `reembolso_intentos` (entero, 0 por defecto), `ultimo_error` (código corto, ≤ 100). |
-| `webhook_evento` | `proveedor`, `evento_id`, `recibido_at`, `procesado_at`, `resultado`; `UNIQUE(proveedor, evento_id)` para idempotencia. Global (sin negocio). |
+| `webhook_evento` | `proveedor`, `evento_id`, `recibido_at`, `procesado_at`, `resultado`; `UNIQUE(proveedor, evento_id)` para idempotencia. Global (sin negocio). Para reprocesar sin que MP reenvíe: `payment_id`, `mp_user_id`; y el estado **fallido** (reintentos agotados, no final): `fallido_at`, `reproceso_intentos`, `reproceso_proximo_at`, `abandonado_at` (CHECK: no puede estar `procesado_at` y `fallido_at` a la vez). |
 
 **Por qué no `ALTER TYPE ... ADD VALUE`.** El migrador de Drizzle corre todas las migraciones pendientes en una
 sola transacción y Postgres no deja usar un valor de enum recién agregado en esa misma transacción (55P04); la
@@ -265,7 +265,7 @@ limita son los GRANTs por columna:
 
 | Tabla | `turnia_worker` | `turnia_app` |
 |---|---|---|
-| `webhook_evento` | `SELECT`, `INSERT`, `UPDATE (procesado_at, resultado)`; sin `DELETE` | **nada** (`42501`, ni con tenant) |
+| `webhook_evento` | `SELECT`, `INSERT`, `UPDATE (procesado_at, resultado, fallido_at, reproceso_intentos, reproceso_proximo_at, abandonado_at)`; sin `DELETE` | **nada** (`42501`, ni con tenant) |
 | `mp_cuenta` | `SELECT (negocio_id, mp_user_id, access_token_cifrado, refresh_token_cifrado, expira_at)` y `UPDATE (access_token_cifrado, refresh_token_cifrado, expira_at)` (renovar tokens); no lee `scope` ni `conectado_at` | solo owners (`SELECT/INSERT/UPDATE/DELETE`) |
 | `pago` | `SELECT`; `UPDATE` de estado, `mp_payment_id`, `aprobado_at`, `reembolso_*`, `reembolso_intentos`, `ultimo_error`; `INSERT (negocio_id, turno_id, monto, estado, mp_payment_id, aprobado_at, reembolso_motivo, reembolso_solicitado_at, actualizado_at)` **solo** de pagos que nacen `reembolso_pendiente` con motivo `pago_duplicado`/`monto_distinto` (política `pago_worker_insert` + trigger); nunca `monto` (`42501`) | miembros: `SELECT`, `INSERT`; `UPDATE (estado, preferencia_id, turno_id, reembolso_motivo, reembolso_solicitado_at, actualizado_at)`, sin `DELETE` |
 | `turno` | `SELECT (id, negocio_id, profesional_id, servicio_id, inicio, fin, estado, sena_monto, vence_at, cancelado_at)` y `UPDATE (estado, cancelado_at, vence_at)`. **Sin** `cliente_nombre`, `cliente_telefono`, `precio`, `ocupado_hasta` ni `created_at`: `SELECT *` o leer el teléfono falla con `42501` | igual que antes (0008) |
@@ -352,9 +352,18 @@ cualquier otra salida de `pendiente_sena` y `reservado → pendiente_sena` se re
   los `reembolso_fallido` con menos de 5 intentos (para que el worker vuelva a pedir el reembolso a MP; llamarlo
   periódicamente). Los que ya gastaron los 5 intentos quedan `reembolso_fallido`, vuelven en `agotados` para
   informarlos (alerta / panel) y **no se reintentan más solos**.
-- `registrarWebhookEvento` / `cerrarWebhookEvento`: `UNIQUE(proveedor, evento_id)`. La entrega repetida devuelve
-  `nuevo: false`; si `procesado` es `false` el primer intento no terminó y hay que reprocesar (`confirmarPago` es
-  idempotente).
+- `registrarWebhookEvento` / `cerrarWebhookEvento`: `UNIQUE(proveedor, evento_id)`. Guarda `paymentId` y `userId` de la
+  entrega (para reprocesarla sin MP). La entrega repetida devuelve `nuevo: false`; si `procesado` es `false` el primer intento
+  no terminó y hay que reprocesar (`confirmarPago` es idempotente). Devuelve además `intento`: 0 en la primera pasada; si el
+  evento estaba `fallido`, la reentrega **empieza la pasada siguiente** (`intento` 1, 2…, para que su job no se colapse con el
+  fallido) y empuja el backoff de la reconciliación. `cerrarWebhookEvento` limpia el estado fallido.
+- **Un evento con los reintentos agotados NO es final** (el cliente pudo pagar): `marcarWebhookFallido` lo deja `fallido`
+  (`resultado` = código, `procesado_at` nulo) con la próxima pasada a `esperaReprocesoMs` (5 min, duplicando, tope 6 h).
+  `reclamarWebhooksFallidos(db, { ahora, limite })` → `{ reprocesar, abandonados }` es una pasada de reconciliación:
+  devuelve los vencidos (recibidos hace menos de 72 h, con `payment_id`) y los **reprograma ya** (es un lease: si quien llama
+  muere antes de encolar, se reintenta en la próxima fecha); los de más de 72 h salen **una sola vez** en `abandonados`
+  (la alerta) y no vuelven a reprocesarse por esta vía (una reentrega de MP todavía puede). Pasadas simultáneas no
+  reciben el mismo evento (`SKIP LOCKED`).
 
 **Concurrencia.** Todo camino que escribe `pago` bloquea primero la fila del `turno` (`FOR UPDATE`) y después la del
 pago: un solo orden de locks, sin deadlocks entre `confirmarPago`, `vencerPendientes`, `cancelarTurno`,

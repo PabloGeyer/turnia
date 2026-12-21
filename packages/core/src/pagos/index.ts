@@ -34,6 +34,11 @@ export {
   opcionesJobLinkSena,
   PayloadCrearLinkSena,
 } from "./link-sena.js";
+export {
+  esperaReprocesoMs,
+  RECONCILIACION_PLAZO_MS,
+  RECONCILIACION_TOPE_ESPERA_MS,
+} from "./reconciliacion.js";
 export { type DecisionReembolso, decidirReembolso, type MotivoReembolso } from "./reembolso.js";
 export { parsearReferencia, referenciaExterna } from "./referencia.js";
 export {

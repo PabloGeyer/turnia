@@ -1,5 +1,10 @@
-import { puedeReintentarReembolso, REEMBOLSO_INTENTOS_MAXIMO } from "@turnia/core";
-import { and, asc, desc, eq, inArray, lt, lte, sql } from "drizzle-orm";
+import {
+  esperaReprocesoMs,
+  puedeReintentarReembolso,
+  RECONCILIACION_PLAZO_MS,
+  REEMBOLSO_INTENTOS_MAXIMO,
+} from "@turnia/core";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import {
   conReintentos,
@@ -136,6 +141,14 @@ function validarAhora(valor: unknown): Date {
 function validarMonto(valor: unknown): number {
   if (typeof valor !== "number" || !Number.isSafeInteger(valor) || valor <= 0) {
     throw new PagoError("datos_invalidos", "monto debe ser un entero positivo (pesos)");
+  }
+  return valor;
+}
+
+/** Seller user id of Mercado Pago: digits only. */
+function validarUserIdMp(valor: unknown): string {
+  if (typeof valor !== "string" || !/^[0-9]{1,20}$/.test(valor)) {
+    throw new PagoError("datos_invalidos", "userId no es un identificador válido");
   }
   return valor;
 }
@@ -944,48 +957,100 @@ export interface EventoWebhook {
   nuevo: boolean;
   /** Already fully processed (only meaningful when `nuevo` is false). */
   procesado: boolean;
+  /**
+   * Which pass this delivery belongs to: 0 for the first one; a redelivery of a `fallido` event
+   * (retries exhausted, never closed) starts the next pass (1, 2…), so its job is not collapsed
+   * with the failed one in the queue. A redelivery of an event still in progress keeps the
+   * current number (the queue collapses the duplicate).
+   */
+  intento: number;
 }
 
 /**
- * Registers a webhook delivery (`UNIQUE(proveedor, evento_id)`). A repeated delivery returns
- * `nuevo: false`: when `procesado` is true the caller can ack and skip; when false the first
- * attempt never finished (crash) and the caller should process it again — `confirmarPago`
- * is idempotent, so reprocessing is safe.
+ * Registers a webhook delivery (`UNIQUE(proveedor, evento_id)`) with the ids needed to process it
+ * again later without MP (`paymentId`, seller `userId`). A repeated delivery returns `nuevo: false`:
+ * when `procesado` is true the caller can ack and skip; otherwise it must (re)enqueue with the
+ * returned `intento`. A `fallido` event (retries exhausted) is NEVER final: its redelivery starts
+ * the next pass and pushes the reconciliation backoff forward — `confirmarPago` is idempotent, so
+ * reprocessing is safe.
  */
 export async function registrarWebhookEvento(
   db: Db,
-  input: { proveedor: "mercadopago"; eventoId: string; ahora: Date },
+  input: {
+    proveedor: "mercadopago";
+    eventoId: string;
+    paymentId?: string;
+    userId?: string | null;
+    ahora: Date;
+  },
 ): Promise<EventoWebhook> {
   if (input.proveedor !== "mercadopago") {
     throw new PagoError("datos_invalidos", "proveedor no soportado");
   }
   const eventoId = validarIdExterno(input.eventoId, "eventoId");
+  const paymentId =
+    input.paymentId === undefined ? null : validarIdExterno(input.paymentId, "paymentId");
+  const userId = input.userId == null ? null : validarUserIdMp(input.userId);
   const ahora = validarAhora(input.ahora);
   try {
     return await db.transaction(async (tx) => {
       const [nuevo] = await tx
         .insert(schema.webhookEvento)
-        .values({ proveedor: input.proveedor, eventoId, recibidoAt: ahora })
+        .values({
+          proveedor: input.proveedor,
+          eventoId,
+          recibidoAt: ahora,
+          paymentId,
+          mpUserId: userId,
+        })
         .onConflictDoNothing()
         .returning({ id: schema.webhookEvento.id });
-      if (nuevo) return { nuevo: true, procesado: false };
+      if (nuevo) return { nuevo: true, procesado: false, intento: 0 };
       const [existente] = await tx
-        .select({ procesadoAt: schema.webhookEvento.procesadoAt })
+        .select({
+          procesadoAt: schema.webhookEvento.procesadoAt,
+          fallidoAt: schema.webhookEvento.fallidoAt,
+          intentos: schema.webhookEvento.reprocesoIntentos,
+        })
         .from(schema.webhookEvento)
         .where(
           and(
             eq(schema.webhookEvento.proveedor, input.proveedor),
             eq(schema.webhookEvento.eventoId, eventoId),
           ),
+        )
+        .for("update");
+      if (!existente) throw new Error("el evento desapareció");
+      if (existente.procesadoAt != null) {
+        return { nuevo: false, procesado: true, intento: existente.intentos };
+      }
+      if (existente.fallidoAt == null) {
+        return { nuevo: false, procesado: false, intento: existente.intentos };
+      }
+      const intento = existente.intentos + 1;
+      await tx
+        .update(schema.webhookEvento)
+        .set({
+          reprocesoIntentos: intento,
+          reprocesoProximoAt: new Date(ahora.getTime() + esperaReprocesoMs(intento)),
+        })
+        .where(
+          and(
+            eq(schema.webhookEvento.proveedor, input.proveedor),
+            eq(schema.webhookEvento.eventoId, eventoId),
+          ),
         );
-      return { nuevo: false, procesado: existente?.procesadoAt != null };
+      return { nuevo: false, procesado: false, intento };
     });
   } catch (error) {
     throw traducirErrorPago(error);
   }
 }
 
-/** Marks a webhook delivery as processed with a short result code (e.g. "confirmado"). Idempotent. */
+/**
+ * Marks a webhook delivery as processed with a short result code (e.g. "confirmado"). Idempotent.
+ * A previously `fallido` event stops being so.
+ */
 export async function cerrarWebhookEvento(
   db: Db,
   input: { proveedor: "mercadopago"; eventoId: string; resultado: string; ahora: Date },
@@ -998,7 +1063,12 @@ export async function cerrarWebhookEvento(
   try {
     const filas = await db
       .update(schema.webhookEvento)
-      .set({ procesadoAt: ahora, resultado: sanitizarError(input.resultado) })
+      .set({
+        procesadoAt: ahora,
+        resultado: sanitizarError(input.resultado),
+        fallidoAt: null,
+        reprocesoProximoAt: null,
+      })
       .where(
         and(
           eq(schema.webhookEvento.proveedor, input.proveedor),
@@ -1007,6 +1077,137 @@ export async function cerrarWebhookEvento(
       )
       .returning({ id: schema.webhookEvento.id });
     if (filas.length === 0) throw new PagoError("pago_no_encontrado", "El evento no existe");
+  } catch (error) {
+    throw traducirErrorPago(error);
+  }
+}
+
+/**
+ * The retries of an event are exhausted (MP unreachable, database down…) but it was NOT handled:
+ * the client may have paid. It stays `fallido` — never `procesado` — with the code in `resultado`
+ * and the next reconciliation pass scheduled with backoff (`esperaReprocesoMs`). A no-op for an
+ * event that was meanwhile processed.
+ */
+export async function marcarWebhookFallido(
+  db: Db,
+  input: { proveedor: "mercadopago"; eventoId: string; resultado: string; ahora: Date },
+): Promise<void> {
+  if (input.proveedor !== "mercadopago") {
+    throw new PagoError("datos_invalidos", "proveedor no soportado");
+  }
+  const eventoId = validarIdExterno(input.eventoId, "eventoId");
+  const ahora = validarAhora(input.ahora);
+  try {
+    await db.transaction(async (tx) => {
+      const [e] = await tx
+        .select({
+          procesadoAt: schema.webhookEvento.procesadoAt,
+          intentos: schema.webhookEvento.reprocesoIntentos,
+        })
+        .from(schema.webhookEvento)
+        .where(
+          and(
+            eq(schema.webhookEvento.proveedor, input.proveedor),
+            eq(schema.webhookEvento.eventoId, eventoId),
+          ),
+        )
+        .for("update");
+      if (!e) throw new PagoError("pago_no_encontrado", "El evento no existe");
+      if (e.procesadoAt != null) return;
+      await tx
+        .update(schema.webhookEvento)
+        .set({
+          fallidoAt: ahora,
+          resultado: sanitizarError(input.resultado),
+          reprocesoProximoAt: new Date(ahora.getTime() + esperaReprocesoMs(e.intentos)),
+        })
+        .where(
+          and(
+            eq(schema.webhookEvento.proveedor, input.proveedor),
+            eq(schema.webhookEvento.eventoId, eventoId),
+          ),
+        );
+    });
+  } catch (error) {
+    throw traducirErrorPago(error);
+  }
+}
+
+export interface WebhookAReprocesar {
+  eventoId: string;
+  paymentId: string;
+  userId: string | null;
+  /** Pass number (≥ 1): the jobId of the queue must differ from the failed one. */
+  intento: number;
+}
+
+/**
+ * One reconciliation pass over the `fallido` events (S3). Returns the ones due (`reproceso_proximo_at`
+ * reached, received less than 72 h ago, with a `payment_id`), up to `limite`, and reschedules each
+ * one with the next backoff right away — it is a lease: if the caller dies before enqueueing, the
+ * event is simply tried again at the new time; it only stops being `fallido` when a job closes it.
+ * Events older than 72 h are abandoned: returned ONCE in `abandonados` (the alert) and never
+ * reprocessed by this pass again (a redelivery from MP still can). Concurrent callers never get
+ * the same event (`FOR UPDATE SKIP LOCKED`).
+ */
+export async function reclamarWebhooksFallidos(
+  db: Db,
+  input: { ahora: Date; limite: number },
+): Promise<{ reprocesar: WebhookAReprocesar[]; abandonados: string[] }> {
+  const ahora = validarAhora(input.ahora);
+  const limite = validarLimite(input.limite);
+  const desde = new Date(ahora.getTime() - RECONCILIACION_PLAZO_MS);
+  const pendiente = and(
+    isNotNull(schema.webhookEvento.fallidoAt),
+    isNull(schema.webhookEvento.procesadoAt),
+    isNull(schema.webhookEvento.abandonadoAt),
+  );
+  try {
+    return await db.transaction(async (tx) => {
+      const abandonados = await tx
+        .update(schema.webhookEvento)
+        .set({ abandonadoAt: ahora })
+        .where(and(pendiente, lte(schema.webhookEvento.recibidoAt, desde)))
+        .returning({ eventoId: schema.webhookEvento.eventoId });
+      const due = await tx
+        .select({
+          id: schema.webhookEvento.id,
+          eventoId: schema.webhookEvento.eventoId,
+          paymentId: schema.webhookEvento.paymentId,
+          userId: schema.webhookEvento.mpUserId,
+          intentos: schema.webhookEvento.reprocesoIntentos,
+        })
+        .from(schema.webhookEvento)
+        .where(
+          and(
+            pendiente,
+            gt(schema.webhookEvento.recibidoAt, desde),
+            isNotNull(schema.webhookEvento.paymentId),
+            lte(schema.webhookEvento.reprocesoProximoAt, ahora),
+          ),
+        )
+        .orderBy(asc(schema.webhookEvento.reprocesoProximoAt), asc(schema.webhookEvento.id))
+        .limit(limite)
+        .for("update", { skipLocked: true });
+      const reprocesar: WebhookAReprocesar[] = [];
+      for (const e of due) {
+        const intento = e.intentos + 1;
+        await tx
+          .update(schema.webhookEvento)
+          .set({
+            reprocesoIntentos: intento,
+            reprocesoProximoAt: new Date(ahora.getTime() + esperaReprocesoMs(intento)),
+          })
+          .where(eq(schema.webhookEvento.id, e.id));
+        reprocesar.push({
+          eventoId: e.eventoId,
+          paymentId: e.paymentId as string,
+          userId: e.userId,
+          intento,
+        });
+      }
+      return { reprocesar, abandonados: abandonados.map((a) => a.eventoId) };
+    });
   } catch (error) {
     throw traducirErrorPago(error);
   }

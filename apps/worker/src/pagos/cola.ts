@@ -3,6 +3,7 @@ import { type Job, Queue, UnrecoverableError, Worker } from "bullmq";
 import type { Redis } from "ioredis";
 import { type DepsLink, ejecutarCrearLinkSena } from "./crear-link.js";
 import { ejecutarProcesarPago, JOB_PROCESAR_PAGO } from "./procesar-pago.js";
+import { ejecutarReconciliar, JOB_RECONCILIAR_WEBHOOKS } from "./reconciliar.js";
 import {
   ejecutarReembolsos,
   ejecutarReintentos,
@@ -25,7 +26,12 @@ export interface OpcionesSistemaPagos extends DepsPagos {
   /** Attempts and base delay (exponential backoff) of `procesar-pago`. Default 6 attempts, 2 s. */
   reintentos?: { intentos: number; esperaMs: number };
   /** Period of each repeatable job, in ms. */
-  intervalos?: { vencerMs: number; reembolsosMs: number; reintentarMs: number };
+  intervalos?: {
+    vencerMs: number;
+    reembolsosMs: number;
+    reintentarMs: number;
+    reconciliarMs: number;
+  };
   /** Run the refund job right after a payment that must be refunded (default true). */
   dispararReembolsos?: boolean;
   concurrencia?: number;
@@ -48,6 +54,7 @@ export function crearSistemaPagos(o: OpcionesSistemaPagos): SistemaPagos {
     vencerMs: 60_000,
     reembolsosMs: 30_000,
     reintentarMs: 60_000,
+    reconciliarMs: 5 * 60_000,
   };
   const dispararReembolsos = o.dispararReembolsos ?? true;
   const deps: DepsLink = {
@@ -59,6 +66,18 @@ export function crearSistemaPagos(o: OpcionesSistemaPagos): SistemaPagos {
     notificationUrl: o.notificationUrl,
   };
   const queue = new Queue(nombre, { connection: o.conexion });
+
+  async function encolarEvento(evento: EventoPago): Promise<void> {
+    await queue.add(JOB_PROCESAR_PAGO, evento, {
+      // Pass 0 collapses duplicate deliveries; each later pass (a redelivery of a failed event, a
+      // reconciliation) needs its own id because the failed job is still in the queue's history.
+      jobId: evento.intento > 0 ? `${evento.eventoId}-r${evento.intento}` : evento.eventoId,
+      attempts: reintentos.intentos,
+      backoff: { type: "exponential", delay: reintentos.esperaMs },
+      removeOnComplete: { age: 24 * 3600, count: 5000 },
+      removeOnFail: { age: 7 * 24 * 3600, count: 5000 },
+    });
+  }
 
   async function procesar(job: Job): Promise<unknown> {
     switch (job.name) {
@@ -75,6 +94,8 @@ export function crearSistemaPagos(o: OpcionesSistemaPagos): SistemaPagos {
       }
       case JOB_CREAR_LINK_SENA:
         return { resultado: await ejecutarCrearLinkSena(deps, job) };
+      case JOB_RECONCILIAR_WEBHOOKS:
+        return ejecutarReconciliar(deps, encolarEvento);
       case JOB_VENCER_PENDIENTES:
         return ejecutarVencer(deps);
       case JOB_REEMBOLSOS:
@@ -95,21 +116,14 @@ export function crearSistemaPagos(o: OpcionesSistemaPagos): SistemaPagos {
   return {
     queue,
     worker,
-    async encolarEvento(evento) {
-      await queue.add(JOB_PROCESAR_PAGO, evento, {
-        jobId: evento.eventoId,
-        attempts: reintentos.intentos,
-        backoff: { type: "exponential", delay: reintentos.esperaMs },
-        removeOnComplete: { age: 24 * 3600, count: 5000 },
-        removeOnFail: { age: 7 * 24 * 3600, count: 5000 },
-      });
-    },
+    encolarEvento,
     async programar() {
       const opciones = { removeOnComplete: true, removeOnFail: { count: 50 } };
       for (const [id, every] of [
         [JOB_VENCER_PENDIENTES, intervalos.vencerMs],
         [JOB_REEMBOLSOS, intervalos.reembolsosMs],
         [JOB_REINTENTAR_REEMBOLSOS, intervalos.reintentarMs],
+        [JOB_RECONCILIAR_WEBHOOKS, intervalos.reconciliarMs],
       ] as const) {
         await queue.upsertJobScheduler(id, { every }, { name: id, data: {}, opts: opciones });
       }

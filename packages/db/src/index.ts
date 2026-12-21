@@ -32,6 +32,7 @@ export {
   leerPagoParaLink,
   listarReembolsosPendientes,
   marcarLinkNoDisponible,
+  marcarWebhookFallido,
   obtenerLinkSena,
   type PagoCodigo,
   PagoError,
@@ -40,6 +41,7 @@ export {
   type ReservaConSena,
   type ResultadoConfirmacion,
   type ResultadoReembolso,
+  reclamarWebhooksFallidos,
   registrarLinkDePago,
   registrarPreferencia,
   registrarReembolso,
@@ -51,6 +53,7 @@ export {
   type TurnoVencido,
   traducirErrorPago,
   vencerPendientes,
+  type WebhookAReprocesar,
 } from "./pagos.js";
 export {
   type CancelacionTurno,

@@ -71,8 +71,14 @@ const pagos = (() => {
     secret: secreto,
     ahora: () => Date.now(),
     maxBytes: getWebhookMaxBytes(),
-    registrar: (eventoId) =>
-      registrarWebhookEvento(db, { proveedor: "mercadopago", eventoId, ahora: new Date() }),
+    registrar: (e) =>
+      registrarWebhookEvento(db, {
+        proveedor: "mercadopago",
+        eventoId: e.eventoId,
+        paymentId: e.paymentId,
+        userId: e.userId,
+        ahora: new Date(),
+      }),
     encolar: (evento) => sistema.encolarEvento(evento),
     log: logPagos,
   });

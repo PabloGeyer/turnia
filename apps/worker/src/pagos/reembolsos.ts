@@ -12,10 +12,21 @@ export const JOB_REINTENTAR_REEMBOLSOS = "reintentar-reembolsos";
 const LOTE_POR_DEFECTO = 50;
 
 /**
+ * `X-Idempotency-Key` of a refund request: the pago plus the attempt number (`reembolso_intentos`
+ * already recorded + 1). Stable within one attempt — a crash between MP's answer and the record, or
+ * two runs at once, repeat the same key and MP does not refund twice — but new for each retry:
+ * MP keeps the answer stored under a key, so retrying a refund it rejected with the same key would
+ * only replay that rejection. 64 characters at most, `[A-Za-z0-9_-]`.
+ */
+export function claveReembolso(pago: { id: string; reembolsoIntentos: number }): string {
+  return `turnia-reembolso-${pago.id}-a${pago.reembolsoIntentos + 1}`;
+}
+
+/**
  * Asks Mercado Pago to refund every pago in `reembolso_pendiente` (S7, S8) and records the outcome.
- * The idempotency key is stable per pago, so a retry after a timeout cannot refund twice. A failure
- * is recorded as `reembolso_fallido` (one attempt, short code); `ejecutarReintentos` brings it
- * back up to 5 times. One pago failing never stops the others.
+ * The idempotency key (`claveReembolso`) is stable within an attempt and changes with each retry.
+ * A failure is recorded as `reembolso_fallido` (one attempt, short code); `ejecutarReintentos` brings
+ * it back up to 5 times. One pago failing never stops the others.
  */
 export async function ejecutarReembolsos(
   deps: DepsPagos & { lote?: number },
@@ -42,7 +53,7 @@ export async function ejecutarReembolsos(
         const r = await deps.proveedor.reembolsar({
           accessToken,
           paymentId: pago.mpPaymentId,
-          idempotencyKey: `turnia-reembolso-${pago.id}`,
+          idempotencyKey: claveReembolso(pago),
         });
         resultado =
           r.estado === "rechazado"

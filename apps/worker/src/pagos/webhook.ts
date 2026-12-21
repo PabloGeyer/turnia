@@ -14,6 +14,11 @@ export interface EventoPago {
   paymentId: string;
   /** Seller's MP user id from the body: only used to pick which account's token to query with. */
   userId: string | null;
+  /**
+   * Pass number: 0 for the first delivery; a redelivery of an event whose retries were exhausted
+   * (or a reconciliation pass) uses 1, 2… so its job is not collapsed with the failed one.
+   */
+  intento: number;
 }
 
 export type LogPagos = (evento: string, datos?: Record<string, unknown>) => void;
@@ -23,22 +28,26 @@ export interface WebhookDeps {
   secret: string | undefined;
   /** Now in ms epoch (injected for the anti-replay tolerance). */
   ahora: () => number;
-  /** Records the delivery (`registrarWebhookEvento`). */
-  registrar: (eventoId: string) => Promise<{ nuevo: boolean; procesado: boolean }>;
+  /** Records the delivery (`registrarWebhookEvento`, with the ids needed to reprocess it later). */
+  registrar: (
+    evento: EventoPago,
+  ) => Promise<{ nuevo: boolean; procesado: boolean; intento?: number }>;
   encolar: (evento: EventoPago) => Promise<void>;
   maxBytes?: number;
   log?: LogPagos;
 }
 
 /**
- * Idempotency key of a delivery: `claveIdempotencia("mercadopago", "payment", "<data.id>/<x-request-id>")`
+ * Idempotency key of a delivery: `claveIdempotencia("mercadopago", "payment", "<data.id>/<x-request-id>/<user_id>")`
  * hashed, because `webhook_evento.evento_id` only accepts `[A-Za-z0-9_-]{1,64}` and BullMQ ids cannot
  * contain `:`. The signed `x-request-id` separates distinct notifications of the same payment
- * (created → updated) while MP's redeliveries collapse.
+ * (created → updated) while MP's redeliveries collapse. The body's `user_id` is NOT covered by the
+ * signature, so it is part of the key: a captured request replayed with another `user_id` becomes
+ * another (harmless) event and can never close the real one.
  */
-export function eventoIdDe(dataId: string, requestId: string): string {
+export function eventoIdDe(dataId: string, requestId: string, userId: string | null): string {
   return createHash("sha256")
-    .update(claveIdempotencia("mercadopago", "payment", `${dataId}/${requestId}`))
+    .update(claveIdempotencia("mercadopago", "payment", `${dataId}/${requestId}/${userId ?? "-"}`))
     .digest("hex");
 }
 
@@ -148,19 +157,22 @@ export function crearManejadorWebhook(
       return;
     }
     const userId = UserId.safeParse(cuerpo.data.user_id);
+    const userIdValido = userId.success ? userId.data : null;
     const evento: EventoPago = {
-      eventoId: eventoIdDe(dataId.data, requestId),
+      eventoId: eventoIdDe(dataId.data, requestId, userIdValido),
       paymentId: dataId.data,
-      userId: userId.success ? userId.data : null,
+      userId: userIdValido,
+      intento: 0,
     };
     try {
-      const registro = await deps.registrar(evento.eventoId);
+      const registro = await deps.registrar(evento);
       if (!registro.nuevo && registro.procesado) {
         responder(res, 200, { status: "ok" });
         return;
       }
-      // Not new but not processed: the first attempt never finished; the jobId collapses duplicates.
-      await deps.encolar(evento);
+      // Not new but not processed: the first attempt never finished (the jobId collapses
+      // duplicates) or its retries were exhausted (`intento` > 0: a new pass is enqueued).
+      await deps.encolar({ ...evento, intento: registro.intento ?? 0 });
     } catch {
       log("pago.webhook_error", { etapa: "registrar_o_encolar" });
       responder(res, 500, { status: "error" });

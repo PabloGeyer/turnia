@@ -510,9 +510,36 @@ export const webhookEvento = pgTable(
     recibidoAt: timestamp("recibido_at", { withTimezone: true }).notNull().default(sql`now()`),
     procesadoAt: timestamp("procesado_at", { withTimezone: true }),
     resultado: text("resultado"),
+    // Para reprocesarlo sin que MP lo vuelva a mandar: ids que vinieron en la entrega (la fuente de
+    // verdad sigue siendo la consulta del pago a MP).
+    paymentId: text("payment_id"),
+    mpUserId: text("mp_user_id"),
+    // Reintentos agotados: NO es final (un cliente pudo pagar). Sigue fallido hasta que un job lo
+    // procese bien (`procesado_at`); la reconciliación lo reintenta con backoff hasta 72 h y la
+    // reentrega de MP lo reprocesa. `reproceso_*` llevan la cuenta y la próxima pasada.
+    fallidoAt: timestamp("fallido_at", { withTimezone: true }),
+    reprocesoIntentos: integer("reproceso_intentos").notNull().default(0),
+    reprocesoProximoAt: timestamp("reproceso_proximo_at", { withTimezone: true }),
+    abandonadoAt: timestamp("abandonado_at", { withTimezone: true }),
   },
   (table) => [
     uniqueIndex("webhook_evento_proveedor_evento_unique").on(table.proveedor, table.eventoId),
+    index("webhook_evento_fallido_idx")
+      .on(table.reprocesoProximoAt)
+      .where(sql`${table.fallidoAt} IS NOT NULL AND ${table.procesadoAt} IS NULL`),
+    check(
+      "webhook_evento_payment_id_check",
+      sql`${table.paymentId} IS NULL OR ${table.paymentId} ~ '^[A-Za-z0-9_-]{1,64}$'`,
+    ),
+    check(
+      "webhook_evento_user_id_check",
+      sql`${table.mpUserId} IS NULL OR ${table.mpUserId} ~ '^[0-9]{1,20}$'`,
+    ),
+    check(
+      "webhook_evento_estado_check",
+      sql`${table.procesadoAt} IS NULL OR ${table.fallidoAt} IS NULL`,
+    ),
+    check("webhook_evento_reproceso_check", sql`${table.reprocesoIntentos} >= 0`),
     check("webhook_evento_proveedor_check", sql`${table.proveedor} = 'mercadopago'`),
     check("webhook_evento_evento_id_check", sql`length(${table.eventoId}) BETWEEN 1 AND 128`),
     check("webhook_evento_resultado_check", sql`length(${table.resultado}) <= 100`),
