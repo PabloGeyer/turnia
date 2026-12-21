@@ -47,7 +47,7 @@ afterAll(async () => {
   for (const c of carpetas) rmSync(c, { recursive: true, force: true });
 });
 
-/** A copy of the migrations folder whose journal can hide 0011 until `publicar0011()`. */
+/** A copy of the migrations folder whose journal can hide 0011 (and any later migration) until `publicar0011()`. */
 function carpetaMigraciones() {
   const carpeta = mkdtempSync(path.join(tmpdir(), "turnia-mig-"));
   carpetas.push(carpeta);
@@ -55,7 +55,7 @@ function carpetaMigraciones() {
   const journalPath = path.join(carpeta, "meta/_journal.json");
   const journal = JSON.parse(readFileSync(journalPath, "utf8")) as { entries: { tag: string }[] };
   const completo = JSON.stringify(journal);
-  journal.entries = journal.entries.filter((e) => !e.tag.startsWith("0011"));
+  journal.entries = journal.entries.filter((e) => Number(e.tag.slice(0, 4)) < 11);
   writeFileSync(journalPath, JSON.stringify(journal));
   return { carpeta, publicar0011: () => writeFileSync(journalPath, completo) };
 }
@@ -205,6 +205,19 @@ describe("migración 0011 sobre datos de la 0010", () => {
         for r in select schemaname, tablename from pg_tables where schemaname in ('public', 'drizzle') loop
           execute format('alter table %I.%I owner to %I', r.schemaname, r.tablename, '${migrador}');
         end loop;
+      end $$`);
+    // 0012 recrea el enum turno_estado, reemplaza turno_validar() y otorga EXECUTE sobre los helpers
+    // de RLS: un migrador real es dueño de todo lo que creó, no solo de las tablas.
+    await pool.query(`
+      do $$ declare r record; begin
+        for r in select t.typname from pg_type t join pg_namespace n on n.oid = t.typnamespace
+                 where n.nspname = 'public' and t.typtype = 'e' loop
+          execute format('alter type public.%I owner to %I', r.typname, '${migrador}');
+        end loop;
+        alter function public.turno_validar() owner to "${migrador}";
+        alter function public.app_setting_uuid(text) owner to "${migrador}";
+        alter function public.es_miembro(uuid) owner to "${migrador}";
+        alter function public.es_owner(uuid) owner to "${migrador}";
       end $$`);
     await pool.query(
       `grant create on database "${nombre}" to "${migrador}";
