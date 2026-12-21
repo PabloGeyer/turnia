@@ -10,8 +10,10 @@ blockExoticSubdeps: true
 trustPolicy: no-downgrade
 
 catalog:
+  "@ai-sdk/openai-compatible": 3.0.105
   "@biomejs/biome": 2.6.10
   "@types/node": 26.6.12
+  ai: 7.1.5
   better-auth: 1.7.30
   bullmq: 6.7.14
   "@types/pg": 8.23.1
@@ -29,9 +31,15 @@ catalog:
   turbo: 2.11.14
   typescript: 7.0.2
   vitest: 5.1.2
+  zod: 4.6.7
 
 allowBuilds:
   # Optional native msgpack addon pulled by bullmq; the pure-JS fallback is enough.
   msgpackr-extract: false
   esbuild: true
   lefthook: true
+# Dependency capabilities beyond builds. The Vercel AI SDK offers agent "skills";
+# we do not install them.
+permissions:
+  ai:
+    skills: false

@@ -1,5 +1,17 @@
 export { createDb, getAuthDatabaseUrl, getDatabaseUrl } from "./client.js";
 export {
+  aplicarConfig,
+  type ConfigAplicada,
+  type ConfigCodigo,
+  ConfigError,
+  type ConfigLeida,
+  canonicalizarConfig,
+  type EntidadDesactivada,
+  leerConfig,
+  type PropuestaConfig,
+  versionDe,
+} from "./config.js";
+export {
   type CampoNegocio,
   crearNegocio,
   listarNegocios,

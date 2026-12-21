@@ -1,6 +1,7 @@
 /** Turnia domain core: rule engines, schemas and agent tools. */
 export const CORE_PACKAGE = "@turnia/core";
 
+export * from "./config/index.js";
 export {
   ConsoleEmailSender,
   createEmailSenderFromEnv,
@@ -9,5 +10,4 @@ export {
   MemoryEmailSender,
   ResendEmailSender,
 } from "./email/index.js";
-
 export * from "./turnos/index.js";

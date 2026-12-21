@@ -163,6 +163,9 @@ export const servicio = pgTable(
     negocioId: uuid("negocio_id")
       .notNull()
       .references(() => negocio.id, { onDelete: "cascade" }),
+    // Stable identity inside the negocio (used by the config assistant, Fase 3). New rows
+    // that do not choose one get a random slug-shaped value; 0011 backfilled existing rows.
+    clave: text("clave").notNull().default(sql`replace(gen_random_uuid()::text, '-', '')`),
     nombre: text("nombre").notNull(),
     duracionMin: integer("duracion_min").notNull(),
     precio: integer("precio").notNull(),
@@ -175,6 +178,8 @@ export const servicio = pgTable(
   (table) => [
     // Target of the composite FKs that pin referencing rows to the same negocio.
     unique("servicio_id_negocio_unique").on(table.id, table.negocioId),
+    unique("servicio_negocio_clave_unique").on(table.negocioId, table.clave),
+    check("servicio_clave_check", sql`${table.clave} ~ '^[a-z0-9]+(-[a-z0-9]+)*$'`),
     index("servicio_negocio_idx").on(table.negocioId),
     check(
       "servicio_duracion_check",
@@ -198,15 +203,26 @@ export const profesional = pgTable(
     negocioId: uuid("negocio_id")
       .notNull()
       .references(() => negocio.id, { onDelete: "cascade" }),
+    clave: text("clave").notNull().default(sql`replace(gen_random_uuid()::text, '-', '')`),
     nombre: text("nombre").notNull(),
     // Future staff login. Must be a member of the same negocio (composite FK to
     // membresia in 0007_turnos_constraints.sql, ON DELETE SET NULL (usuario_id)).
     usuarioId: uuid("usuario_id"),
     activo: boolean("activo").notNull().default(true),
+    // Recurring weekly days off, 0 = domingo … 6 = sábado.
+    diasFranco: smallint("dias_franco").array().notNull().default(sql`'{}'::smallint[]`),
+    // true = own franjas (possibly none) replace the negocio's; false = follow the negocio (S5).
+    horariosPropios: boolean("horarios_propios").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(sql`now()`),
   },
   (table) => [
     unique("profesional_id_negocio_unique").on(table.id, table.negocioId),
+    unique("profesional_negocio_clave_unique").on(table.negocioId, table.clave),
+    check("profesional_clave_check", sql`${table.clave} ~ '^[a-z0-9]+(-[a-z0-9]+)*$'`),
+    check(
+      "profesional_dias_franco_check",
+      sql`${table.diasFranco} <@ ARRAY[0, 1, 2, 3, 4, 5, 6]::smallint[]`,
+    ),
     index("profesional_negocio_idx").on(table.negocioId),
   ],
 );
