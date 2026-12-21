@@ -93,6 +93,25 @@ en el cliente (`src/lib/asistente/limites.ts`) y otra vez en el servidor.
 Los límites del cliente se duplican a propósito (el cliente no puede importar `@turnia/ai` sin
 arrastrar el SDK) y `turno.test.ts` verifica que coincidan con los del asistente.
 
+### Audio (Fase 3 · T5)
+
+El chat tiene un botón "🎤 Grabar audio" (`microfono.tsx`, `MediaRecorder`; webm/opus o el formato que
+soporte el navegador, p. ej. mp4 en Safari). Muestra el estado "Grabando 0:07 / 2:00" con un botón
+"■ Detener", corta solo a los 2 minutos y suelta el micrófono al terminar o al salir de la página. Si
+el permiso se deniega, no hay micrófono o el navegador no soporta la grabación, muestra un mensaje en
+español. La transcripción se **escribe en el cuadro de mensaje** para que el comerciante la revise y la
+edite; nunca se envía sola.
+
+`POST /api/asistente/audio` (`src/server/asistente/audio.ts`) pasa por la misma puerta que el chat
+(origen → sesión y negocio activo → cupo por usuario, **el mismo contador** que los turnos), y después
+exige un `Content-Type` de la lista (`audio/webm`, `ogg`, `mp4`, `mpeg`, `wav`, `x-wav`, `x-m4a`,
+`flac`; otro → 415), lee el cuerpo con tope de 10 MB por streaming (413), llama al `ProveedorSTT` de
+`crearProveedoresDesdeEnv()` (Groq Whisper con `GROQ_API_KEY`; si no, el falso) y devuelve `{ texto }`
+(máx. 4000 caracteres). Errores del proveedor → 502 genérico en español; transcripción vacía → 422. El
+audio y las transcripciones no se loguean ni se guardan (solo se registra el tipo de error del
+proveedor). Sin `GROQ_API_KEY` el banner dice "Modo de prueba: la transcripción de audio es simulada"
+(y se combina con el del modelo falso). `Permissions-Policy` permite el micrófono solo al propio sitio.
+
 ## Autenticación
 
 Implementada con [Better Auth](https://www.better-auth.com) sobre la tabla

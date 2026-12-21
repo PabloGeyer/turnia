@@ -10,6 +10,7 @@ import {
   validarConversacion,
 } from "../../../lib/asistente/limites";
 import { aplicarCambiosAction } from "./actions";
+import { Microfono } from "./microfono";
 import { ListaCambios } from "./propuesta";
 
 interface PropuestaPendiente {
@@ -39,6 +40,7 @@ export function Chat({ puedeAplicar }: { puedeAplicar: boolean }) {
   const [pendiente, setPendiente] = useState<PropuestaPendiente | null>(null);
   const [aplicado, setAplicado] = useState<Aplicado | null>(null);
   const [errorAplicar, setErrorAplicar] = useState<ErrorAplicar | null>(null);
+  const [transcrito, setTranscrito] = useState(false);
   const [aplicando, iniciarAplicar] = useTransition();
   const abortar = useRef<AbortController | null>(null);
 
@@ -48,10 +50,17 @@ export function Chat({ puedeAplicar }: { puedeAplicar: boolean }) {
   const excede = largo > MAX_CARACTERES;
   const puedeEnviar = !enviando && !llena && !excede && texto.trim() !== "";
 
+  /** La transcripción va al cuadro para que el comerciante la revise y la edite; no se envía sola. */
+  function recibirTranscripcion(t: string) {
+    setTexto((actual) => (actual.trim() ? `${actual.trimEnd()} ${t}` : t));
+    setTranscrito(true);
+  }
+
   function reiniciar() {
     abortar.current?.abort();
     setMensajes([]);
     setTexto("");
+    setTranscrito(false);
     setError(null);
     setPendiente(null);
     setAplicado(null);
@@ -75,6 +84,7 @@ export function Chat({ puedeAplicar }: { puedeAplicar: boolean }) {
     setAplicado(null);
     setErrorAplicar(null);
     setTexto("");
+    setTranscrito(false);
     setEnviando(true);
     setMensajes([...historial, { rol: "asistente", texto: "" }]);
 
@@ -267,12 +277,20 @@ export function Chat({ puedeAplicar }: { puedeAplicar: boolean }) {
           <textarea
             name="mensaje"
             value={texto}
-            onChange={(e) => setTexto(e.target.value)}
+            onChange={(e) => {
+              setTexto(e.target.value);
+              setTranscrito(false);
+            }}
             rows={4}
             disabled={llena}
             aria-describedby="contador-mensaje"
           />
         </label>
+        {transcrito ? (
+          <p role="status">
+            <small>Transcripción del audio: revisala, corregila si hace falta y enviala.</small>
+          </p>
+        ) : null}
         <p id="contador-mensaje">
           <small>
             {largo}/{MAX_CARACTERES}
@@ -284,7 +302,8 @@ export function Chat({ puedeAplicar }: { puedeAplicar: boolean }) {
         </button>{" "}
         <button type="button" onClick={reiniciar}>
           Empezar de nuevo
-        </button>
+        </button>{" "}
+        <Microfono deshabilitado={llena || enviando} onTranscripcion={recibirTranscripcion} />
       </form>
     </section>
   );
