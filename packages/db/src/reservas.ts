@@ -88,7 +88,10 @@ const MIN_MS = 60_000;
 const DIA_MS = 86_400_000;
 const NOMBRE_CLIENTE_MAX = 100;
 const MAX_INTENTOS = 5;
-const ESTADOS_OCUPAN = ["reservado", "completado", "ausente"] as const;
+/** `pendiente_sena` also occupies the horario until it expires or is confirmed (Fase 4, S6). */
+const ESTADOS_OCUPAN = ["pendiente_sena", "reservado", "completado", "ausente"] as const;
+/** Minutes a pendiente_sena turno keeps the horario when the negocio has no config row. */
+export const PLAZO_PAGO_POR_DEFECTO_MIN = 30;
 
 export function sqlstateDe(error: unknown): string | undefined {
   const e = error as { code?: unknown; cause?: { code?: unknown } } | null;
@@ -104,7 +107,7 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
-function validarInstante(valor: unknown, campo: string): Date {
+export function validarInstante(valor: unknown, campo: string): Date {
   if (!(valor instanceof Date) || Number.isNaN(valor.getTime())) {
     throw new ReservaError("datos_invalidos", `${campo} debe ser un instante válido`);
   }
@@ -511,11 +514,12 @@ function senaOverrideDe(s: typeof schema.servicio.$inferSelect): SenaOverride {
  * fin = inicio + duración and ocupado_hasta = fin + margen (S11) and snapshots
  * precio and seña (S10) unless `snapshot` is given (reprogramar keeps the original).
  */
-async function reservarEnTx(
+export async function reservarEnTx(
   tx: Db,
   ctx: TenantContext,
   input: NuevaReserva,
   snapshot?: { precio: number; senaMonto: number },
+  opciones?: { conSena?: boolean },
 ): Promise<Turno> {
   const inicio = validarInstante(input.inicio, "inicio");
   const ahora = validarInstante(input.ahora, "ahora");
@@ -596,6 +600,15 @@ async function reservarEnTx(
   const senaMonto =
     snapshot?.senaMonto ?? calcularSena(precio, senaDe(datos.config), senaOverrideDe(servicioRow));
 
+  // Fase 4 (S6): with `conSena` and a seña to pay, the turno waits for the payment holding the
+  // horario until `vence_at` = ahora + plazo (never later than the start). Without seña (0) it
+  // is a plain reservado, exactly like reservarTurno.
+  const pendiente = opciones?.conSena === true && snapshot === undefined && senaMonto > 0;
+  const plazoMin = datos.config?.senaPlazoPagoMinutos ?? PLAZO_PAGO_POR_DEFECTO_MIN;
+  const venceAt = pendiente
+    ? new Date(Math.min(ahora.getTime() + plazoMin * MIN_MS, inicio.getTime()))
+    : null;
+
   try {
     // A savepoint keeps the outer transaction usable if the constraint rejects the insert.
     const [fila] = await tx.transaction((sp) =>
@@ -610,7 +623,8 @@ async function reservarEnTx(
           inicio,
           fin,
           ocupadoHasta,
-          estado: "reservado",
+          estado: pendiente ? "pendiente_sena" : "reservado",
+          venceAt,
           precio,
           senaMonto,
         })
@@ -636,7 +650,7 @@ async function reservarEnTx(
  * one professional while another may still be free. When retries run out the
  * caller still gets a `HorarioOcupadoError`, never a raw SQLSTATE.
  */
-async function conReintentos<T>(
+export async function conReintentos<T>(
   db: Db,
   ctx: TenantContext,
   fn: (tx: Db) => Promise<T>,
@@ -675,8 +689,17 @@ export async function reservarTurno(
 // cancelarTurno / reprogramarTurno
 // ---------------------------------------------------------------------------
 
-/** Locks and returns a still-active, not yet started turno of the active tenant. */
-async function turnoCancelable(tx: Db, ctx: TenantContext, turnoId: string, ahora: Date) {
+/**
+ * Locks and returns a still-active, not yet started turno of the active tenant.
+ * `pendienteSena` also accepts a turno waiting for its seña (cancel yes, reschedule no).
+ */
+async function turnoCancelable(
+  tx: Db,
+  ctx: TenantContext,
+  turnoId: string,
+  ahora: Date,
+  pendienteSena = false,
+) {
   const [turno] = await tx
     .select()
     .from(schema.turno)
@@ -686,7 +709,7 @@ async function turnoCancelable(tx: Db, ctx: TenantContext, turnoId: string, ahor
   if (turno.estado === "cancelado") {
     throw new ReservaError("turno_ya_cancelado", "El turno ya está cancelado");
   }
-  if (turno.estado !== "reservado") {
+  if (turno.estado !== "reservado" && !(pendienteSena && turno.estado === "pendiente_sena")) {
     throw new ReservaError("turno_no_cancelable", `El turno está ${turno.estado}`);
   }
   if (turno.inicio.getTime() <= ahora.getTime()) {
@@ -698,36 +721,57 @@ async function turnoCancelable(tx: Db, ctx: TenantContext, turnoId: string, ahor
 async function marcarCancelado(tx: Db, turno: Turno, ahora: Date): Promise<Turno> {
   const [fila] = await tx
     .update(schema.turno)
-    .set({ estado: "cancelado", canceladoAt: ahora })
-    .where(and(eq(schema.turno.id, turno.id), eq(schema.turno.estado, "reservado")))
+    .set({ estado: "cancelado", canceladoAt: ahora, venceAt: null })
+    .where(and(eq(schema.turno.id, turno.id), eq(schema.turno.estado, turno.estado)))
     .returning();
   if (!fila) throw new ReservaError("turno_ya_cancelado", "El turno ya está cancelado");
   return fila;
 }
 
+export type Pago = typeof schema.pago.$inferSelect;
+
+/** Who cancels (Fase 4, S8): the negocio always refunds an approved seña, the cliente only inside the window. */
+export type QuienCancela = "cliente" | "negocio";
+
 export interface CancelacionTurno {
   turno: Turno;
-  /** Whether the seña is refundable: cancelled at least `reembolsable_hasta_horas` before the start (S10). */
+  /**
+   * Whether the seña is refundable: always for `quienCancela: "negocio"` (S8); for the
+   * cliente, cancelled at least `reembolsable_hasta_horas` before the start (S10).
+   */
   reembolsable: boolean;
   /** Pesos to refund: the snapshotted seña when refundable, otherwise 0. */
   reembolso: number;
+  /**
+   * The pago of the turno after the cancellation (null when it has none): an approved one
+   * becomes `reembolso_pendiente` when refundable (a worker asks Mercado Pago for the
+   * refund), a pending one of a pendiente_sena turno becomes `rechazado`.
+   */
+  pago: Pago | null;
 }
 
 /**
- * Cancels a reservado turno that has not started: `estado = 'cancelado'`,
- * `cancelado_at = ahora`, which frees the horario (the exclusion constraint only
- * covers active turnos). Reports whether the seña is refundable according to the
- * negocio's `reembolsable_hasta_horas` (exactly N hours before counts).
+ * Cancels a reservado (or pendiente_sena) turno that has not started:
+ * `estado = 'cancelado'`, `cancelado_at = ahora`, which frees the horario (the
+ * exclusion constraint only covers active turnos). Reports whether the seña is
+ * refundable: for `quienCancela: "cliente"` (default) according to the negocio's
+ * `reembolsable_hasta_horas` (exactly N hours before counts); for `"negocio"` always
+ * (S8: the client was not at fault). When the turno has an approved `pago` and the seña
+ * is refundable, the pago moves to `reembolso_pendiente` in the same transaction.
  */
 export async function cancelarTurno(
   db: Db,
   ctx: TenantContext,
-  input: { turnoId: string; ahora: Date },
+  input: { turnoId: string; ahora: Date; quienCancela?: QuienCancela },
 ): Promise<CancelacionTurno> {
   assertUuid(input.turnoId, "turnoId");
   const ahora = validarInstante(input.ahora, "ahora");
+  const quien = input.quienCancela ?? "cliente";
+  if (quien !== "cliente" && quien !== "negocio") {
+    throw new ReservaError("datos_invalidos", "quienCancela debe ser cliente o negocio");
+  }
   try {
-    return await cancelarEnTx(db, ctx, input.turnoId, ahora);
+    return await cancelarEnTx(db, ctx, input.turnoId, ahora, quien);
   } catch (error) {
     throw traducirErrorReserva(error);
   }
@@ -738,21 +782,69 @@ function cancelarEnTx(
   ctx: TenantContext,
   turnoId: string,
   ahora: Date,
+  quien: QuienCancela,
 ): Promise<CancelacionTurno> {
   return withTenant(db, ctx, async (tx) => {
-    const actual = await turnoCancelable(tx, ctx, turnoId, ahora);
+    const actual = await turnoCancelable(tx, ctx, turnoId, ahora, true);
     const [config] = await tx
       .select({ horas: schema.configTurnos.senaReembolsableHastaHoras })
       .from(schema.configTurnos)
       .where(eq(schema.configTurnos.negocioId, ctx.negocioId));
     const turno = await marcarCancelado(tx, actual, ahora);
-    const reembolsable = senaReembolsable({
+    // Every writer of pago locks the turno first (here: turnoCancelable), so the pago row
+    // cannot change between this read and the update. (No FOR UPDATE: turnia_app's UPDATE
+    // policy hides finished pagos, which a row lock would trip over.)
+    // A turno can hold extra pagos born in refund (a second or wrong-amount payment, see
+    // `confirmarPago`): the one a cancellation acts on is the live one (pendiente/aprobado),
+    // else the first created.
+    const pagosDelTurno = await tx
+      .select()
+      .from(schema.pago)
+      .where(and(eq(schema.pago.turnoId, turno.id), eq(schema.pago.negocioId, ctx.negocioId)))
+      .orderBy(asc(schema.pago.creadoAt), asc(schema.pago.id));
+    const pagoActual =
+      pagosDelTurno.find((p) => p.estado === "pendiente" || p.estado === "aprobado") ??
+      pagosDelTurno[0];
+    if (actual.estado === "pendiente_sena") {
+      // Nothing was paid (or the payment has not been confirmed): the slot is released and the
+      // payment attempt is closed. A late payment is refunded by `confirmarPago`.
+      const pago =
+        pagoActual?.estado === "pendiente"
+          ? await actualizarPago(tx, pagoActual.id, { estado: "rechazado", actualizadoAt: ahora })
+          : (pagoActual ?? null);
+      return { turno, reembolsable: false, reembolso: 0, pago };
+    }
+    const enVentana = senaReembolsable({
       inicioTurno: actual.inicio.getTime(),
       canceladoEn: ahora.getTime(),
       ...(config ? { reembolsableHastaHoras: config.horas } : {}),
     });
-    return { turno, reembolsable, reembolso: reembolsable ? turno.senaMonto : 0 };
+    const reembolsable = quien === "negocio" || enVentana;
+    let pago = pagoActual ?? null;
+    if (pagoActual?.estado === "aprobado" && reembolsable) {
+      pago = await actualizarPago(tx, pagoActual.id, {
+        estado: "reembolso_pendiente",
+        reembolsoMotivo: quien === "negocio" ? "cancelado_negocio" : "cancelado_cliente",
+        reembolsoSolicitadoAt: ahora,
+        actualizadoAt: ahora,
+      });
+    }
+    return { turno, reembolsable, reembolso: reembolsable ? turno.senaMonto : 0, pago };
   });
+}
+
+async function actualizarPago(
+  tx: Db,
+  id: string,
+  valores: Partial<typeof schema.pago.$inferInsert>,
+): Promise<Pago> {
+  const [fila] = await tx
+    .update(schema.pago)
+    .set(valores)
+    .where(eq(schema.pago.id, id))
+    .returning();
+  if (!fila) throw new Error("el update del pago no devolvió la fila");
+  return fila;
 }
 
 export interface ReprogramacionTurno {
@@ -804,6 +896,18 @@ export async function reprogramarTurno(
       },
       { precio: actual.precio, senaMonto: actual.senaMonto },
     );
+    // The seña carries over (see above): an approved pago follows the turno, so a later
+    // cancellation of the new turno can still refund it.
+    await tx
+      .update(schema.pago)
+      .set({ turnoId: nuevo.id, actualizadoAt: ahora })
+      .where(
+        and(
+          eq(schema.pago.turnoId, anterior.id),
+          eq(schema.pago.negocioId, ctx.negocioId),
+          eq(schema.pago.estado, "aprobado"),
+        ),
+      );
     return { anterior, nuevo };
   });
 }

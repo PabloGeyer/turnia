@@ -49,6 +49,37 @@ Porcentaje: redondeo a pesos enteros, mitad hacia arriba. Fija: se limita al pre
 Precio 0 → 0. Reembolso: cancelar al menos N h antes (por defecto 24) — exactamente N h
 cuenta como reembolsable; después queda no reembolsable. Entradas inválidas lanzan `SenaError`.
 
+## Pagos (Fase 4) (`pagos/`)
+
+Reglas puras (sin I/O; solo `node:crypto`). Instantes en ms epoch UTC.
+
+- **Estados**: turno `pendiente_sena | reservado | cancelado | completado | ausente`; pago
+  `pendiente | aprobado | rechazado | reembolso_pendiente | reembolsado | reembolso_fallido`.
+  `transicionarTurno` / `transicionarPago` devuelven el nuevo estado o lanzan `PagosError`
+  (`pendiente_sena → reservado | cancelado`). La tabla de pago se exporta como `TRANSICIONES_PAGO`:
+  `rechazado → aprobado` (pago tardío tras vencer), `reembolso_fallido → reembolso_pendiente | reembolsado`;
+  es espejo del trigger `pago_validar` de `@turnia/db` y un test de esa base compara ambas tablas par por par.
+- **Reintentos de reembolso**: `REEMBOLSO_INTENTOS_MAXIMO = 5` y `puedeReintentarReembolso(intentos)`: tras 5
+  reembolsos fallidos ya no se reintenta solo (queda `reembolso_fallido` y se informa).
+- **Aprobación tardía**: `resolverPagoAprobado({ estadoTurno, venceEn, ahora })` →
+  `confirmar`, `reembolsar_automatico` (turno vencido —inclusive en `venceEn`— o cancelado) o `nada`.
+- **Vencimiento (S6)**: `venceEn(creadoEn, minutos = 30)` (plazo entero 5–1440) y
+  `estaVencido({ estado, venceEn }, ahora)` (solo `pendiente_sena`, `ahora >= venceEn`).
+- **Reembolso (S7–S9)**: `decidirReembolso({ quienCancela, inicioTurno, canceladoEn, reembolsableHastaHoras, pago })`
+  → `{ reembolsar, motivo }`. Negocio: siempre; cliente: `senaReembolsable`. Sin pago aprobado → no;
+  ya reembolsado/en curso → no-op; `reembolso_fallido` se reintenta mientras `pago.intentos < 5`
+  (después `{ reembolsar: false, motivo: "reintentos_agotados" }`). Sin comisión de Turnia (S9).
+- **Firma de MP (S3)**: `verificarFirmaMP({ xSignature, xRequestId, dataId, secreto, ahora, toleranciaSeg = 300 })`
+  según https://www.mercadopago.com.ar/developers/es/docs/your-integrations/notifications/webhooks
+  (HMAC-SHA256 del manifest `id:..;request-id:..;ts:..;`, `timingSafeEqual`, anti-replay por `ts`).
+  Devuelve `{ ok: true, ts }` o `{ ok: false, motivo }`; nunca lanza (ni con `dataId`/`xRequestId` que no sean
+  string). `ts` puede venir en segundos o en milisegundos: se normaliza a ms.
+- **Tokens (S3)**: `cifrarToken` / `descifrarToken` con AES-256-GCM, formato
+  `v1:<iv>:<tag>:<ct>` (base64url). `claveDesdeEnv(PAGOS_TOKENS_KEY)` exige 32 bytes en base64.
+  Errores tipados `CifradoError` (`codigo`): clave inválida, formato, versión, descifrado fallido.
+- **Idempotencia**: `claveIdempotencia(proveedor, tipo, id)` → `proveedor:tipo:id` (escapado)
+  para la unicidad de `webhook_evento`.
+
 ## Configuración del negocio (`config/`)
 
 `ConfigNegocioSchema` (Zod) describe toda la configuración reservable de un negocio en una

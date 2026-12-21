@@ -85,6 +85,13 @@
       "when": 1797794166729,
       "tag": "0011_config_claves",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797814144035,
+      "tag": "0012_pagos",
+      "breakpoints": true
     }
   ]
 }

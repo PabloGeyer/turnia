@@ -420,7 +420,7 @@ async function contarTurnos(
 ): Promise<{ total: number; futuros: number }> {
   const res = await tx.execute(
     sql`select count(*)::int as total,
-               (count(*) filter (where inicio > now() and estado = 'reservado'))::int as futuros
+               (count(*) filter (where inicio > now() and estado in ('reservado', 'pendiente_sena')))::int as futuros
         from turno
         where negocio_id = ${negocioId} and ${sql.raw(columna)} = ${id}`,
   );

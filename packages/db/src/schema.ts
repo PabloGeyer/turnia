@@ -14,6 +14,7 @@ import {
   time,
   timestamp,
   unique,
+  uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
 
@@ -123,6 +124,8 @@ export const servicioSenaTipoEnum = pgEnum("servicio_sena_tipo", [
   "porcentaje",
 ]);
 export const turnoEstadoEnum = pgEnum("turno_estado", [
+  // Fase 4: reservado a la espera de la seña; ocupa el horario hasta `vence_at`.
+  "pendiente_sena",
   "reservado",
   "cancelado",
   "completado",
@@ -142,11 +145,14 @@ export const configTurnos = pgTable(
     senaTipo: senaTipoEnum("sena_tipo").notNull().default("ninguna"),
     senaValor: integer("sena_valor"),
     senaReembolsableHastaHoras: integer("sena_reembolsable_hasta_horas").notNull().default(24),
+    // Fase 4 (S6): minutos que un turno `pendiente_sena` conserva el horario antes de liberarse.
+    senaPlazoPagoMinutos: integer("sena_plazo_pago_minutos").notNull().default(30),
   },
   (table) => [
     check("config_turnos_anticipacion_min_check", sql`${table.anticipacionMinMinutos} >= 0`),
     check("config_turnos_anticipacion_max_check", sql`${table.anticipacionMaxDias} >= 0`),
     check("config_turnos_reembolso_check", sql`${table.senaReembolsableHastaHoras} >= 0`),
+    check("config_turnos_sena_plazo_check", sql`${table.senaPlazoPagoMinutos} BETWEEN 5 AND 1440`),
     check(
       "config_turnos_sena_check",
       sql`(${table.senaTipo} = 'ninguna' AND ${table.senaValor} IS NULL)
@@ -337,8 +343,23 @@ export const turno = pgTable(
     senaMonto: integer("sena_monto").notNull().default(0),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(sql`now()`),
     canceladoAt: timestamp("cancelado_at", { withTimezone: true }),
+    // Fase 4 (S6): solo mientras `estado = 'pendiente_sena'`; pasado este instante el turno se cancela solo.
+    venceAt: timestamp("vence_at", { withTimezone: true }),
   },
   (table) => [
+    // Target of the composite FK from `pago`.
+    unique("turno_id_negocio_unique").on(table.id, table.negocioId),
+    index("turno_pendiente_vence_idx")
+      .on(table.venceAt)
+      .where(sql`${table.estado} = 'pendiente_sena'`),
+    check(
+      "turno_vence_at_check",
+      sql`(${table.estado} = 'pendiente_sena') = (${table.venceAt} IS NOT NULL)`,
+    ),
+    check(
+      "turno_pendiente_sena_monto_check",
+      sql`${table.estado} <> 'pendiente_sena' OR ${table.senaMonto} > 0`,
+    ),
     foreignKey({
       name: "turno_profesional_fk",
       columns: [table.profesionalId, table.negocioId],
@@ -355,5 +376,132 @@ export const turno = pgTable(
     check("turno_ocupado_check", sql`${table.ocupadoHasta} >= ${table.fin}`),
     check("turno_precio_check", sql`${table.precio} >= 0`),
     check("turno_sena_monto_check", sql`${table.senaMonto} >= 0`),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// Fase 4: pagos (Mercado Pago). Ver drizzle/0012_pagos.sql para RLS, grants,
+// triggers y el rol `turnia_worker`. Los tokens se guardan SIEMPRE cifrados
+// (AES-256-GCM, clave PAGOS_TOKENS_KEY): la base nunca ve el texto plano.
+// ---------------------------------------------------------------------------
+
+export const pagoEstadoEnum = pgEnum("pago_estado", [
+  "pendiente",
+  "aprobado",
+  "rechazado",
+  "reembolso_pendiente",
+  "reembolsado",
+  "reembolso_fallido",
+]);
+
+/** 1:1 con negocio. Solo los owners del negocio y el worker pueden leerla. */
+export const mpCuenta = pgTable(
+  "mp_cuenta",
+  {
+    negocioId: uuid("negocio_id")
+      .primaryKey()
+      .references(() => negocio.id, { onDelete: "cascade" }),
+    mpUserId: text("mp_user_id").notNull(),
+    // Texto cifrado opaco (nunca el token en claro).
+    accessTokenCifrado: text("access_token_cifrado").notNull(),
+    refreshTokenCifrado: text("refresh_token_cifrado").notNull(),
+    expiraAt: timestamp("expira_at", { withTimezone: true }).notNull(),
+    conectadoAt: timestamp("conectado_at", { withTimezone: true }).notNull().default(sql`now()`),
+    scope: text("scope").notNull(),
+  },
+  (table) => [
+    check(
+      "mp_cuenta_tokens_check",
+      sql`length(${table.accessTokenCifrado}) > 0 AND length(${table.refreshTokenCifrado}) > 0`,
+    ),
+  ],
+);
+
+export const pago = pgTable(
+  "pago",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    negocioId: uuid("negocio_id")
+      .notNull()
+      .references(() => negocio.id, { onDelete: "cascade" }),
+    turnoId: uuid("turno_id").notNull(),
+    proveedor: text("proveedor").notNull().default("mercadopago"),
+    preferenciaId: text("preferencia_id"),
+    mpPaymentId: text("mp_payment_id"),
+    // Pesos enteros: el snapshot de `turno.sena_monto`.
+    monto: integer("monto").notNull(),
+    estado: pagoEstadoEnum("estado").notNull().default("pendiente"),
+    creadoAt: timestamp("creado_at", { withTimezone: true }).notNull().default(sql`now()`),
+    actualizadoAt: timestamp("actualizado_at", { withTimezone: true })
+      .notNull()
+      .default(sql`now()`),
+    aprobadoAt: timestamp("aprobado_at", { withTimezone: true }),
+    // Por qué hay que devolver la plata: cancelado_cliente | cancelado_negocio | pago_tardio |
+    // pago_duplicado (segundo pago del mismo turno) | monto_distinto (no coincide con la seña).
+    reembolsoMotivo: text("reembolso_motivo"),
+    reembolsoSolicitadoAt: timestamp("reembolso_solicitado_at", { withTimezone: true }),
+    reembolsoId: text("reembolso_id"),
+    reembolsadoAt: timestamp("reembolsado_at", { withTimezone: true }),
+    // Intentos de reembolso ya resueltos (reembolsado o fallido); con 5 fallos ya no se reintenta solo.
+    reembolsoIntentos: integer("reembolso_intentos").notNull().default(0),
+    // Código corto y sanitizado (nunca texto del proveedor ni SQL).
+    ultimoError: text("ultimo_error"),
+  },
+  (table) => [
+    foreignKey({
+      name: "pago_turno_fk",
+      columns: [table.turnoId, table.negocioId],
+      foreignColumns: [turno.id, turno.negocioId],
+    }),
+    // Un solo pago "vigente" por turno; los pagos extra (duplicados, monto distinto) nacen ya en
+    // reembolso y no ocupan este lugar.
+    uniqueIndex("pago_turno_vigente_unique")
+      .on(table.turnoId)
+      .where(sql`${table.estado} IN ('pendiente', 'aprobado')`),
+    unique("pago_proveedor_payment_unique").on(table.proveedor, table.mpPaymentId),
+    unique("pago_proveedor_preferencia_unique").on(table.proveedor, table.preferenciaId),
+    index("pago_negocio_idx").on(table.negocioId),
+    index("pago_reembolso_pendiente_idx")
+      .on(table.reembolsoSolicitadoAt)
+      .where(sql`${table.estado} = 'reembolso_pendiente'`),
+    check("pago_proveedor_check", sql`${table.proveedor} = 'mercadopago'`),
+    check("pago_monto_check", sql`${table.monto} > 0`),
+    check(
+      "pago_aprobado_check",
+      sql`(${table.estado} IN ('aprobado', 'reembolso_pendiente', 'reembolsado', 'reembolso_fallido'))
+        = (${table.mpPaymentId} IS NOT NULL AND ${table.aprobadoAt} IS NOT NULL)`,
+    ),
+    check(
+      "pago_reembolso_check",
+      sql`(${table.estado} IN ('reembolso_pendiente', 'reembolsado', 'reembolso_fallido'))
+        = (${table.reembolsoMotivo} IS NOT NULL AND ${table.reembolsoSolicitadoAt} IS NOT NULL)
+        AND (${table.reembolsoMotivo} IS NULL
+          OR ${table.reembolsoMotivo} IN ('cancelado_cliente', 'cancelado_negocio', 'pago_tardio', 'pago_duplicado', 'monto_distinto'))
+        AND (${table.estado} = 'reembolsado') = (${table.reembolsoId} IS NOT NULL AND ${table.reembolsadoAt} IS NOT NULL)`,
+    ),
+    check("pago_reembolso_intentos_check", sql`${table.reembolsoIntentos} >= 0`),
+    check("pago_ultimo_error_check", sql`length(${table.ultimoError}) <= 100`),
+  ],
+);
+
+/**
+ * Idempotencia de webhooks. Global (sin negocio) y sin acceso de `turnia_app`:
+ * solo el rol `turnia_worker` la usa.
+ */
+export const webhookEvento = pgTable(
+  "webhook_evento",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    proveedor: text("proveedor").notNull(),
+    eventoId: text("evento_id").notNull(),
+    recibidoAt: timestamp("recibido_at", { withTimezone: true }).notNull().default(sql`now()`),
+    procesadoAt: timestamp("procesado_at", { withTimezone: true }),
+    resultado: text("resultado"),
+  },
+  (table) => [
+    uniqueIndex("webhook_evento_proveedor_evento_unique").on(table.proveedor, table.eventoId),
+    check("webhook_evento_proveedor_check", sql`${table.proveedor} = 'mercadopago'`),
+    check("webhook_evento_evento_id_check", sql`length(${table.eventoId}) BETWEEN 1 AND 128`),
+    check("webhook_evento_resultado_check", sql`length(${table.resultado}) <= 100`),
   ],
 );
