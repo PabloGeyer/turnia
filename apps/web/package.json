@@ -11,6 +11,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@turnia/ai": "workspace:*",
     "@turnia/core": "workspace:*",
     "@turnia/db": "workspace:*",
     "better-auth": "catalog:",

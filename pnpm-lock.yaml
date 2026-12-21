@@ -269,6 +269,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@turnia/ai':
+        specifier: workspace:*
+        version: link:../../packages/ai
       '@turnia/core':
         specifier: workspace:*
         version: link:../../packages/core

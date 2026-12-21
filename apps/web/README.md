@@ -47,6 +47,40 @@ pertenezca. Los errores de creación viajan en la URL como código
 (`?error=nombre|rubro|general`) y la página solo muestra mensajes conocidos:
 un texto arbitrario en `?error=` se ignora.
 
+## Asistente (Fase 3 · T4)
+
+`/panel/asistente` (enlazado desde `/panel`): chat para configurar el negocio activo charlando. La
+conversación vive solo en el navegador (no se persiste); se limita a 60 mensajes de 4000 caracteres
+en el cliente (`src/lib/asistente/limites.ts`) y otra vez en el servidor.
+
+- **Streaming.** El chat (`chat.tsx`, client component) hace `POST /api/asistente` (Route Handler) y lee
+  un stream NDJSON (`texto` / `fin` / `error`, ver `src/lib/asistente/eventos.ts`). El handler exige
+  sesión verificada y negocio activo (la cookie solo vale si el usuario pertenece a ese negocio),
+  comprueba que `Origin` sea el mismo host (CSRF; los Route Handlers no tienen la protección de las
+  server actions), carga la config con `leerConfig` y llama a `asistenteConfig` con
+  `crearProveedoresDesdeEnv()`. Los errores del proveedor nunca llegan al cliente: solo un mensaje
+  genérico (y se loguea únicamente el tipo de error). Las claves nunca salen del servidor.
+- **Modo de prueba.** Sin `DEEPSEEK_API_KEY` el modelo es el falso y la página muestra "Modo de
+  prueba: el asistente usa respuestas simuladas". No se disfraza de real.
+- **Propuesta.** Cuando el asistente devuelve una propuesta validada se muestra el `diffConfig`
+  agrupado (se agrega / se modifica / se elimina, con antes → después) y la versión sobre la que se
+  armó, con "Aplicar cambios" y "Descartar". Un mensaje nuevo descarta la propuesta anterior. El texto
+  del asistente y los valores del diff se renderizan como texto plano (sin `dangerouslySetInnerHTML`).
+- **Aplicar** (`aplicarCambiosAction`, server action): el negocio y el rol salen de la sesión del
+  servidor (nunca un `negocioId` del cliente). `aplicarPropuesta` (`src/server/asistente/aplicar.ts`)
+  limita el tamaño de la propuesta (200 000 caracteres de JSON), la **re-valida con
+  `ConfigNegocioSchema`**, rechaza al staff sin tocar la base (el botón ni se muestra) y llama a
+  `aplicarConfig` con `versionEsperada`; la base vuelve a exigir ser dueño. Los `ConfigError` se
+  traducen a español (`src/lib/asistente/errores.ts`): `version_desactualizada` ("La configuración
+  cambió mientras charlabas; pedile al asistente que vuelva a proponer"), `propuesta_invalida` (lista
+  los mensajes), `solo_owner`, `sin_acceso` y un genérico para `error_base`/desconocidos. Tras aplicar
+  se muestran los cambios y los servicios/profesionales que quedaron inactivos por tener turnos.
+- **Límites.** No hay rate limit propio sobre `/api/asistente` (cada turno cuesta una llamada al
+  modelo): pendiente antes de abrir el panel a más usuarios.
+
+Los límites del cliente se duplican a propósito (el cliente no puede importar `@turnia/ai` sin
+arrastrar el SDK) y `turno.test.ts` verifica que coincidan con los del asistente.
+
 ## Autenticación
 
 Implementada con [Better Auth](https://www.better-auth.com) sobre la tabla
