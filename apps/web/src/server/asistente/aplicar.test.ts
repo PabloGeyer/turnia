@@ -149,4 +149,47 @@ describe("aplicarPropuesta", () => {
     const r = await aplicarPropuesta(d, owner, { propuesta: propuestaValida(), version: "v1" });
     expect(r).toMatchObject({ ok: true, desactivados });
   });
+
+  it("los mensajes de validación salen en español (sin textos por defecto en inglés)", async () => {
+    const { deps: d, aplicarConfig } = deps();
+    for (const propuesta of [undefined, null, "x", 3]) {
+      const r = await aplicarPropuesta(d, owner, { propuesta, version: "v1" });
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        const texto = [r.mensaje, ...r.detalles].join(" | ");
+        expect(texto).not.toMatch(/Invalid input|expected|received|Unrecognized|Required/i);
+        expect(texto).toMatch(/[a-záéíóú]/i);
+      }
+    }
+    expect(aplicarConfig).not.toHaveBeenCalled();
+  });
+
+  it("mantiene los mensajes propios del esquema y rechaza claves desconocidas anidadas", async () => {
+    const { deps: d, aplicarConfig } = deps();
+    const base = propuestaValida();
+    const anidada = { ...base, servicios: [{ ...base.servicios[0], descuento: 50 }] };
+    const r = await aplicarPropuesta(d, owner, { propuesta: anidada, version: "v1" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.detalles.join("|")).toMatch(/servicios\.0/);
+      expect(r.detalles.join("|")).not.toMatch(/Unrecognized|Invalid/);
+    }
+    expect(aplicarConfig).not.toHaveBeenCalled();
+  });
+
+  it("MAX_BYTES_PROPUESTA: una propuesta de 3000 servicios se rechaza por tamaño", async () => {
+    const { deps: d, aplicarConfig } = deps();
+    const servicio = propuestaValida().servicios[0] as Record<string, unknown>;
+    const enorme = {
+      ...propuestaValida(),
+      servicios: Array.from({ length: 3000 }, (_, i) => ({
+        ...servicio,
+        clave: `s${i}`,
+        nombre: `Servicio ${i}`,
+      })),
+    };
+    const r = await aplicarPropuesta(d, owner, { propuesta: enorme, version: "v1" });
+    expect(r).toMatchObject({ ok: false, mensaje: "La propuesta es demasiado grande." });
+    expect(aplicarConfig).not.toHaveBeenCalled();
+  });
 });

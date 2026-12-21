@@ -1,5 +1,6 @@
 import { type Cambio, ConfigNegocioSchema } from "@turnia/core";
 import { ConfigError, type EntidadDesactivada } from "@turnia/db";
+import { z } from "zod";
 import { mensajeErrorConfig } from "../../lib/asistente/errores";
 import { validarPropuestaTamano } from "../../lib/asistente/limites";
 import { puedeAplicar } from "../../lib/asistente/permisos";
@@ -23,6 +24,9 @@ export type ResultadoAplicar =
   | { ok: false; mensaje: string; detalles: string[] };
 
 const MAX_LARGO_VERSION = 128;
+
+/** Mensajes de Zod en español para los errores sin texto propio del esquema (tipos, claves de más). */
+const errorEnEspanol = z.locales.es().localeError;
 
 function fallo(codigo: string, mensajes: readonly string[] = []): ResultadoAplicar {
   return { ok: false, ...mensajeErrorConfig({ codigo, mensajes }) };
@@ -48,7 +52,7 @@ export async function aplicarPropuesta(
   const tamano = validarPropuestaTamano(entrada.propuesta);
   if (tamano) return { ok: false, mensaje: tamano, detalles: [] };
 
-  const parsed = ConfigNegocioSchema.safeParse(entrada.propuesta);
+  const parsed = ConfigNegocioSchema.safeParse(entrada.propuesta, { error: errorEnEspanol });
   if (!parsed.success) {
     return fallo(
       "propuesta_invalida",

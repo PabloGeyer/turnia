@@ -78,19 +78,3 @@ export function transmitirTurno(opciones: OpcionesTurno): ReadableStream<Uint8Ar
     },
   });
 }
-
-/** CSRF de un POST con cookies: el `Origin` tiene que ser el mismo host que sirve la app. */
-export function origenPermitido(h: {
-  origin: string | null;
-  host: string | null;
-  forwardedHost?: string | null;
-}): boolean {
-  if (!h.origin) return false;
-  let host: string;
-  try {
-    host = new URL(h.origin).host;
-  } catch {
-    return false;
-  }
-  return host === h.host || (h.forwardedHost != null && host === h.forwardedHost);
-}

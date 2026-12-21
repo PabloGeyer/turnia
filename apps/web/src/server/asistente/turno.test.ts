@@ -11,7 +11,7 @@ import {
   parsearEvento,
 } from "../../lib/asistente/eventos";
 import { MAX_CARACTERES, MAX_MENSAJES } from "../../lib/asistente/limites";
-import { origenPermitido, transmitirTurno } from "./turno";
+import { transmitirTurno } from "./turno";
 
 async function leer(stream: ReadableStream<Uint8Array>): Promise<EventoAsistente[]> {
   const texto = await new Response(stream).text();
@@ -109,20 +109,5 @@ describe("transmitirTurno (proveedor falso)", () => {
       expect(fin.propuesta).toBeUndefined();
       expect(fin.cambios).toEqual([]);
     }
-  });
-});
-
-describe("origenPermitido", () => {
-  it("acepta el mismo origen y rechaza otros o ausentes", () => {
-    expect(origenPermitido({ origin: "http://localhost:3000", host: "localhost:3000" })).toBe(true);
-    expect(
-      origenPermitido({ origin: "https://turnia.app", host: "x", forwardedHost: "turnia.app" }),
-    ).toBe(true);
-    expect(origenPermitido({ origin: "https://evil.com", host: "turnia.app" })).toBe(false);
-    expect(origenPermitido({ origin: null, host: "turnia.app" })).toBe(false);
-    expect(origenPermitido({ origin: "no es url", host: "turnia.app" })).toBe(false);
-    expect(origenPermitido({ origin: "https://turnia.app.evil.com", host: "turnia.app" })).toBe(
-      false,
-    );
   });
 });

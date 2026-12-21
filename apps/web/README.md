@@ -24,6 +24,7 @@ variables en el entorno de ejecución.
 | `AUTH_DATABASE_URL` | Sí | Conexión de Postgres del servidor de auth, con el rol `turnia_auth` (ver `packages/db/README.md`). En desarrollo/test cae a `DATABASE_URL` (el superusuario local) si falta. |
 | `RESEND_API_KEY` + `EMAIL_FROM` | Sí (las dos) | Credenciales de Resend para enviar emails reales. Si faltan en desarrollo/test, los emails se loguean por consola en vez de enviarse. |
 | `AUTH_CLIENT_IP_HEADER` | Sí | Header que el proxy inverso sobreescribe con la IP real del cliente (ver "Rate limiting" abajo). En desarrollo/test, si falta, el rate limit usa una clave fija en vez de confiar en `X-Forwarded-For`. |
+| `ASISTENTE_RATE_LIMIT_POR_MINUTO` / `REDIS_URL` | No | Turnos por minuto y usuario del asistente (default 10) y Redis opcional para compartir el contador (ver "Asistente"). |
 | `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` | No | Credenciales de Google OAuth (T6b). Si falta cualquiera de las dos, el login con Google queda deshabilitado y el botón no se muestra. |
 
 `DATABASE_URL` (ver `packages/db/README.md`) es la conexión de la aplicación
@@ -56,7 +57,7 @@ en el cliente (`src/lib/asistente/limites.ts`) y otra vez en el servidor.
 - **Streaming.** El chat (`chat.tsx`, client component) hace `POST /api/asistente` (Route Handler) y lee
   un stream NDJSON (`texto` / `fin` / `error`, ver `src/lib/asistente/eventos.ts`). El handler exige
   sesión verificada y negocio activo (la cookie solo vale si el usuario pertenece a ese negocio),
-  comprueba que `Origin` sea el mismo host (CSRF; los Route Handlers no tienen la protección de las
+  comprueba el origen (CSRF; los Route Handlers no tienen la protección de las
   server actions), carga la config con `leerConfig` y llama a `asistenteConfig` con
   `crearProveedoresDesdeEnv()`. Los errores del proveedor nunca llegan al cliente: solo un mensaje
   genérico (y se loguea únicamente el tipo de error). Las claves nunca salen del servidor.
@@ -75,8 +76,19 @@ en el cliente (`src/lib/asistente/limites.ts`) y otra vez en el servidor.
   cambió mientras charlabas; pedile al asistente que vuelva a proponer"), `propuesta_invalida` (lista
   los mensajes), `solo_owner`, `sin_acceso` y un genérico para `error_base`/desconocidos. Tras aplicar
   se muestran los cambios y los servicios/profesionales que quedaron inactivos por tener turnos.
-- **Límites.** No hay rate limit propio sobre `/api/asistente` (cada turno cuesta una llamada al
-  modelo): pendiente antes de abrir el panel a más usuarios.
+- **Seguridad del endpoint** (`src/server/asistente/manejador.ts`), en este orden y antes de leer el
+  cuerpo, la base o llamar al modelo: (1) `Origin` completo (esquema + host + puerto) contra
+  `BETTER_AUTH_URL` y `BETTER_AUTH_TRUSTED_ORIGINS` (coincidencia exacta, como Better Auth; nunca se mira
+  `Host` ni `X-Forwarded-Host`) → 403; (2) sesión verificada y negocio activo → 401; (3) cupo por usuario
+  → 429 con `Retry-After`. Después, el cuerpo se lee con tope de bytes por streaming (413; se cancela al
+  pasar el límite) y la conversación se valida (400) antes de `leerConfig`.
+- **Rate limit.** `ASISTENTE_RATE_LIMIT_POR_MINUTO` (entero ≥ 1; por defecto 10) turnos por minuto y
+  usuario, ventana fija. Con `REDIS_URL` el contador vive en Redis (compartido entre instancias); sin
+  ella, en memoria del proceso: **con varias instancias cada una cuenta por separado** (tope efectivo =
+  límite × instancias), así que en producción conviene configurar `REDIS_URL`. Si Redis falla, se usa el
+  contador en memoria (nunca queda sin límite).
+- **Mensajes de validación en español.** Los errores de `ConfigNegocioSchema` sin texto propio (tipos,
+  claves desconocidas) usan el locale `es` de Zod; los mensajes propios del esquema se conservan.
 
 Los límites del cliente se duplican a propósito (el cliente no puede importar `@turnia/ai` sin
 arrastrar el SDK) y `turno.test.ts` verifica que coincidan con los del asistente.
