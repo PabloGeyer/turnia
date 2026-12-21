@@ -112,6 +112,38 @@ audio y las transcripciones no se loguean ni se guardan (solo se registra el tip
 proveedor). Sin `GROQ_API_KEY` el banner dice "Modo de prueba: la transcripción de audio es simulada"
 (y se combina con el del modelo falso). `Permissions-Policy` permite el micrófono solo al propio sitio.
 
+## Mercado Pago (Fase 4 · T4)
+
+`/panel/pagos` (enlazado desde `/panel`): conectar y desconectar la cuenta de Mercado Pago del negocio activo y ver los
+últimos 20 pagos de seña (pendiente de seña / seña pagada / reembolso pendiente / reembolsado; los miembros los leen).
+
+- **Variables.** `MP_CLIENT_ID` + `MP_CLIENT_SECRET` (las dos, si no se usa el proveedor simulado), `MP_REDIRECT_URI`
+  (opcional; por defecto `${BETTER_AUTH_URL}/api/pagos/mp/callback`, y es la URL que hay que registrar en la app de MP) y
+  `PAGOS_TOKENS_KEY` (32 bytes en base64, `openssl rand -base64 32`). **En producción `PAGOS_TOKENS_KEY` es obligatoria**: sin
+  ella conectar falla cerrado (`?mp=config`). Solo con `NODE_ENV !== "production"` se usa una clave fija de desarrollo (no
+  secreta). Una clave presente pero mal formada falla en cualquier entorno.
+- **Modo de prueba (S10).** Sin credenciales el proveedor es el simulado y la página lo dice ("Modo de prueba: Mercado Pago
+  simulado"). "Conectar" vuelve directo al callback con un código de prueba (no hay pantalla de MP) y guarda tokens falsos.
+- **Inicio** (`conectarMpAction`, server action: Next.js exige mismo origen). Solo el dueño. Genera `state` (32 bytes
+  aleatorios) y PKCE S256; guarda state + verifier + usuario + negocio + vencimiento (10 min) en una cookie `turnia_mp_oauth`
+  (`httpOnly`, `SameSite=Lax` —el callback es una navegación de primer nivel—, `Secure` en producción, `path` del callback),
+  cifrada con AES-256-GCM (subclave derivada de `PAGOS_TOKENS_KEY`): en la URL solo viaja `state` y el `code_challenge`.
+- **Callback** (`GET /api/pagos/mp/callback`, `src/server/pagos/callback.ts`), en orden: sesión verificada → clave →
+  parámetros (Zod) → `state` (cookie, coincidencia exacta, no vencido, mismo usuario y negocio, un solo uso) → dueño del
+  negocio activo → parámetro `error` de MP → intercambio del código con `code_verifier` → cifrado de access/refresh →
+  upsert en `mp_cuenta` (`src/server/pagos/cuenta.ts`, con `withTenant`; RLS exige dueño). Siempre redirige a
+  `/panel/pagos?mp=<código>` (`conectado|desconectado|cancelado|estado|solo_owner|config|error`; cualquier otro valor se
+  ignora) y borra la cookie. No se loguea ningún token, código ni state, y los tokens nunca llegan al cliente (ni cifrados:
+  la página solo lee `mp_user_id` enmascarado, `conectado_at` y `expira_at`).
+- **Un solo uso.** La cookie se borra en la respuesta y además el proceso recuerda los `state` consumidos. Ese registro es
+  **por proceso**: con varias instancias, el segundo uso lo frena la cookie (que solo tiene el navegador que inició el flujo).
+- **Desconectar** (`desconectarMpAction`): dueño solamente; **borra la fila** de `mp_cuenta` (los tokens dejan de existir en
+  Turnia). No hay (en `@turnia/pagos`) una llamada para revocar el acceso en Mercado Pago: el mensaje le indica al dueño
+  hacerlo desde su cuenta de MP.
+- **Staff.** `mp_cuenta` no tiene política para el staff (RLS), así que no puede saber si está conectada: ve "Solo el dueño
+  puede conectar Mercado Pago" y los pagos. Mostrarle "conectado / no conectado" requiere una función `SECURITY DEFINER` en
+  `packages/db` (pendiente).
+
 ## Autenticación
 
 Implementada con [Better Auth](https://www.better-auth.com) sobre la tabla
