@@ -99,19 +99,44 @@ export function createAuth(options: CreateAuthOptions) {
     }
   };
 
+  const base = drizzleAdapter(options.db, {
+    provider: "pg",
+    schema: {
+      usuario: schema.usuario,
+      session: schema.session,
+      account: schema.account,
+      verification: schema.verification,
+    },
+  });
+  // `databaseHooks.user.update.before` does not know WHICH user is being updated, so a reserved user's
+  // emailVerified/name/image could still change. Every update of a `user` row (also inside transactions) is
+  // checked here instead, by the rows it targets.
+  type Adapter = ReturnType<typeof base>;
+  const vetarUpdate = async (a: Adapter, where: Parameters<Adapter["findMany"]>[0]["where"]) => {
+    const filas = await a.findMany<{ email?: string }>({ model: "user", where, limit: 50 });
+    if (filas.some((f) => esEmailReservado(f.email))) {
+      throw new APIError("FORBIDDEN", { message: "Forbidden" });
+    }
+  };
+  const protegido = (a: Adapter): Adapter => ({
+    ...a,
+    update: async (args) => {
+      if (args.model === "user") await vetarUpdate(a, args.where);
+      return a.update(args);
+    },
+    updateMany: async (args) => {
+      if (args.model === "user") await vetarUpdate(a, args.where);
+      return a.updateMany(args);
+    },
+    transaction: (cb) => a.transaction((trx) => cb(protegido(trx as Adapter) as typeof trx)),
+  });
+  const database = (opts: Parameters<typeof base>[0]) => protegido(base(opts));
+
   return betterAuth({
     secret: options.secret,
     baseURL: options.baseURL,
     trustedOrigins: options.trustedOrigins,
-    database: drizzleAdapter(options.db, {
-      provider: "pg",
-      schema: {
-        usuario: schema.usuario,
-        session: schema.session,
-        account: schema.account,
-        verification: schema.verification,
-      },
-    }),
+    database,
     // `generateId: false` lets single-use tokens (magic link, password
     // reset) fall back to a base64url digest instead of a real uuid, which
     // fails against our uuid columns; `generateId: "uuid"` keeps those

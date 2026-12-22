@@ -737,6 +737,66 @@ describe("Bot del negocio: ningún flujo de auth lo alcanza (cuenta de servicio,
     ).rejects.toThrow();
   });
 
+  it("ninguna actualización del usuario Bot pasa (emailVerified, nombre, imagen), ni por id ni por email", async () => {
+    const bot = await crearBot();
+    const ctx = await auth.$context;
+    for (const cambio of [{ emailVerified: false }, { name: "Otro" }, { image: "x" }]) {
+      await expect(
+        ctx.internalAdapter.updateUser(bot.id, cambio),
+        JSON.stringify(cambio),
+      ).rejects.toThrow();
+    }
+    await expect(
+      ctx.internalAdapter.updateUserByEmail(bot.email, { name: "Otro" }),
+    ).rejects.toThrow();
+    const { rows } = await adminDbPool.query(
+      "select nombre, email_verified from usuario where id = $1",
+      [bot.id],
+    );
+    expect(rows[0]).toEqual({ nombre: "Bot", email_verified: true });
+  });
+
+  it("un usuario normal sigue pudiendo actualizarse", async () => {
+    const { user } = await signUp(`upd-${randomUUID()}@turnia.test`);
+    const ctx = await auth.$context;
+    await ctx.internalAdapter.updateUser(user.id, { name: "Nuevo" });
+    const { rows } = await adminDbPool.query("select nombre from usuario where id = $1", [user.id]);
+    expect(rows[0]?.nombre).toBe("Nuevo");
+  });
+
+  it("filas forjadas de magic link y de reset para el Bot: 403 y sin sesiones ni cuentas", async () => {
+    const bot = await crearBot();
+    const token = `forjado-${randomUUID()}`;
+    await adminDbPool.query(
+      "insert into verification (identifier, value, expires_at) values ($1, $2, now() + interval '5 minutes')",
+      [
+        `magic-link:${token}`,
+        JSON.stringify({ type: "magic-link", email: bot.email.toUpperCase(), name: "Bot" }),
+      ],
+    );
+    // sin callbackURL, la API devuelve el error en lugar de redirigir
+    const ml = await auth.handler(
+      new Request(`http://localhost:3000/api/auth/magic-link/verify?token=${token}`, {
+        headers: { origin: "http://localhost:3000" },
+      }),
+    );
+    expect(ml.status).toBe(403);
+    expect(ml.headers.get("set-cookie") ?? "").not.toMatch(/session_token/);
+
+    const resetToken = `reset-${randomUUID()}`;
+    await adminDbPool.query(
+      "insert into verification (identifier, value, expires_at) values ($1, $2, now() + interval '5 minutes')",
+      [`reset-password:${resetToken}`, bot.id],
+    );
+    const rs = await handleRequest(authHighRateLimit, "/reset-password", {
+      newPassword: "test-password-zzzzzzzzzz",
+      token: resetToken,
+    });
+    expect(rs.status).toBe(403);
+    expect(await sesiones(bot.id)).toBe(0);
+    expect(await cuentas(bot.id)).toBe(0);
+  });
+
   it("los usuarios normales no se ven afectados", async () => {
     const email = `normal-${randomUUID()}@turnia.test`;
     await signUp(email);
