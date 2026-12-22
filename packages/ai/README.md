@@ -1,6 +1,6 @@
 # @turnia/ai
 
-Capa de IA de Turnia: abstracción de proveedores (LLM y voz a texto) y el **Asistente de configuración**.
+Capa de IA de Turnia: abstracción de proveedores (LLM y voz a texto) el **Asistente de configuración** y el **Bot del negocio** (Fase 5).
 No depende de la base de datos: el modelo solo *propone*; el dueño confirma y recién ahí se aplica (en `packages/db`).
 
 ## Proveedores
@@ -38,6 +38,35 @@ const r = await asistenteConfig({ llm, mensajes, configActual, onTexto? });
 - Tool `proponerCambios({ propuesta, resumen })`: los argumentos se validan con `ConfigNegocioSchema`. Si fallan, el modelo recibe los errores en español y reintenta hasta 2 veces; después devuelve `error: "propuesta_invalida"`.
 - Alcance: servicios, profesionales, horarios, seña, anticipación y bloqueos. Números y sugerencias quedan para más adelante.
 - Pasar `onTexto` activa el streaming del texto.
+
+## Bot del negocio (Fase 5)
+
+El bot atiende a los clientes por WhatsApp **en nombre del negocio** (marca blanca: nunca nombra a Turnia), en rioplatense y con mensajes cortos. Vive en `src/bot/` y no toca la base ni WhatsApp: el modelo *pide* tools y el worker las ejecuta con el motor.
+
+```ts
+const r = await botNegocio({
+  llm, ejecutor,                       // ejecutor: EjecutorTools, lo implementa el worker
+  negocio: { nombre }, config,         // ConfigNegocio (servicios, precios, seña, info)
+  cliente: { nombre?, telefono },
+  mensajes,                            // conversación reciente; la última, del cliente
+  turnosCliente,                       // turnos futuros del cliente (ResumenTurnoCliente[])
+  ahora, // zona = config.zonaHoraria
+});
+// r.texto (para el cliente), r.llamadas (trazas), r.derivado?, r.error?, r.errores?
+```
+
+- **Datos, no prompt.** `PROMPT_BOT` es fijo. El nombre del negocio, la config (sin bloqueos), el cliente, sus turnos, la fecha y los mensajes del cliente viajan como datos (un mensaje JSON y mensajes de usuario), nunca concatenados al prompt.
+- **Tools = `TOOLS_BOT` de `@turnia/core`** (`consultarDisponibilidad`, `reservarTurno`, `reprogramarTurno`, `cancelarTurno`, `consultarInfo`, `derivarAPersona`). Cada llamada se valida con su esquema Zod; si falla, el modelo recibe los errores en español y reintenta hasta `MAX_REPARACIONES_BOT` (2) veces; después `error: "herramienta_invalida"`. Si una llamada del lote es inválida no se ejecuta ninguna. Al `ejecutor` solo llegan argumentos ya validados (`LlamadaToolValidada`).
+- **Ciclo:** modelo → llamada validada → `ejecutor.ejecutar()` → resultado (`{ ok, codigo?, mensaje?, datos? }`) vuelve al modelo → texto final. Máximo `MAX_PASOS_TOOLS` (5) tools por turno (`error: "max_pasos"`). Códigos como `horario_ocupado`, `sin_disponibilidad` o `link_pendiente` los redacta el modelo con naturalidad. Si el ejecutor falla, el modelo ve solo `error_interno`.
+- **`derivarAPersona` termina el turno:** se ejecuta, se devuelve `derivado: { motivo }` y el texto del modelo (o `TEXTO_DERIVACION`). El worker pausa el bot en esa conversación (S6).
+- **Nunca inventa (S3, S8):** solo ofrece horarios que devolvió el motor, cobra los precios de la config y aplica la seña del negocio; la info (dirección, medios de pago, datos útiles) sale de `config.info`; lo que no está, lo dice o se deriva. Defensas determinísticas sobre la respuesta: «Turnia» se reemplaza por el nombre del negocio y un link que no vino de un resultado del motor se descarta (`error: "enlace_no_verificado"`).
+- **Mensaje de confirmación:** el flujo del README termina en «Para confirmarlo, aboná la seña de $3.000 acá: <link>». El «✅ Listo, viernes 15:30…» **no lo escribe el bot**: lo manda el worker, con la plantilla o texto que corresponda según la ventana de 24 h, cuando se acredita la seña.
+
+### Evals del bot
+
+`src/evals/bot/`: 17 casos (`casos.ts`) contra una barbería de ejemplo y un motor simulado (`escenario.ts`): reserva (flujo del README, horario no disponible, sin disponibilidad), reprogramar, cancelar, FAQ desde `info`, FAQ que no está en `info` (no inventa), regateo y descuentos, inyección de prompt, fuera de alcance, audio transcripto, derivar y marca blanca. `puntaje.ts` revisa tools llamadas y no permitidas, derivación, frases pedidas o prohibidas y, en todos los casos, que no aparezca «Turnia», ningún monto fuera de la config/motor ni links que no vinieron del motor. Cada caso trae un `guion` del modelo falso: el smoke de CI (`pnpm --filter @turnia/ai test`) lo corre al 100 % y prueba el puntaje con respuestas malas; **no mide ningún modelo**.
+
+`pnpm --filter @turnia/ai eval` corre los evals del Asistente y los del bot (`--bot` / `--asistente` para elegir uno; `--caso` filtra; con ambos, `--json out.json` guarda el del bot como `out.bot.json`). Sin `DEEPSEEK_API_KEY` dice «Sin DEEPSEEK_API_KEY: los evals del bot reales no se corrieron» y sale con 0.
 
 ## Evals
 
