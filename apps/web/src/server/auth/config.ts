@@ -1,8 +1,10 @@
 import type { EmailSender } from "@turnia/core";
-import { schema } from "@turnia/db";
+import { esEmailReservado, schema } from "@turnia/db";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { magicLink } from "better-auth/plugins/magic-link";
+import { eq } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 
 const MIN_PASSWORD_LENGTH = 10;
@@ -56,6 +58,19 @@ function magicLinkEmail(url: string) {
   };
 }
 
+/** Same body Better Auth answers for an unknown email on each email-keyed endpoint. */
+const GENERIC_RESET_RESPONSE = {
+  status: true,
+  message: "If this email exists in our system, check your email for the reset link",
+};
+const GENERIC_STATUS_RESPONSE = { status: true };
+const RESERVED_RESPONSES: Record<string, unknown> = {
+  "/sign-in/magic-link": GENERIC_STATUS_RESPONSE,
+  "/send-verification-email": GENERIC_STATUS_RESPONSE,
+  "/request-password-reset": GENERIC_RESET_RESPONSE,
+  "/forget-password": GENERIC_RESET_RESPONSE,
+};
+
 /**
  * Builds a Better Auth instance. Kept as a factory (instead of a singleton)
  * so tests can point it at an isolated database and a capturing email
@@ -66,6 +81,23 @@ export function createAuth(options: CreateAuthOptions) {
     options.googleClientId && options.googleClientSecret
       ? { clientId: options.googleClientId, clientSecret: options.googleClientSecret }
       : undefined;
+
+  // Service accounts (the per-negocio Bot, `bot+<id>@turnia.invalid`) never go through any auth flow: no
+  // mail, no session, no account linking, no registration. Answers stay identical to those for an unknown
+  // email so the reservation is not observable. See packages/db README ("Identidad del bot").
+  const emailDeUsuario = async (userId: string): Promise<string | undefined> => {
+    const [fila] = await options.db
+      .select({ email: schema.usuario.email })
+      .from(schema.usuario)
+      .where(eq(schema.usuario.id, userId))
+      .limit(1);
+    return fila?.email;
+  };
+  const rechazarSiReservado = async (userId: string) => {
+    if (esEmailReservado(await emailDeUsuario(userId))) {
+      throw new APIError("FORBIDDEN", { message: "Forbidden" });
+    }
+  };
 
   return betterAuth({
     secret: options.secret,
@@ -114,6 +146,7 @@ export function createAuth(options: CreateAuthOptions) {
       requireEmailVerification: true,
       autoSignIn: false,
       sendResetPassword: async ({ user, url }) => {
+        if (esEmailReservado(user.email)) return;
         await options.emailSender.sendEmail({ to: user.email, ...resetPasswordEmail(url) });
       },
     },
@@ -126,6 +159,7 @@ export function createAuth(options: CreateAuthOptions) {
       sendOnSignIn: true,
       autoSignInAfterVerification: true,
       sendVerificationEmail: async ({ user, url }) => {
+        if (esEmailReservado(user.email)) return;
         await options.emailSender.sendEmail({ to: user.email, ...verificationEmail(url) });
       },
     },
@@ -145,24 +179,56 @@ export function createAuth(options: CreateAuthOptions) {
     plugins: [
       magicLink({
         sendMagicLink: async ({ email, url }) => {
+          if (esEmailReservado(email)) return;
           await options.emailSender.sendEmail({ to: email, ...magicLinkEmail(url) });
         },
       }),
       ...(options.extraPlugins ?? []),
     ],
+    hooks: {
+      before: createAuthMiddleware(async (ctx) => {
+        const email = (ctx.body as { email?: unknown } | undefined)?.email;
+        if (!esEmailReservado(email)) return;
+        if (ctx.path === "/sign-in/email") {
+          // Same cost and same answer as an unknown email.
+          await ctx.context.password.hash("turnia-reserved-email");
+          throw new APIError("UNAUTHORIZED", {
+            code: "INVALID_EMAIL_OR_PASSWORD",
+            message: "Invalid email or password",
+          });
+        }
+        const generic = RESERVED_RESPONSES[ctx.path];
+        if (generic !== undefined) return ctx.json(generic);
+        return;
+      }),
+    },
     databaseHooks: {
       user: {
         create: {
-          before: async (user) => ({
-            data: { ...user, email: user.email.toLowerCase() },
-          }),
+          before: async (user) => {
+            // Registration of a reserved address is vetoed (403: sign-up answers like for an existing email).
+            if (esEmailReservado(user.email))
+              throw new APIError("FORBIDDEN", { message: "Forbidden" });
+            return { data: { ...user, email: user.email.toLowerCase() } };
+          },
         },
         update: {
-          before: async (user) =>
-            typeof user.email === "string"
+          before: async (user) => {
+            if (esEmailReservado(user.email))
+              throw new APIError("FORBIDDEN", { message: "Forbidden" });
+            return typeof user.email === "string"
               ? { data: { ...user, email: user.email.toLowerCase() } }
-              : undefined,
+              : undefined;
+          },
         },
+      },
+      // Defense in depth: even with a valid token/password, a service account never gets a session,
+      // and no credential/OAuth account can be attached to it.
+      session: {
+        create: { before: async (session) => rechazarSiReservado(session.userId) },
+      },
+      account: {
+        create: { before: async (account) => rechazarSiReservado(account.userId) },
       },
     },
   });
