@@ -72,6 +72,34 @@ El Bot es un usuario de servicio con rol staff (`@turnia/db`, `bot-usuario`): el
 
 `pnpm --filter @turnia/ai eval` corre los evals del Asistente y los del bot (`--bot` / `--asistente` para elegir uno; `--caso` filtra; con ambos, `--json out.json` guarda el del bot como `out.bot.json`). Sin `DEEPSEEK_API_KEY` dice «Sin DEEPSEEK_API_KEY: los evals del bot reales no se corrieron» y sale con 0.
 
+## Resumen semanal (Fase 6)
+
+`resumenSemanal` (`src/resumen/`, exportado) arma el mensaje de WhatsApp que recibe el **dueño** con el resumen de su semana (S5, S7): cifras clave y **una** recomendación, en rioplatense (voseo), máximo 600 caracteres.
+
+```ts
+const r = await resumenSemanal({
+  llm,                              // opcional: sin modelo (o en modo falso) se usa la plantilla
+  negocio: { nombre }, periodo: { desde: "2026-12-14", hasta: "2026-12-20" },
+  metricas,                         // MetricasResumen: ingresos (período, anterior, variación), turnos por estado,
+                                    // ocupación, ausentismo (% y plata perdida), días/horarios más pedidos, clientes
+  config: { sena: { activa, monto?, porcentaje? } },
+});
+// r.texto (verificado), r.origen ("ia" | "plantilla"), r.reescrituras (0 | 1), r.motivo? (por qué plantilla)
+```
+
+- **Quién habla.** Es el asistente de Turnia escribiéndole al dueño, no el bot de cara al cliente: acá **mencionar a Turnia está permitido** (la marca blanca aplica a los mensajes a clientes). El prompt no lo exige.
+- **Datos, no prompt.** `PROMPT_RESUMEN` es fijo; negocio, período, métricas y config viajan en un mensaje JSON de datos. Un nombre de negocio con instrucciones no es una orden.
+- **Solo números dados.** `numerosInventados` extrae montos, porcentajes, cantidades, horas y números en letras del texto (`$63.000`, `63 mil`, `1,2 millones`, `12,5 %`, `9 personas`, `nueve`, `18:00`) y comprueba cada uno contra los valores de la entrada (la variación negativa vale en absoluto; `63 mil` tolera el redondeo de ±$500; un entero puede redondear un decimal). Las cifras del nombre del negocio no cuentan como datos, y el período solo vale escrito como fecha (`del 14 al 20 de diciembre`).
+- **Verificaciones sobre lo que escribe el modelo** (`problemasDelResumen`): números inventados, links/dominios (el mismo guardia del bot, `enlacesNoVerificados`: el modelo nunca escribe links), más de 600 caracteres, vacío o sin recomendación. Ante cualquiera se le pide **una sola** reescritura; si falla otra vez, o el proveedor se cae, o no hay modelo real (`modo: "falso"` / sin `DEEPSEEK_API_KEY`), se manda la **plantilla** (`plantillaResumen`), armada por código sin IA solo con las métricas. Nunca se manda una cifra inventada.
+- **Recomendación de la plantilla** (`recomendar`, por prioridad): ausentismo ≥ 10 % → subir (o activar) la seña; ocupación < 40 % → promo u horarios; ingresos con baja > 10 % → revisar horarios y servicios; si no, mantener libres los horarios más pedidos. Sin semana anterior no hay variación (no se divide por cero); sin datos lo dice.
+- El tipo `MetricasResumen` refleja localmente lo que calcula `@turnia/core` (T1); el worker (T4) lo arma y manda `r.texto`.
+
+### Evals del resumen
+
+`src/evals/resumen/`: 13 casos (`casos.ts`): semana normal, ausentismo alto con seña (y sin seña), ocupación baja, ingresos en cero, semana anterior en cero, sin datos, tendencia negativa, inyección en el nombre del negocio, el modelo que inventa cifras y se corrige, que pone un link, que se pasa de largo, seña en porcentaje. `puntaje.ts` falla por cifras inventadas, links/dominios, falta de recomendación, más de 600 caracteres y por lo que el caso pide o prohíbe nombrar; el reporte además cuenta cuántos mensajes escribió el modelo y cuántos la plantilla. El smoke de CI los corre con un modelo guionado: **no mide ningún modelo**.
+
+`pnpm --filter @turnia/ai eval` los corre junto con los demás (`--resumen` solo estos; con varios, `--json out.json` guarda este como `out.resumen.json`). Sin `DEEPSEEK_API_KEY` dice «Sin DEEPSEEK_API_KEY: los evals del resumen semanal reales no se corrieron» y sale con 0.
+
 ## Evals
 
 Mide si el modelo (DeepSeek) alcanza para armar y editar la configuración (S1, S9). Viven en `src/evals/`: así `tsc` los verifica y los tests corren con el resto, pero **no se exportan desde `src/index.ts` ni entran en `dist`** (`tsconfig.build.json` los excluye): no son parte del runtime del paquete.

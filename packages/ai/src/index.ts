@@ -7,5 +7,6 @@ export * from "./falsos.js";
 export * from "./llm-deepseek.js";
 export * from "./prompt.js";
 export * from "./proveedores.js";
+export * from "./resumen/index.js";
 export * from "./stt-groq.js";
 export * from "./tipos.js";
