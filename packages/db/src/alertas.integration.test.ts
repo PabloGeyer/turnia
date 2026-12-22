@@ -482,6 +482,56 @@ describe("verificación del celular del dueño (S6)", () => {
     expect(r2?.resultado).toBe("ya_generado");
   });
 
+  it("denegaciones del owner con SQL propio: no borra la fila, no pasa a turnia_worker (SET ROLE) y no ejecuta generar", async () => {
+    const t = await env.crearTenant();
+    await guardarAlertas(env.appDb, owner(t), { celular: CELULAR });
+    const raw = env.asApp(t.negocioId, t.owner);
+    expect(
+      await sqlstate(raw("update alertas_negocio set codigo_hash = $1", ["a".repeat(64)])),
+    ).toBe("42501");
+    expect(await sqlstate(raw("update alertas_negocio set celular_verificado_at = now()"))).toBe(
+      "42501",
+    );
+    expect(await sqlstate(raw("delete from alertas_negocio"))).toBe("42501");
+    expect(await sqlstate(raw("set local role turnia_worker"))).toBe("42501");
+    expect(
+      await sqlstate(
+        raw("select * from alertas_generar_verificacion($1::uuid, $2::uuid, $3, $4)", [
+          t.negocioId,
+          randomUUID(),
+          CELULAR,
+          "a".repeat(64),
+        ]),
+      ),
+    ).toBe("42501");
+    expect(
+      await env.q(
+        "select celular_dueno, celular_verificado_at, codigo_hash from alertas_negocio where negocio_id = $1",
+        [t.negocioId],
+      ),
+    ).toEqual([{ celular_dueno: CELULAR, celular_verificado_at: null, codigo_hash: null }]);
+  });
+
+  it("12 pedidos simultáneos del owner: solo uno se registra, los demás son demasiado_pronto", async () => {
+    const t = await env.crearTenant();
+    await guardarAlertas(env.appDb, owner(t), { celular: CELULAR });
+    const resultados = await Promise.all(
+      Array.from({ length: 12 }, () =>
+        pedirVerificacionCelular(env.appDb, owner(t)).then(
+          () => "ok",
+          (e: unknown) => (e instanceof AlertasError ? e.codigo : `otro:${String(e)}`),
+        ),
+      ),
+    );
+    expect(resultados.filter((r) => r === "ok")).toHaveLength(1);
+    expect(resultados.filter((r) => r === "demasiado_pronto")).toHaveLength(11);
+    expect(
+      await env.q("select codigo_pedidos as n from alertas_negocio where negocio_id = $1", [
+        t.negocioId,
+      ]),
+    ).toEqual([{ n: 1 }]);
+  });
+
   it("generar solo vale para el pedido vigente: otro pedido, celular cambiado o pedido de más de 10 minutos son no_vigente; un reintento no genera otro código", async () => {
     const t = await env.crearTenant();
     await guardarAlertas(env.appDb, owner(t), { celular: CELULAR });
@@ -556,6 +606,36 @@ describe("verificación del celular del dueño (S6)", () => {
         t.negocioId,
       ]),
     ).toEqual([{ n: 1 }]);
+  });
+
+  it("el secreto de desarrollo solo rige con NODE_ENV development o test; cualquier otro valor (o sin definir) exige ALERTAS_CODIGO_SECRET de 16+ y falla cerrado", () => {
+    const largo = "x".repeat(16);
+    for (const nodeEnv of ["development", "test"]) {
+      expect(resolverSecretoCodigo(undefined, { NODE_ENV: nodeEnv }).length).toBeGreaterThan(16);
+      expect(
+        resolverSecretoCodigo(undefined, { NODE_ENV: nodeEnv, ALERTAS_CODIGO_SECRET: largo }),
+      ).toBe(largo);
+    }
+    for (const nodeEnv of [
+      undefined,
+      "",
+      "production",
+      "staging",
+      "prod",
+      "Development",
+      "preview",
+    ]) {
+      const env = nodeEnv === undefined ? {} : { NODE_ENV: nodeEnv };
+      expect(() => resolverSecretoCodigo(undefined, env)).toThrow(/obligatorio/);
+      expect(() => resolverSecretoCodigo({ secreto: "corto" }, env)).toThrow(/obligatorio/);
+      expect(() =>
+        resolverSecretoCodigo(undefined, { ...env, ALERTAS_CODIGO_SECRET: "corto" }),
+      ).toThrow(AlertasError);
+      expect(resolverSecretoCodigo(undefined, { ...env, ALERTAS_CODIGO_SECRET: largo })).toBe(
+        largo,
+      );
+      expect(resolverSecretoCodigo({ secreto: largo }, env)).toBe(largo);
+    }
   });
 
   it("el secreto es obligatorio en producción (falla cerrado, sin tocar la base) y en desarrollo usa uno fijo", async () => {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { ingresosDelMes } from "@turnia/core";
+import { ingresosDelMes, limitesDelMes } from "@turnia/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   guardarAlertas,
@@ -793,6 +793,75 @@ describe("leerDatosMetricas (S2, S10)", () => {
     });
     expect(ing.actual).toBe(1200);
     expect(ing.senasRetenidas).toBe(1200);
+  });
+
+  it("una seña reembolsada no cuenta como ingreso (aunque el turno esté ausente o cancelado)", async () => {
+    const t = await env.crearTenant();
+    const agenda = await sembrarAgenda(env, t);
+    const c = await sembrarCliente(env, t);
+    const retenida = await turnoPagado(agenda, new Date("2030-04-05T13:00:00Z"), c.clienteId, 800);
+    const devuelta = await turnoPagado(agenda, new Date("2030-04-06T13:00:00Z"), c.clienteId, 500);
+    await env.q("update turno set estado = 'ausente' where id = $1", [retenida.turnoId]);
+    await env.q("update turno set estado = 'cancelado', cancelado_at = now() where id = $1", [
+      devuelta.turnoId,
+    ]);
+    await env.q(
+      "update pago set estado = 'reembolso_pendiente', reembolso_motivo = 'cancelado_cliente', reembolso_solicitado_at = $2 where id = $1",
+      [devuelta.pagoId, new Date("2030-04-06T14:00:00Z")],
+    );
+    await env.q(
+      "update pago set estado = 'reembolsado', reembolso_id = 'r-x', reembolsado_at = $2 where id = $1",
+      [devuelta.pagoId, new Date("2030-04-06T15:00:00Z")],
+    );
+    const r = await leerDatosMetricas(env.appDb, owner(t), { desde, hasta });
+    const ing = ingresosDelMes({
+      turnos: r.turnos.map((x) => ({ ...x, clienteId: x.clienteId ?? "" })),
+      pagos: r.pagos.map((p) => ({
+        turnoId: p.turnoId,
+        monto: p.monto,
+        estado: p.estado as "aprobado" | "reembolsado",
+      })),
+      mes: "2030-04",
+      zonaHoraria: "UTC",
+    });
+    expect(ing.actual).toBe(800);
+    expect(ing.senasRetenidas).toBe(800);
+  });
+
+  it("el mes se corta en la medianoche del negocio: en Buenos Aires el 1 de mayo 02:30Z es abril y 03:00Z es mayo", async () => {
+    const t = await env.crearTenant();
+    const agenda = await sembrarAgenda(env, t);
+    const c = await sembrarCliente(env, t);
+    const zona = "America/Argentina/Buenos_Aires";
+    const deAbril = await sembrarTurno(env, agenda, {
+      inicio: new Date("2030-05-01T02:30:00Z"),
+      estado: "completado",
+      clienteId: c.clienteId,
+      precio: 1000,
+    });
+    const deMayo = await sembrarTurno(env, agenda, {
+      inicio: new Date("2030-05-01T03:00:00Z"),
+      estado: "completado",
+      clienteId: c.clienteId,
+      precio: 7000,
+    });
+    const abril = limitesDelMes("2030-04", zona);
+    const mayo = limitesDelMes("2030-05", zona);
+    expect(abril.hasta.toISOString()).toBe("2030-05-01T03:00:00.000Z");
+    const ingresos = async (rango: { desde: Date; hasta: Date }, mes: string) => {
+      const r = await leerDatosMetricas(env.appDb, owner(t), rango);
+      return {
+        ids: r.turnos.map((x) => x.id),
+        actual: ingresosDelMes({
+          turnos: r.turnos.map((x) => ({ ...x, clienteId: x.clienteId ?? "" })),
+          pagos: [],
+          mes,
+          zonaHoraria: zona,
+        }).actual,
+      };
+    };
+    expect(await ingresos(abril, "2030-04")).toEqual({ ids: [deAbril], actual: 1000 });
+    expect(await ingresos(mayo, "2030-05")).toEqual({ ids: [deMayo], actual: 7000 });
   });
 
   it("otro negocio, o un usuario que no es miembro, no ve nada de este", async () => {
