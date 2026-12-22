@@ -4,6 +4,8 @@ import {
   DIAS,
   type DiaClave,
   type HorariosConfig,
+  infoDe,
+  MEDIOS_DE_PAGO,
   NOMBRE_DIA,
   type ProfesionalConfig,
   type SenaNegocioConfig,
@@ -18,7 +20,8 @@ export type GrupoCambio =
   | "anticipacion"
   | "feriados"
   | "zona"
-  | "bloqueos";
+  | "bloqueos"
+  | "info";
 
 export type EntidadCambio =
   | "servicio"
@@ -28,7 +31,9 @@ export type EntidadCambio =
   | "anticipacion"
   | "feriados"
   | "zonaHoraria"
-  | "bloqueo";
+  | "bloqueo"
+  | "info"
+  | "datoUtil";
 
 /** Un cambio entre dos configuraciones: forma estructurada para la UI + texto legible. */
 export interface Cambio {
@@ -429,9 +434,110 @@ function diffBloqueos(actual: ConfigNegocio, propuesta: ConfigNegocio): Cambio[]
   );
 }
 
+const ETIQUETA_MEDIO: Record<string, string> = {
+  efectivo: "efectivo",
+  debito: "tarjeta de débito",
+  credito: "tarjeta de crédito",
+  transferencia: "transferencia",
+  mercadopago: "Mercado Pago",
+};
+
+/** Medios en el orden de la lista cerrada (el orden de carga no importa); «otro» muestra su texto. */
+function formatearMedios(medios: readonly string[], otro: string | undefined): string {
+  const ordenados = MEDIOS_DE_PAGO.filter((m) => medios.includes(m)).map((m) =>
+    m === "otro" ? (otro ?? "otro") : (ETIQUETA_MEDIO[m] ?? m),
+  );
+  return ordenados.length === 0 ? "ninguno" : ordenados.join(", ");
+}
+
+function diffTextoInfo(
+  campo: "direccion" | "comoLlegar",
+  etiqueta: string,
+  a: string | undefined,
+  p: string | undefined,
+): Cambio[] {
+  if (a === p) return [];
+  const base = {
+    grupo: "info",
+    entidad: "info",
+    clave: campo,
+    campo,
+    antes: a,
+    despues: p,
+  } as const;
+  if (a === undefined) {
+    return [{ ...base, tipo: "agregado", texto: `${etiqueta}: se carga «${p}»` }];
+  }
+  if (p === undefined) {
+    return [{ ...base, tipo: "eliminado", texto: `${etiqueta}: se quita «${a}»` }];
+  }
+  return [{ ...base, tipo: "modificado", texto: `${etiqueta}: de «${a}» a «${p}»` }];
+}
+
+function diffInfo(actual: ConfigNegocio, propuesta: ConfigNegocio): Cambio[] {
+  const a = infoDe(actual);
+  const p = infoDe(propuesta);
+  const out: Cambio[] = [
+    ...diffTextoInfo("direccion", "Dirección", a.direccion, p.direccion),
+    ...diffTextoInfo("comoLlegar", "Cómo llegar", a.comoLlegar, p.comoLlegar),
+  ];
+  const ma = formatearMedios(a.mediosDePago, a.otroMedioDePago);
+  const mp = formatearMedios(p.mediosDePago, p.otroMedioDePago);
+  if (ma !== mp) {
+    out.push({
+      grupo: "info",
+      tipo: "modificado",
+      entidad: "info",
+      clave: "mediosDePago",
+      campo: "mediosDePago",
+      antes: ma,
+      despues: mp,
+      texto: `Medios de pago: de ${ma} a ${mp}`,
+    });
+  }
+  const conClave = (xs: readonly { pregunta: string; respuesta: string }[]) =>
+    xs.map((d) => ({ ...d, clave: d.pregunta }));
+  out.push(
+    ...diffColeccion(
+      conClave(a.datosUtiles),
+      conClave(p.datosUtiles),
+      (n) => ({
+        grupo: "info",
+        tipo: "agregado",
+        entidad: "datoUtil",
+        clave: n.clave,
+        texto: `Se agrega el dato útil «${n.pregunta}»`,
+      }),
+      (x, y) =>
+        x.respuesta === y.respuesta
+          ? []
+          : [
+              {
+                grupo: "info",
+                tipo: "modificado",
+                entidad: "datoUtil",
+                clave: x.clave,
+                campo: "respuesta",
+                antes: x.respuesta,
+                despues: y.respuesta,
+                texto: `Dato útil «${x.pregunta}»: respuesta de «${x.respuesta}» a «${y.respuesta}»`,
+              },
+            ],
+      (x) => ({
+        grupo: "info",
+        tipo: "eliminado",
+        entidad: "datoUtil",
+        clave: x.clave,
+        texto: `Se elimina el dato útil «${x.pregunta}»`,
+      }),
+    ),
+  );
+  return out;
+}
+
 /**
  * Cambios entre la config actual y la propuesta, en orden estable: servicios, profesionales,
- * horarios, seña, anticipación, feriados, zona horaria y bloqueos; dentro de cada colección,
+ * horarios, seña, anticipación, feriados, zona horaria, bloqueos e info del negocio; dentro de cada colección,
  * agregados → modificados → eliminados. Identidad por `clave`. Sin cambios → `[]`.
  */
 export function diffConfig(actual: ConfigNegocio, propuesta: ConfigNegocio): Cambio[] {
@@ -474,5 +580,6 @@ export function diffConfig(actual: ConfigNegocio, propuesta: ConfigNegocio): Cam
     ...feriados,
     ...zona,
     ...diffBloqueos(actual, propuesta),
+    ...diffInfo(actual, propuesta),
   ];
 }

@@ -141,3 +141,40 @@ estructurada para la UI, siempre en el mismo orden (servicios, profesionales, ho
 anticipación, feriados, zona horaria, bloqueos; dentro de cada colección: agregados,
 modificados, eliminados). Identidad por `clave`; precios como `$35.000`. Sin cambios → `[]`.
 `configVacia()` es la config por defecto de un negocio nuevo.
+
+### Info del negocio (`config.info`, Fase 5 · S8)
+
+Lo que el bot de WhatsApp puede decir del negocio; se carga charlando con el asistente y el bot
+nunca inventa lo que no esté acá. `info?` es **opcional** en `ConfigNegocio` (las configs guardadas
+antes de la Fase 5 siguen siendo válidas; ausente = `infoVacia()`, usá `infoDe(config)` para leerla);
+`configVacia()` no la incluye (equivale a `infoVacia()`; así la config que lee la base de un negocio nuevo sigue siendo igual a `configVacia()`). Dentro de `info`: `direccion?` (≤ 200), `comoLlegar?` (≤ 500),
+`mediosDePago` (lista cerrada: `efectivo`, `debito`, `credito`, `transferencia`, `mercadopago`, `otro`;
+sin repetidos; `otro` exige `otroMedioDePago` ≤ 80 y viceversa) y `datosUtiles` (hasta 30
+`{ pregunta ≤ 200, respuesta ≤ 1000 }`, preguntas únicas). Sin caracteres de control; campos
+desconocidos rechazados. `diffConfig` las informa al final (grupo `info`): dirección y cómo llegar
+(se carga / se quita / de «a» a «b»), medios de pago (orden irrelevante) y datos útiles por pregunta.
+
+## Bot de WhatsApp (Fase 5) (`bot/`)
+
+Piezas puras y compartidas entre el agente (`packages/ai`), el worker y el cliente de WhatsApp.
+
+- **`verificarFirmaMeta({ firmaHeader, cuerpoCrudo, secretoApp })`** (S4): valida
+  `X-Hub-Signature-256: sha256=<hex>` ([doc de Meta](https://developers.facebook.com/docs/graph-api/webhooks/getting-started#validate-payloads)):
+  HMAC-SHA256 sobre los **bytes crudos** del cuerpo (`Uint8Array | string`), no sobre el JSON
+  re-serializado; comparación en tiempo constante. Devuelve `{ ok: true }` o
+  `{ ok: false, motivo: "header_ausente" | "header_malformado" | "secreto_ausente" | "firma_invalida" }`
+  y nunca lanza.
+- **Ventana de 24 h** (S1): `ventanaAbierta({ ultimoMensajeClienteEn, ahora })` es `true` si pasaron
+  menos de 24 h desde el último mensaje **entrante** del cliente (exactamente 24 h = cerrada; sin
+  mensaje o fecha inválida = cerrada; se tolera hasta 5 min de desfase de reloj hacia el futuro).
+  `tipoDeEnvio(...)` → `"texto_libre"` (dentro) o `"plantilla"` (fuera: solo plantillas aprobadas).
+- **`normalizarTelefonoAR(valor)`**: celulares argentinos a E.164 `+549<área><número>`; acepta
+  `+54 9 11 5555-0000`, `011 15 5555-0000`, `11 15 5555-0000`, `5491155550000` (`wa_id`),
+  `541155550000`, `1155550000`; devuelve `{ ok: true, e164 }` o `{ ok: false, motivo: "telefono_invalido" }`.
+  El cliente se identifica por este número dentro de cada negocio.
+- **Tools del bot** (S3, S7): esquemas Zod estrictos y acotados, con errores en español, y tipos:
+  `ConsultarDisponibilidadSchema { servicio (clave o nombre), profesional? | "cualquiera", desde (AAAA-MM-DD), hasta? (rango ≤ 31 días) }`,
+  `ReservarTurnoSchema { servicio, profesional | "cualquiera", inicio (AAAA-MM-DDTHH:MM local), nombreCliente? }`,
+  `ReprogramarTurnoSchema { turnoId?, nuevoInicio }`, `CancelarTurnoSchema { turnoId? }`,
+  `ConsultarInfoSchema { tema? }`, `DerivarAPersonaSchema { motivo ≤ 300 }`; `TOOLS_BOT` las junta por
+  nombre. Sin lógica de negocio: las ejecuta el worker, que valida permisos y negocio.

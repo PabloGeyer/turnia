@@ -306,6 +306,140 @@ function repetidas(
   });
 }
 
+/** Medios de pago de la lista cerrada; «otro» se acompaña de `otroMedioDePago`. */
+export const MEDIOS_DE_PAGO = [
+  "efectivo",
+  "debito",
+  "credito",
+  "transferencia",
+  "mercadopago",
+  "otro",
+] as const;
+export type MedioDePago = (typeof MEDIOS_DE_PAGO)[number];
+
+/** Tope de datos útiles (preguntas frecuentes) por negocio. */
+export const MAX_DATOS_UTILES = 30;
+
+function textoInfo(vacioMsg: string, max: number, largoMsg: string) {
+  return z
+    .string({ error: vacioMsg })
+    .trim()
+    .min(1, vacioMsg)
+    .max(max, largoMsg)
+    .refine(sinControl, MSG_CONTROL);
+}
+
+export const DatoUtilSchema = z.strictObject(
+  {
+    pregunta: textoInfo(
+      "El dato útil necesita una pregunta",
+      200,
+      "La pregunta no puede superar los 200 caracteres",
+    ),
+    respuesta: textoInfo(
+      "El dato útil necesita una respuesta",
+      1000,
+      "La respuesta no puede superar los 1000 caracteres",
+    ),
+  },
+  { error: errorObjeto },
+);
+export type DatoUtilConfig = z.output<typeof DatoUtilSchema>;
+
+/**
+ * Info del negocio que el bot de WhatsApp puede decir (S8): el bot nunca inventa lo que no esté acá.
+ * Se edita charlando con el asistente. `info` es opcional en `ConfigNegocio` para que las configs
+ * guardadas antes de la Fase 5 sigan siendo válidas; ausente equivale a `infoVacia()` (ver `infoDe`).
+ */
+export const InfoNegocioSchema = z
+  .strictObject(
+    {
+      direccion: textoInfo(
+        "La dirección no puede estar vacía",
+        200,
+        "La dirección no puede superar los 200 caracteres",
+      ).optional(),
+      comoLlegar: textoInfo(
+        "«Cómo llegar» no puede estar vacío",
+        500,
+        "«Cómo llegar» no puede superar los 500 caracteres",
+      ).optional(),
+      mediosDePago: z
+        .array(
+          z.enum(MEDIOS_DE_PAGO, {
+            error:
+              "Los medios de pago deben ser: efectivo, debito, credito, transferencia, mercadopago u otro",
+          }),
+          {
+            error:
+              "Los medios de pago deben ser: efectivo, debito, credito, transferencia, mercadopago u otro",
+          },
+        )
+        .default([]),
+      /** Texto del medio «otro» (por ejemplo «Cuenta DNI»). */
+      otroMedioDePago: textoInfo(
+        "El otro medio de pago no puede estar vacío",
+        80,
+        "El otro medio de pago no puede superar los 80 caracteres",
+      ).optional(),
+      datosUtiles: z
+        .array(DatoUtilSchema)
+        .max(MAX_DATOS_UTILES, `Se pueden cargar hasta ${MAX_DATOS_UTILES} datos útiles`)
+        .default([]),
+    },
+    { error: errorObjeto },
+  )
+  .superRefine((i, ctx) => {
+    const vistos = new Set<string>();
+    i.mediosDePago.forEach((m, k) => {
+      if (vistos.has(m)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["mediosDePago", k],
+          message: `El medio de pago «${m}» está repetido`,
+        });
+      }
+      vistos.add(m);
+    });
+    const hayOtro = vistos.has("otro");
+    if (hayOtro && i.otroMedioDePago === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["otroMedioDePago"],
+        message: "Si el medio de pago es «otro», indicá cuál en «otroMedioDePago»",
+      });
+    }
+    if (!hayOtro && i.otroMedioDePago !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["otroMedioDePago"],
+        message: "«otroMedioDePago» solo se usa si entre los medios de pago está «otro»",
+      });
+    }
+    const preguntas = new Set<string>();
+    i.datosUtiles.forEach((d, k) => {
+      if (preguntas.has(d.pregunta)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["datosUtiles", k, "pregunta"],
+          message: `La pregunta «${d.pregunta}» está repetida`,
+        });
+      }
+      preguntas.add(d.pregunta);
+    });
+  });
+export type InfoNegocioConfig = z.output<typeof InfoNegocioSchema>;
+
+/** Info sin cargar. */
+export function infoVacia(): InfoNegocioConfig {
+  return { mediosDePago: [], datosUtiles: [] };
+}
+
+/** La info de una config, o vacía si es anterior a la Fase 5. */
+export function infoDe(c: { info?: InfoNegocioConfig | undefined }): InfoNegocioConfig {
+  return c.info ?? infoVacia();
+}
+
 /**
  * Toda la configuración reservable de un negocio, en una forma estable y sin IDs de base
  * (identidad por `clave`) que la IA puede escribir y el comerciante puede revisar.
@@ -346,6 +480,7 @@ export const ConfigNegocioSchema = z
         .max(50, "Se pueden configurar hasta 50 profesionales"),
       horarios: HorariosSchema,
       bloqueos: z.array(BloqueoSchema).max(500, "Se pueden configurar hasta 500 bloqueos"),
+      info: InfoNegocioSchema.optional(),
     },
     { error: errorObjeto },
   )
