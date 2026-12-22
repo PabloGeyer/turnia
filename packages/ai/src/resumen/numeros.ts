@@ -16,12 +16,10 @@ export interface NumeroEncontrado {
 }
 
 const NUM_RE =
-  /(\$\s?)?(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?::(\d{2}))?(\s?(?:mil|millones?|k)(?![\p{L}\d]))?(\s?%)?/giu;
+  /(\$\s?)?(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?::(\d{2}))?(\s?(?:mil|millones?|k|lucas?|palos?)(?![\p{L}\d]))?(\s?%)?/giu;
 
-/** Unidades 1–9 (las únicas que pueden seguir a «treinta y …»). */
+/** Unidades 2–9 (con «uno/una/un» van aparte: solo cuentan como 1 junto a un sustantivo contable). */
 const UNIDADES: Record<string, number> = {
-  uno: 1,
-  una: 1,
   dos: 2,
   tres: 3,
   cuatro: 4,
@@ -78,13 +76,59 @@ const CENTENAS: Record<string, number> = {
   novecientos: 900,
 };
 /** Palabras que son una cantidad por sí solas. */
-const SUELTAS: Record<string, number> = { cero: 0, mitad: 0.5, doble: 2, docena: 12 };
+const SUELTAS: Record<string, number> = { cero: 0 };
+/** «un/uno/una» valen 1 solo si les sigue uno de estos sustantivos contables (lista cerrada): «una persona», no «una promo». */
+const UNO = new Set(["un", "uno", "una"]);
+const CONTABLES = new Set([
+  "persona",
+  "personas",
+  "cliente",
+  "clientes",
+  "turno",
+  "turnos",
+  "reserva",
+  "reservas",
+  "ausencia",
+  "ausencias",
+  "cancelacion",
+  "cancelaciones",
+  "hora",
+  "horas",
+  "dia",
+  "dias",
+]);
+/** «la mitad / el doble / una docena / un par / una decena / cientos» cuentan solo seguidos de «de [los/las…] <cantidad>». */
+const CANTIDAD_DE: Record<string, number | null> = {
+  mitad: 0.5,
+  doble: 2,
+  docena: 12,
+  decena: 10,
+  par: 2,
+  cientos: null,
+};
+const SE_CUENTAN = new Set([...CONTABLES, "ingresos", "plata", "pesos", "ventas", "senas"]);
+const DETERMINANTES_PLURAL = new Set([
+  "los",
+  "las",
+  "tus",
+  "sus",
+  "mis",
+  "esos",
+  "esas",
+  "estos",
+  "estas",
+]);
+const LUCAS = new Set(["luca", "lucas"]);
+const PALOS = new Set(["palo", "palos"]);
 const ES_PALABRA_NUMERICA = new Set([
   ...Object.keys(UNIDADES),
   ...Object.keys(HASTA_VEINTINUEVE),
   ...Object.keys(DECENAS),
   ...Object.keys(CENTENAS),
   ...Object.keys(SUELTAS),
+  ...UNO,
+  ...Object.keys(CANTIDAD_DE),
+  "media",
   "mil",
   "millon",
   "millones",
@@ -118,7 +162,10 @@ function interpretar(s: string): number[] {
 
 /**
  * Números escritos con letras, completos: «treinta y nueve» es 39 (no 30 y 9), «ciento veinte» 120, «dos mil quinientos» 2500,
- * «veintiún» 21. «uno/una», «mitad», «doble» y «docena» también cuentan. Un «mil» o «millones» pegado a una cifra ya se
+ * «veintiún» 21, «cuarenta lucas» 40.000. «un/uno/una» valen 1 SOLO junto a un sustantivo contable de una lista cerrada (`CONTABLES`: persona,
+ * cliente, turno, reserva, ausencia, cancelación, hora, día): «una persona» sí, «una promo», «una semana buena», «una vez» no.
+ * «mitad / doble / docena / media docena / un par / decena / cientos» cuentan solo seguidos de «de [los/las…] <cantidad>» («la mitad
+ * de los turnos»; «la mitad de la semana» no). Los ordinales («primero») y los números romanos NO son cantidades: se ignoran. Un «mil» o «millones» pegado a una cifra ya se
  * contó con la cifra («63 mil»). `plano` va en minúsculas y sin acentos.
  */
 function numerosEnLetras(plano: string): NumeroEncontrado[] {
@@ -144,6 +191,51 @@ function numerosEnLetras(plano: string): NumeroEncontrado[] {
     }
     if (primera.w in SUELTAS) {
       res.push(letras(primera.w, SUELTAS[primera.w] ?? 0));
+      i++;
+      continue;
+    }
+    const junto = (k: number) => {
+      const a = palabras[k];
+      const b = palabras[k + 1];
+      return a && b && /^\s+$/.test(plano.slice(a.fin, b.ini)) ? b : undefined;
+    };
+    // «de [los/las…] <cantidad>»: lo que sigue a «mitad», «docena»… para que cuente como cantidad.
+    const esCantidad = (k: number): boolean => {
+      const de = junto(k);
+      if (de?.w !== "de") return false;
+      const x = junto(k + 1);
+      const sustantivo = x && DETERMINANTES_PLURAL.has(x.w) ? junto(k + 2) : x;
+      return sustantivo !== undefined && SE_CUENTAN.has(sustantivo.w);
+    };
+    if (UNO.has(primera.w)) {
+      const sig = junto(i);
+      if (sig && LUCAS.has(sig.w)) {
+        res.push(letras(`${primera.w} ${sig.w}`, 1000));
+        i += 2;
+        continue;
+      }
+      if (sig && PALOS.has(sig.w)) {
+        res.push(letras(`${primera.w} ${sig.w}`, 1000000));
+        i += 2;
+        continue;
+      }
+      if (sig && CONTABLES.has(sig.w)) res.push(letras(primera.w, 1));
+      i++;
+      continue;
+    }
+    if (primera.w === "media") {
+      const doc = junto(i);
+      if (doc?.w === "docena" && esCantidad(i + 1)) {
+        res.push(letras("media docena", 6));
+        i += 2;
+      } else i++;
+      continue;
+    }
+    if (primera.w in CANTIDAD_DE) {
+      if (esCantidad(i)) {
+        const v = CANTIDAD_DE[primera.w];
+        res.push({ ...letras(primera.w, 0), valores: v === null || v === undefined ? [] : [v] });
+      }
       i++;
       continue;
     }
@@ -173,9 +265,9 @@ function numerosEnLetras(plano: string): NumeroEncontrado[] {
         ultimaFueDecena = false;
       } else if (w === "y" && ultimaFueDecena) {
         const sig = palabras[j + 1];
-        const unidad = sig && (sig.w in UNIDADES || sig.w === "un") && grupo % 10 === 0;
+        const unidad = sig && (sig.w in UNIDADES || UNO.has(sig.w)) && grupo % 10 === 0;
         if (!sig || !unidad || !/^\s+$/.test(plano.slice(p.fin, sig.ini))) break;
-        grupo += sig.w === "un" ? 1 : (UNIDADES[sig.w] ?? 0);
+        grupo += UNO.has(sig.w) ? 1 : (UNIDADES[sig.w] ?? 0);
         ultimaFueDecena = false;
         j++;
         fin = sig.fin;
@@ -196,7 +288,20 @@ function numerosEnLetras(plano: string): NumeroEncontrado[] {
       fin = p.fin;
       j++;
     }
-    res.push(letras(plano.slice(primera.ini, fin), total + grupo));
+    let valor = total + grupo;
+    const mult = palabras[j];
+    const antes = palabras[j - 1];
+    if (
+      mult &&
+      antes &&
+      (LUCAS.has(mult.w) || PALOS.has(mult.w)) &&
+      /^\s+$/.test(plano.slice(antes.fin, mult.ini))
+    ) {
+      valor *= LUCAS.has(mult.w) ? 1000 : 1000000;
+      fin = mult.fin;
+      j++;
+    }
+    res.push(letras(plano.slice(primera.ini, fin), valor));
     i = Math.max(j, i + 1);
   }
   return res;
@@ -208,7 +313,12 @@ function letras(crudo: string, valor: number): NumeroEncontrado {
 
 /** Extrae todas las cifras de un texto, con cualquier formato soportado. */
 export function extraerNumeros(texto: string): NumeroEncontrado[] {
-  const t = texto.normalize("NFKC");
+  const t = texto
+    .normalize("NFKC")
+    // Énfasis de markdown dentro de un número o un compuesto («treinta *y* nueve»).
+    .replace(/[*_~`]/g, "")
+    // Miles con espacio (espacio duro/fino ya vienen como espacio por NFKC) o salto de línea: «$40 000», «40\n000».
+    .replace(/(?<![\d.,:])\d{1,3}(?:[ \t\r\n]+\d{3}(?!\d))+/g, (g) => g.replace(/[ \t\r\n]+/g, ""));
   const res: NumeroEncontrado[] = [];
   for (const m of t.matchAll(NUM_RE)) {
     const base = m[2] ?? "";
@@ -223,7 +333,8 @@ export function extraerNumeros(texto: string): NumeroEncontrado[] {
       continue;
     }
     const mult = (m[4] ?? "").trim().toLowerCase();
-    const escala = mult === "" ? 1 : mult.startsWith("mill") ? 1000000 : 1000;
+    const escala =
+      mult === "" ? 1 : mult.startsWith("mill") || mult.startsWith("palo") ? 1000000 : 1000;
     res.push({
       crudo: m[0].trim(),
       tipo: "numero",

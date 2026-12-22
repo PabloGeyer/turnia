@@ -142,10 +142,24 @@ describe("extraerNumeros: números con letras compuestos y palabras sueltas", ()
     ["tres millones", [3000000]],
     ["treinta y un", [31]],
     ["una persona", [1]],
-    ["uno", [1]],
-    ["la mitad", [0.5]],
-    ["el doble", [2]],
-    ["una docena", [1, 12]],
+    ["un turno", [1]],
+    ["uno", []],
+    ["la mitad", []],
+    ["el doble", []],
+    ["una docena", []],
+    ["la mitad de los turnos", [0.5]],
+    ["el doble de ingresos", [2]],
+    ["media docena de clientes", [6]],
+    ["una docena de turnos", [12]],
+    ["un par de personas", [2]],
+    ["una decena de clientes", [10]],
+    ["cuarenta lucas", [40000]],
+    ["cuatro palos", [4000000]],
+    ["una luca", [1000]],
+    ["un palo", [1000000]],
+    ["treinta *y* nueve", [39]],
+    ["treinta _y_ nueve", [39]],
+    ["**treinta y nueve**", [39]],
     ["nueve y veinte", [9, 20]],
   ])("%s", (texto, valores) => {
     expect(extraerNumeros(texto).flatMap((n) => n.valores)).toEqual(valores);
@@ -163,24 +177,81 @@ describe("extraerNumeros: números con letras compuestos y palabras sueltas", ()
     expect(numerosInventados("Hubo nueve y treinta turnos", BASE)).toEqual([]);
   });
 
-  it("uno, una, mitad, doble y docena cuentan como cifras", () => {
+  it("uno/una/mitad/doble/docena cuentan solo con un sustantivo contable o una cantidad: el uso corriente no es una cifra", () => {
+    const sinUno = conTurnos(40, 3);
+    for (const texto of [
+      "Una recomendación: ¿querés armar una promo?",
+      "Probá una seña más alta",
+      "Fue una semana buena",
+      "Pasó una vez",
+      "Uno de los días anduvo flojo",
+      "La mitad de la semana estuvo tranquila",
+      "El doble de la ocupación sería ideal",
+      "Hay uno solo",
+      "Una docena es mucho",
+    ]) {
+      expect(numerosInventados(texto, sinUno)).toEqual([]);
+    }
+  });
+
+  it("las cantidades escritas con estas palabras se verifican contra la entrada", () => {
+    const base = conTurnos(40, 3);
+    const e: EntradaResumen = {
+      ...base,
+      metricas: { ...base.metricas, ingresos: { ...base.metricas.ingresos, variacionPct: 7 } },
+    };
     for (const [texto, esperado] of [
-      ["Hubo uno solo", ["uno"]],
-      ["Hubo una cancelación", ["una"]],
-      ["Faltó la mitad", ["mitad"]],
-      ["Se duplicó: el doble", ["doble"]],
-      ["Una docena de turnos", ["una", "docena"]],
+      ["Faltó una persona", ["una"]],
+      ["Hubo un turno cancelado", ["un"]],
+      ["Faltó la mitad de los turnos", ["mitad"]],
+      ["Ganaste el doble de ingresos", ["doble"]],
+      ["Vinieron media docena de clientes", ["media docena"]],
+      ["Una docena de turnos", ["docena"]],
+      ["Vino un par de clientes", ["par"]],
+      ["Una decena de clientes", ["decena"]],
+      ["Cientos de clientes", ["cientos"]],
+      ["Perdiste cuarenta lucas", ["cuarenta lucas"]],
+      ["Perdiste una luca", ["una luca"]],
     ] as const) {
-      const base = conTurnos(40, 3);
-      const e: EntradaResumen = {
-        ...base,
-        metricas: {
-          ...base.metricas,
-          ingresos: { ...base.metricas.ingresos, variacionPct: 7 },
-        },
-      };
       expect(numerosInventados(texto, e)).toEqual(esperado);
     }
+    // si la cantidad está en la entrada, vale
+    const con1 = conTurnos(1, 6);
+    expect(numerosInventados("Hubo un turno y media docena de clientes", con1)).toEqual([]);
+  });
+});
+
+describe("numerosInventados: formatos que esconden montos", () => {
+  it("miles con espacio, espacio duro, espacio fino o salto de línea son un solo monto", () => {
+    for (const sep of [" ", "\u00a0", "\u202f", "\u2009", "\n"]) {
+      expect(numerosInventados(`Perdiste $40${sep}000`, BASE)).toEqual(["$40000"]);
+      expect(numerosInventados(`Perdiste $63${sep}000`, BASE)).toEqual([]);
+    }
+    expect(extraerNumeros("$1 250 000").flatMap((n) => n.valores)).toEqual([1250000]);
+    // una hora o un decimal no se pegan con lo que sigue
+    expect(extraerNumeros("a las 18:00 300").flatMap((n) => n.valores)).toEqual([1800, 300]);
+  });
+
+  it("lucas, palos y k son multiplicadores; los mangos son pesos", () => {
+    expect(extraerNumeros("40 lucas").flatMap((n) => n.valores)).toEqual([40000]);
+    expect(extraerNumeros("una luca").flatMap((n) => n.valores)).toEqual([1000]);
+    expect(extraerNumeros("4 palos").flatMap((n) => n.valores)).toEqual([4000000]);
+    expect(extraerNumeros("1,5 palos").flatMap((n) => n.valores)).toEqual([1500000]);
+    expect(extraerNumeros("40k").flatMap((n) => n.valores)).toEqual([40000]);
+    expect(extraerNumeros("41 mangos").flatMap((n) => n.valores)).toEqual([41]);
+    expect(numerosInventados("Perdiste 40 lucas", BASE)).toEqual(["40 lucas"]);
+    expect(numerosInventados("Perdiste 63 lucas", BASE)).toEqual([]);
+    expect(numerosInventados("Ganaste 4 palos", BASE)).toEqual(["4 palos"]);
+    expect(numerosInventados("Perdiste 41 mangos", BASE)).toEqual(["41"]);
+  });
+
+  it("markdown dentro de un compuesto no lo parte: «treinta *y* nueve» es 39", () => {
+    expect(numerosInventados("Hubo treinta *y* nueve turnos", BASE)).toEqual(["treinta y nueve"]);
+    expect(numerosInventados("Hubo *treinta y nueve* turnos", BASE)).toEqual(["treinta y nueve"]);
+  });
+
+  it("los ordinales y los números romanos no son cantidades: se ignoran", () => {
+    expect(numerosInventados("El primero, el segundo y el tercero; siglo XX", BASE)).toEqual([]);
   });
 });
 
