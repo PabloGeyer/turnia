@@ -233,3 +233,14 @@ export function getLimitesBot(env: NodeJS.ProcessEnv = process.env): LimitesBot 
     porNegocioHora: enteroPositivo(env, "BOT_MAX_TURNOS_HORA_NEGOCIO", 300),
   };
 }
+
+/** Plazo (ms) de cada llamada al modelo o a la transcripción; vencido, el turno se reintenta o se deriva. Por defecto 60 s. */
+export function getBotIaTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.BOT_IA_TIMEOUT_MS;
+  if (raw === undefined || raw === "") return 60_000;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n < 1000 || n > 600_000) {
+    throw new Error("BOT_IA_TIMEOUT_MS must be an integer between 1000 and 600000");
+  }
+  return n;
+}

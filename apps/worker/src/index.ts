@@ -13,6 +13,7 @@ import { crearProveedorWhatsAppDesdeEnv } from "@turnia/whatsapp";
 import { Queue } from "bullmq";
 import {
   getBotDatabaseUrl,
+  getBotIaTimeoutMs,
   getHealthHost,
   getHealthPort,
   getLimitesBot,
@@ -102,6 +103,7 @@ const whatsapp = (() => {
       audioMaxBytes: getWaAudioMaxBytes(),
       limites: getLimitesBot(),
       esperaLinkMs: 6000,
+      plazoIaMs: getBotIaTimeoutMs(),
       encolarLinkSena: (payload) => encolarCrearLinkSena(colaPagos, payload),
       encolarAvisoLink: (payload, retardoMs) => sistema.encolarAvisoLink(payload, retardoMs),
     },

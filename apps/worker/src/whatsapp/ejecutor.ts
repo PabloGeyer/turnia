@@ -30,6 +30,8 @@ export interface ContextoEjecutor {
   nombre: string | null;
   config: ConfigNegocio;
   catalogo: CatalogoBot;
+  /** Se aborta si vence el plazo del turno o se pierde el candado: el ejecutor deja de actuar. */
+  signal?: AbortSignal;
 }
 
 /** Lo que el ejecutor dejó pendiente de hacer una vez enviada la respuesta. */
@@ -412,6 +414,10 @@ export function crearEjecutor(
     ejecutor: {
       async ejecutar(llamada) {
         const nombre: NombreToolBot = llamada.nombre;
+        if (c.signal?.aborted) {
+          deps.log("wa.tool_abortada", { tool: nombre });
+          return { ok: false, codigo: "error_interno", mensaje: "El turno del bot ya terminó." };
+        }
         try {
           return await ejecutarTool(llamada);
         } catch (error) {

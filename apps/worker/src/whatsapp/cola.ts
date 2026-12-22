@@ -15,7 +15,7 @@ import {
   PayloadEnviarLinkSena,
   PayloadEnviarMensajePersona,
 } from "./avisos.js";
-import { type DepsWhatsapp, FalloTransitorio } from "./deps.js";
+import { CandadoPerdido, type DepsWhatsapp, FalloTransitorio } from "./deps.js";
 import { tomarCandado } from "./redis.js";
 import type { PayloadAtender } from "./webhook.js";
 
@@ -34,6 +34,8 @@ export interface OpcionesSistemaWhatsapp {
   reintentos?: { intentos: number; esperaMs: number };
   /** Espera antes de reintentar cuando otro job tiene la conversación (ms, con jitter). Por defecto 1500. */
   esperaCandadoMs?: number;
+  /** Vida del candado de una conversación (ms); se renueva mientras el job vive. Por defecto 120 s. */
+  candadoTtlMs?: number;
   /** Cada cuánto corre la red de seguridad (ms). Por defecto 30 s. */
   barridoMs?: number;
   concurrencia?: number;
@@ -106,7 +108,11 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
 
   async function procesar(job: Job, token?: string): Promise<unknown> {
     const conCandado: ConCandado = async (conversacionId, fn) => {
-      const candado = await tomarCandado(o.conexion, `bot:lock:${conversacionId}`, LOCK_TTL_MS);
+      const candado = await tomarCandado(
+        o.conexion,
+        `bot:lock:${conversacionId}`,
+        o.candadoTtlMs ?? LOCK_TTL_MS,
+      );
       if (!candado) {
         // Otro job está con esta conversación: se reintenta en un rato SIN gastar un intento.
         const espera = (o.esperaCandadoMs ?? 1500) * (1 + Math.random());
@@ -114,7 +120,7 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
         throw new DelayedError();
       }
       try {
-        return await fn();
+        return await fn(candado.signal);
       } finally {
         await candado.liberar();
       }
@@ -125,8 +131,8 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
         case JOB_ATENDER_CONVERSACION: {
           const p = PayloadAtenderSchema.safeParse(job.data);
           if (!p.success) throw new UnrecoverableError("payload_invalido");
-          const resultado = await conCandado(p.data.conversacionId, () =>
-            atenderConversacion(deps, p.data, { ultimoIntento }),
+          const resultado = await conCandado(p.data.conversacionId, (signal) =>
+            atenderConversacion(deps, p.data, { ultimoIntento, ...(signal ? { signal } : {}) }),
           );
           return { resultado };
         }
@@ -151,6 +157,10 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
           throw new UnrecoverableError("job_desconocido");
       }
     } catch (error) {
+      if (error instanceof CandadoPerdido) {
+        deps.log("wa.job_candado_perdido", { job: job.name });
+        throw new Error(error.message);
+      }
       if (error instanceof FalloTransitorio) throw new Error(error.codigo);
       throw error;
     }

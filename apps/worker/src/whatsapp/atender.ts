@@ -25,7 +25,13 @@ import {
 import { ErrorWhatsApp } from "@turnia/whatsapp";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
-import { type DepsWhatsapp, FalloTransitorio } from "./deps.js";
+import {
+  CandadoPerdido,
+  conPlazo,
+  type DepsWhatsapp,
+  FalloTransitorio,
+  PlazoVencido,
+} from "./deps.js";
 import { crearEjecutor, derivarAPersona, MOTIVO_DERIVACION_BOT } from "./ejecutor.js";
 import { enviarMensajeBot, reanudarEnvios } from "./enviar.js";
 import { dentroDelLimite } from "./redis.js";
@@ -74,8 +80,48 @@ async function transcribir(
   p: EntrantePendiente,
   media: { id: string; mime: string },
   ultimoIntento: boolean,
+  candado: AbortSignal | undefined,
 ): Promise<boolean> {
   try {
+    return await conPlazo(deps.plazoIaMs, candado, () =>
+      descargarYTranscribir(deps, conv, p, media),
+    );
+  } catch (error) {
+    if (error instanceof CandadoPerdido) throw error;
+    const transitorio =
+      error instanceof ErrorWhatsApp
+        ? error.codigo === "red" || error.codigo === "rate_limit"
+        : error instanceof PlazoVencido || esTransitorioIA(error);
+    if (transitorio && !ultimoIntento) {
+      deps.log("wa.audio_reintento", {
+        motivo:
+          error instanceof ErrorWhatsApp
+            ? error.codigo
+            : error instanceof PlazoVencido
+              ? "plazo"
+              : "ia",
+      });
+      throw new FalloTransitorio("audio_reintento");
+    }
+    deps.log("wa.audio_ilegible", {
+      motivo:
+        error instanceof ErrorWhatsApp
+          ? error.codigo
+          : error instanceof PlazoVencido
+            ? "plazo"
+            : "ia",
+    });
+    return false;
+  }
+}
+
+async function descargarYTranscribir(
+  deps: DepsWhatsapp,
+  conv: ConversacionParaBot,
+  p: EntrantePendiente,
+  media: { id: string; mime: string },
+): Promise<boolean> {
+  {
     const cuenta = await leerWaCuentaParaEnvio(deps.db, conv.negocioId);
     if (!cuenta) return false;
     const accessToken = descifrarToken(cuenta.accessTokenCifrado, deps.clave);
@@ -95,21 +141,6 @@ async function transcribir(
     p.contenido = texto.slice(0, 4096);
     deps.log("wa.audio_transcripto", { conversacionId: conv.conversacionId });
     return true;
-  } catch (error) {
-    const transitorio =
-      error instanceof ErrorWhatsApp
-        ? error.codigo === "red" || error.codigo === "rate_limit"
-        : esTransitorioIA(error);
-    if (transitorio && !ultimoIntento) {
-      deps.log("wa.audio_reintento", {
-        motivo: error instanceof ErrorWhatsApp ? error.codigo : "ia",
-      });
-      throw new FalloTransitorio("audio_reintento");
-    }
-    deps.log("wa.audio_ilegible", {
-      motivo: error instanceof ErrorWhatsApp ? error.codigo : "ia",
-    });
-    return false;
   }
 }
 
@@ -140,7 +171,7 @@ function aMensajesDelModelo(
 export async function atenderConversacion(
   deps: DepsWhatsapp,
   payload: z.infer<typeof PayloadAtenderSchema>,
-  opciones: { ultimoIntento: boolean },
+  opciones: { ultimoIntento: boolean; signal?: AbortSignal },
 ): Promise<ResultadoAtencion> {
   const leer = async () => {
     const c = await leerConversacionParaBot(deps.db, payload.conversacionId);
@@ -151,7 +182,7 @@ export async function atenderConversacion(
   if (!conv) return "descartado";
 
   // 1. Respuestas guardadas y sin enviar (un reintento del job, o la red de seguridad).
-  await reanudarEnvios(deps, conv);
+  await reanudarEnvios(deps, conv, opciones.signal);
   conv = (await leer()) ?? conv;
 
   const pendientes = await listarEntrantesPendientes(deps.db, conv.conversacionId);
@@ -196,7 +227,8 @@ export async function atenderConversacion(
     if (p.tipo === "audio") {
       const propio = p.id === payload.mensajeId ? payload.media : undefined;
       if (propio) {
-        if (await transcribir(deps, conv, p, propio, opciones.ultimoIntento)) listos.push(p);
+        if (await transcribir(deps, conv, p, propio, opciones.ultimoIntento, opciones.signal))
+          listos.push(p);
         else noEntendidos.push({ id: p.id, texto: TEXTO_AUDIO_ILEGIBLE });
       } else if (ahora.getTime() - p.creadoAt.getTime() > AUDIO_ESPERA_MS) {
         // Ningún job trae su audio (se perdió el job): no se puede transcribir.
@@ -214,6 +246,7 @@ export async function atenderConversacion(
       texto: n.texto,
       claveEnvio: `aviso-${n.id}`,
       atendidos: [n.id],
+      ...(opciones.signal ? { signal: opciones.signal } : {}),
     });
     await marcar([n.id]);
   }
@@ -277,6 +310,8 @@ export async function atenderConversacion(
     await marcar(ids);
     return "descartado";
   }
+  // Se aborta si vence el plazo del modelo o se pierde el candado: el ejecutor deja de actuar.
+  const turnoCtl = new AbortController();
   const { ejecutor, estado } = crearEjecutor(deps, {
     negocioId: conv.negocioId,
     usuarioBotId,
@@ -286,6 +321,7 @@ export async function atenderConversacion(
     nombre: conv.nombre,
     config,
     catalogo,
+    signal: turnoCtl.signal,
   });
   const turnosCliente: ResumenTurnoCliente[] = turnos.map((t) => ({
     id: t.id,
@@ -297,17 +333,25 @@ export async function atenderConversacion(
 
   let resultado: Awaited<ReturnType<typeof botNegocio>>;
   try {
-    resultado = await botNegocio({
-      llm: deps.llm,
-      ejecutor,
-      negocio: { nombre: negocio[0].nombre },
-      config,
-      cliente: { ...(conv.nombre ? { nombre: conv.nombre } : {}), telefono: conv.telefono },
-      mensajes,
-      turnosCliente,
-      ahora,
+    const telefono = conv.telefono;
+    const nombreNegocio = negocio[0].nombre;
+    resultado = await conPlazo(deps.plazoIaMs, opciones.signal, (signal) => {
+      signal.addEventListener("abort", () => turnoCtl.abort(), { once: true });
+      return botNegocio({
+        llm: deps.llm,
+        ejecutor,
+        negocio: { nombre: nombreNegocio },
+        config,
+        cliente: { ...(conv.nombre ? { nombre: conv.nombre } : {}), telefono },
+        mensajes,
+        turnosCliente,
+        ahora,
+        signal,
+      });
     });
   } catch (error) {
+    // Sin candado el turno ya no es nuestro: no se escribe ni se envía nada, el siguiente intento lo rehace.
+    if (error instanceof CandadoPerdido) throw error;
     // Un reintento volvería a ejecutar las tools: si el bot ya tocó la agenda, no se repite.
     if (esTransitorioIA(error) && !opciones.ultimoIntento && !estado.huboEscrituras) {
       deps.log("wa.bot_reintento");
@@ -322,10 +366,13 @@ export async function atenderConversacion(
       claveEnvio: `resp-${ultimoListo.id}`,
       atendidos: ids,
       despuesDeGuardar: () => derivarAPersona(deps, conv.conversacionId, "error_del_bot"),
+      ...(opciones.signal ? { signal: opciones.signal } : {}),
     });
     await marcar(ids);
     return "fallo_seguro";
   }
+
+  if (opciones.signal?.aborted) throw new CandadoPerdido();
 
   // El link de la seña va aparte; su clave la comparte con `enviar-link-sena`: nunca sale dos veces.
   const reservaDelLink = resultado.linkSena
@@ -340,6 +387,7 @@ export async function atenderConversacion(
     texto: resultado.texto,
     claveEnvio: `resp-${ultimoListo.id}`,
     atendidos: ids,
+    ...(opciones.signal ? { signal: opciones.signal } : {}),
     ...(derivar
       ? {
           despuesDeGuardar: () => derivarAPersona(deps, conv.conversacionId, MOTIVO_DERIVACION_BOT),
@@ -363,6 +411,7 @@ export async function atenderConversacion(
       autor: "sistema",
       texto: resultado.linkSena.mensaje,
       claveEnvio: `link-${reservaDelLink.pagoId}`,
+      ...(opciones.signal ? { signal: opciones.signal } : {}),
       plantilla: {
         nombre: deps.plantillas.linkSena,
         parametros: [String(resultado.linkSena.monto), resultado.linkSena.url],

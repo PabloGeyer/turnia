@@ -5,6 +5,8 @@ const LIBERAR = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call
 const EXTENDER = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("pexpire", KEYS[1], ARGV[2]) else return 0 end`;
 
 export interface Candado {
+  /** Se aborta si el candado se pierde (la renovación ya no lo encuentra): hay que dejar de escribir y de enviar. */
+  signal: AbortSignal;
   liberar(): Promise<void>;
 }
 
@@ -20,14 +22,24 @@ export async function tomarCandado(
   const token = randomUUID();
   const ok = await redis.set(clave, token, "PX", ttlMs, "NX");
   if (ok !== "OK") return null;
+  const perdido = new AbortController();
   const timer = setInterval(
     () => {
-      redis.eval(EXTENDER, 1, clave, token, String(ttlMs)).catch(() => {});
+      redis
+        .eval(EXTENDER, 1, clave, token, String(ttlMs))
+        .then((n) => {
+          if (n === 0) {
+            clearInterval(timer);
+            perdido.abort();
+          }
+        })
+        .catch(() => {});
     },
-    Math.max(1000, Math.floor(ttlMs / 3)),
+    Math.max(50, Math.floor(ttlMs / 3)),
   );
   timer.unref();
   return {
+    signal: perdido.signal,
     async liberar() {
       clearInterval(timer);
       await redis.eval(LIBERAR, 1, clave, token).catch(() => {});

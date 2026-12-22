@@ -7,7 +7,7 @@ import {
   registrarMensajeSaliente,
 } from "@turnia/db";
 import { type ComponentePlantilla, ErrorWhatsApp } from "@turnia/whatsapp";
-import { type DepsWhatsapp, FalloTransitorio } from "./deps.js";
+import { CandadoPerdido, type DepsWhatsapp, FalloTransitorio } from "./deps.js";
 
 /** Una respuesta guardada y sin enviar más vieja que esto ya no se manda sola (el cliente ya siguió con otra cosa). */
 export const MAX_EDAD_REANUDAR_MS = 10 * 60_000;
@@ -34,6 +34,8 @@ export interface EnvioBot {
   autor?: "bot" | "sistema";
   /** Entrantes que esta respuesta atiende: se marcan en la misma transacción que la guarda. */
   atendidos?: string[];
+  /** Señal del candado: abortada = no se guarda ni se envía nada (el siguiente job lo rehace). */
+  signal?: AbortSignal;
   /** Se llama entre guardar y enviar (p. ej. derivar a una persona: la respuesta ya quedó guardada). */
   despuesDeGuardar?: () => Promise<void>;
 }
@@ -113,7 +115,9 @@ export async function completarEnvio(
   conv: ConversacionParaBot,
   mensajeId: string,
   que: { texto: string } | { plantilla: { nombre: string; parametros: string[] }; idioma: string },
+  signal?: AbortSignal,
 ): Promise<ResultadoEnvio> {
+  if (signal?.aborted) throw new CandadoPerdido();
   if (conv.borrado || !conv.telefono) {
     await marcar(deps, mensajeId, "cancelado");
     return { estado: "omitido", motivo: "cliente_borrado" };
@@ -133,6 +137,7 @@ export async function completarEnvio(
     return { estado: "fallido", mensajeId, codigo: "token_ilegible" };
   }
   const para = conv.telefono.replace(/^\+/, "");
+  if (signal?.aborted) throw new CandadoPerdido();
   try {
     const r =
       "texto" in que
@@ -180,6 +185,7 @@ export async function enviarMensajeBot(
   envio: EnvioBot,
 ): Promise<ResultadoEnvio> {
   const { conv } = envio;
+  if (envio.signal?.aborted) throw new CandadoPerdido();
   if (conv.borrado || !conv.telefono) return { estado: "omitido", motivo: "cliente_borrado" };
   const plantillaConfigurada = envio.plantilla?.nombre
     ? { nombre: envio.plantilla.nombre, parametros: envio.plantilla.parametros }
@@ -231,6 +237,7 @@ export async function enviarMensajeBot(
     comoPlantilla && plantillaConfigurada
       ? { plantilla: plantillaConfigurada, idioma: deps.plantillas.idioma }
       : { texto: envio.texto },
+    envio.signal,
   );
 }
 
@@ -242,6 +249,7 @@ export async function enviarMensajeBot(
 export async function reanudarEnvios(
   deps: DepsWhatsapp,
   conv: ConversacionParaBot,
+  signal?: AbortSignal,
 ): Promise<number> {
   const pendientes = await listarSalientesPendientes(deps.db, conv.conversacionId);
   let enviados = 0;
@@ -252,7 +260,7 @@ export async function reanudarEnvios(
       deps.log("wa.envio_vencido", { conversacionId: conv.conversacionId });
       continue;
     }
-    const r = await completarEnvio(deps, conv, p.id, { texto: p.contenido });
+    const r = await completarEnvio(deps, conv, p.id, { texto: p.contenido }, signal);
     if (r.estado === "enviado") enviados++;
   }
   return enviados;

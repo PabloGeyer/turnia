@@ -307,6 +307,7 @@ beforeEach(async () => {
     audioMaxBytes: 64 * 1024,
     limites: { porConversacionHora: 100, porNegocioHora: 1000 },
     esperaLinkMs: 400,
+    plazoIaMs: 5000,
     encolarLinkSena: async (p) => {
       linksPedidos.push(p.pagoId);
       if (linkAutomatico) {
@@ -328,6 +329,7 @@ beforeEach(async () => {
     deps,
     reintentos: { intentos: 3, esperaMs: 20 },
     esperaCandadoMs: 30,
+    candadoTtlMs: 300,
     barridoMs: 60_000,
   });
   const manejadores = crearManejadoresWhatsapp({
@@ -1590,4 +1592,90 @@ describe("los avisos nunca rompen el cobro (hooks de pagos)", () => {
     expect(eventos).toContain("pago.aviso_confirmacion_no_encolado");
     expect(textoLogs()).not.toContain("redis caído");
   });
+});
+
+const nuncaResuelve = () => new Promise<never>(() => {});
+
+describe("plazo de las llamadas al modelo y a la transcripción (A1)", () => {
+  beforeEach(() => {
+    deps.plazoIaMs = 150;
+  });
+
+  it("un modelo que nunca contesta no traba la conversación: reintenta y, en el último intento, avisa y deriva", async () => {
+    const t = await crearTenant();
+    deps = { ...deps, llm: { ...llm, generar: nuncaResuelve } as never };
+    const a = await entrante(t);
+    const t0 = Date.now();
+    await expect(atender(a.payload, false)).rejects.toThrow("bot_reintento");
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(wa.outbox).toEqual([]);
+    expect(await atender(a.payload, true)).toBe("fallo_seguro");
+    expect(textosEnviados()).toHaveLength(1);
+    expect(
+      (await q("select estado from conversacion where id = $1", [a.conversacionId]))[0]?.estado,
+    ).toBe("humano");
+  });
+
+  it("si el modelo contesta tarde y pide una tool, la tool NO se ejecuta (nada se reserva después del plazo)", async () => {
+    const t = await crearTenant();
+    linkAutomatico = true;
+    const reserva = reservaLlm();
+    let paso = 0;
+    deps = {
+      ...deps,
+      llm: {
+        ...llm,
+        generar: async () => {
+          const r = reserva[paso++];
+          if (paso === 1) await new Promise((res) => setTimeout(res, 400));
+          return typeof r === "string"
+            ? { texto: r, llamadas: [] }
+            : { texto: "", llamadas: (r?.llamadas ?? []).map((l, i) => ({ id: `x${i}`, ...l })) };
+        },
+      } as never,
+    };
+    const a = await entrante(t);
+    await expect(atender(a.payload, false)).rejects.toThrow("bot_reintento");
+    await new Promise((r) => setTimeout(r, 700));
+    expect(await q("select 1 from turno where negocio_id = $1", [t.negocioId])).toHaveLength(0);
+  });
+
+  it("una transcripción que nunca termina se corta: reintenta y en el último intento pide texto", async () => {
+    const t = await crearTenant();
+    wa.registrarMedia("m", new Uint8Array([1]), "audio/ogg");
+    deps = { ...deps, stt: { ...stt, transcribir: nuncaResuelve } as never };
+    const a = await entrante(t, { tipo: "audio", contenido: null });
+    const p = { ...a.payload, media: { id: "m", mime: "audio/ogg" } };
+    await expect(atender(p, false)).rejects.toThrow("audio_reintento");
+    expect(await atender(p, true)).toBe("respondido");
+    expect(textosEnviados()).toEqual([TEXTO_AUDIO_ILEGIBLE]);
+  });
+});
+
+describe("pérdida del candado (A2)", () => {
+  it("si el candado se pierde a mitad del turno el job NO envía nada; el siguiente intento lo rehace y se manda una sola vez", async () => {
+    const t = await crearTenant();
+    esperaLlm = 500;
+    guion = () => "Respuesta única";
+    const a = await entrante(t);
+    await sistema.encolarAtender(a.payload);
+    await esperar(async () => concurrentes > 0);
+    await conexion.del(`bot:lock:${a.conversacionId}`);
+    await esperar(async () => logs.some((l) => l.evento === "wa.job_candado_perdido"));
+    expect(wa.outbox).toEqual([]);
+    expect(
+      await q("select 1 from mensaje where conversacion_id = $1 and direccion = 'saliente'", [
+        a.conversacionId,
+      ]),
+    ).toHaveLength(0);
+    // El segundo intento (con candado nuevo) contesta, una vez.
+    await esperar(async () => textosEnviados().length === 1, 15_000);
+    await new Promise((r) => setTimeout(r, 700));
+    expect(textosEnviados()).toEqual(["Respuesta única"]);
+    expect(
+      await q("select 1 from mensaje where conversacion_id = $1 and direccion = 'saliente'", [
+        a.conversacionId,
+      ]),
+    ).toHaveLength(1);
+  }, 30_000);
 });

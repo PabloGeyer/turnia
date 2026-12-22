@@ -30,7 +30,10 @@ export const PayloadEnviarConfirmacion = z
 export { PayloadEnviarMensajePersona };
 
 /** Ejecuta `fn` con el candado de la conversación (o difiere el job si lo tiene otro). Ver `cola.ts`. */
-export type ConCandado = <T>(conversacionId: string, fn: () => Promise<T>) => Promise<T>;
+export type ConCandado = <T>(
+  conversacionId: string,
+  fn: (signal?: AbortSignal) => Promise<T>,
+) => Promise<T>;
 
 export type ResultadoAviso =
   | "enviado"
@@ -76,7 +79,7 @@ export async function enviarLinkSena(
   });
   if (!cd) return "sin_conversacion";
   const link = pago.link;
-  return conCandado(cd.conversacionId, async () => {
+  return conCandado(cd.conversacionId, async (signal) => {
     const conv = await leerConversacionParaBot(deps.db, cd.conversacionId);
     if (!conv) return "sin_conversacion";
     const e = await enviarMensajeBot(deps, {
@@ -85,6 +88,7 @@ export async function enviarLinkSena(
       autor: "sistema",
       texto: mensajeLinkSena({ monto: pago.monto, link }),
       claveEnvio: `link-${pago.pagoId}`,
+      ...(signal ? { signal } : {}),
       plantilla: {
         nombre: deps.plantillas.linkSena,
         parametros: [String(pago.monto), link],
@@ -114,7 +118,7 @@ export async function enviarConfirmacion(
   if (turno?.estado !== "reservado" || turno.clienteId !== cd.clienteId) return "no_pendiente";
   const { config } = await leerConfig(deps.dbApp, ctx);
   const cuando = diaYHora(turno.inicio, deps.ahora(), config.zonaHoraria);
-  return conCandado(cd.conversacionId, async () => {
+  return conCandado(cd.conversacionId, async (signal) => {
     const conv = await leerConversacionParaBot(deps.db, cd.conversacionId);
     if (!conv) return "sin_conversacion";
     const e = await enviarMensajeBot(deps, {
@@ -123,6 +127,7 @@ export async function enviarConfirmacion(
       autor: "sistema",
       texto: `✅ Listo, ${cuando}. ¡Te esperamos!`,
       claveEnvio: `confirmacion-${payload.turnoId}`,
+      ...(signal ? { signal } : {}),
       plantilla: {
         nombre: deps.plantillas.turnoConfirmado,
         parametros: [turno.servicioNombre, cuando],
@@ -145,7 +150,7 @@ export async function enviarMensajePersona(
   const m = await leerMensajePersona(deps.db, payload);
   if (!m) throw new UnrecoverableError("mensaje_desconocido");
   if (m.estadoEnvio !== "pendiente") return "ya_enviado";
-  return conCandado(m.conversacionId, async () => {
+  return conCandado(m.conversacionId, async (signal) => {
     const actual = await leerMensajePersona(deps.db, payload);
     if (actual?.estadoEnvio !== "pendiente") return "ya_enviado";
     const conv = await leerConversacionParaBot(deps.db, actual.conversacionId);
@@ -154,7 +159,13 @@ export async function enviarMensajePersona(
       deps.log("wa.persona_cancelada", { motivo: "cliente_borrado" });
       return "omitido";
     }
-    const r = await completarEnvio(deps, conv, actual.mensajeId, { texto: actual.contenido });
+    const r = await completarEnvio(
+      deps,
+      conv,
+      actual.mensajeId,
+      { texto: actual.contenido },
+      signal,
+    );
     return r.estado === "enviado" ? "enviado" : r.estado === "fallido" ? "fallido" : "omitido";
   });
 }

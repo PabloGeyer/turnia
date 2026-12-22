@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   getBotDatabaseUrl,
+  getBotIaTimeoutMs,
   getLimitesBot,
   getPlantillasWa,
   getWaAppSecret,
@@ -89,5 +90,15 @@ describe("audio, plantillas y límites", () => {
     expect(getLimitesBot({})).toEqual({ porConversacionHora: 20, porNegocioHora: 300 });
     expect(getLimitesBot({ BOT_MAX_TURNOS_HORA_CONVERSACION: "5" }).porConversacionHora).toBe(5);
     expect(() => getLimitesBot({ BOT_MAX_TURNOS_HORA_NEGOCIO: "0" })).toThrow();
+  });
+});
+
+describe("BOT_IA_TIMEOUT_MS", () => {
+  it("por defecto 60 s; acepta entre 1 s y 10 min", () => {
+    expect(getBotIaTimeoutMs({})).toBe(60_000);
+    expect(getBotIaTimeoutMs({ BOT_IA_TIMEOUT_MS: "5000" })).toBe(5000);
+    for (const v of ["10", "abc", "-5", "9999999"]) {
+      expect(() => getBotIaTimeoutMs({ BOT_IA_TIMEOUT_MS: v }), v).toThrow();
+    }
   });
 });
