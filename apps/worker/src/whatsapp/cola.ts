@@ -1,3 +1,4 @@
+import { COLA_WHATSAPP, opcionesJobMensajePersona } from "@turnia/core";
 import { listarConversacionesPendientes, listarPersonasPendientes } from "@turnia/db";
 import { DelayedError, type Job, Queue, UnrecoverableError, Worker } from "bullmq";
 import type { Redis } from "ioredis";
@@ -18,8 +19,8 @@ import { type DepsWhatsapp, FalloTransitorio } from "./deps.js";
 import { tomarCandado } from "./redis.js";
 import type { PayloadAtender } from "./webhook.js";
 
-/** Cola de WhatsApp. Es la misma que `apps/web` usa para `enviar-mensaje-persona`. */
-export const QUEUE_WHATSAPP = "whatsapp";
+/** Cola de WhatsApp (contrato compartido con `apps/web` en `@turnia/core`). */
+export const QUEUE_WHATSAPP = COLA_WHATSAPP;
 export const JOB_REANUDAR_PENDIENTES = "reanudar-pendientes";
 
 const LOCK_TTL_MS = 120_000;
@@ -182,12 +183,7 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
     });
     for (const p of personas) {
       await queue
-        .add(JOB_ENVIAR_MENSAJE_PERSONA, p, {
-          jobId: `persona-${p.mensajeId}`,
-          attempts: 6,
-          backoff: { type: "exponential", delay: reintentos.esperaMs },
-          ...retencion,
-        })
+        .add(JOB_ENVIAR_MENSAJE_PERSONA, p, opcionesJobMensajePersona(p.mensajeId))
         .catch(() => deps.log("wa.barrido_no_encolado", { mensajeId: p.mensajeId }));
     }
     if (conversaciones.length + personas.length > 0) {

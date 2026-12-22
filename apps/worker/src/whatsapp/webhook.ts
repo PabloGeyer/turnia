@@ -4,6 +4,7 @@ import { normalizarTelefonoAR, verificarFirmaMeta } from "@turnia/core";
 import {
   ClienteError,
   ConversacionError,
+  MENSAJE_CONTENIDO_MAX,
   type MensajeEntranteInput,
   type MensajeEntranteResultado,
   validarTelefonoE164,
@@ -13,7 +14,6 @@ import type { LogBot } from "./log.js";
 
 export const WA_WEBHOOK_PATH = "/webhooks/whatsapp";
 export const WA_WEBHOOK_MAX_BYTES_POR_DEFECTO = 256 * 1024;
-const CONTENIDO_MAX = 4096;
 const CHALLENGE_REGEX = /^[A-Za-z0-9_-]{1,200}$/;
 
 /**
@@ -123,7 +123,7 @@ function contenidoDe(
   if (e.tipoMensaje === "otros") return { tipo: "otro", contenido: null };
   const limpio = sinControl(e.texto ?? "", "", true).trim();
   if (limpio === "") return null;
-  return { tipo: "texto", contenido: limpio.slice(0, CONTENIDO_MAX) };
+  return { tipo: "texto", contenido: limpio.slice(0, MENSAJE_CONTENIDO_MAX) };
 }
 
 /**

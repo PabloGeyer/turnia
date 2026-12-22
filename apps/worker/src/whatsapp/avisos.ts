@@ -1,4 +1,8 @@
-import { mensajeLinkSena } from "@turnia/core";
+import {
+  JOB_ENVIAR_MENSAJE_PERSONA,
+  mensajeLinkSena,
+  PayloadEnviarMensajePersona,
+} from "@turnia/core";
 import {
   asegurarUsuarioBot,
   conversacionDeTurno,
@@ -17,16 +21,13 @@ import { diaYHora } from "./tiempo.js";
 
 export const JOB_ENVIAR_LINK_SENA = "enviar-link-sena";
 export const JOB_ENVIAR_CONFIRMACION = "enviar-confirmacion";
-export const JOB_ENVIAR_MENSAJE_PERSONA = "enviar-mensaje-persona";
+export { JOB_ENVIAR_MENSAJE_PERSONA };
 
 export const PayloadEnviarLinkSena = z.object({ negocioId: z.uuid(), pagoId: z.uuid() }).strict();
 export const PayloadEnviarConfirmacion = z
   .object({ negocioId: z.uuid(), turnoId: z.uuid() })
   .strict();
-/** Contrato con `apps/web` (T6): la bandeja guarda el mensaje de la persona y encola este job. Solo ids. */
-export const PayloadEnviarMensajePersona = z
-  .object({ negocioId: z.uuid(), mensajeId: z.uuid() })
-  .strict();
+export { PayloadEnviarMensajePersona };
 
 /** Ejecuta `fn` con el candado de la conversación (o difiere el job si lo tiene otro). Ver `cola.ts`. */
 export type ConCandado = <T>(conversacionId: string, fn: () => Promise<T>) => Promise<T>;
