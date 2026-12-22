@@ -2,7 +2,9 @@ export {
   asegurarUsuarioBot,
   type BotUsuarioCodigo,
   BotUsuarioError,
+  DOMINIO_EMAIL_RESERVADO,
   emailDelBot,
+  esEmailReservado,
 } from "./bot-usuario.js";
 export { createDb, getAuthDatabaseUrl, getDatabaseUrl } from "./client.js";
 export {

@@ -31,6 +31,24 @@ export function emailDelBot(negocioId: string): string {
   return `bot+${assertUuid(negocioId, "negocioId").toLowerCase()}@turnia.invalid`;
 }
 
+/** Dominio reservado a usuarios de servicio (nunca recibe correo). */
+export const DOMINIO_EMAIL_RESERVADO = "turnia.invalid";
+
+/**
+ * ¿Es una dirección reservada a cuentas de servicio (el Bot de un negocio, `bot+<negocio>@turnia.invalid`)?
+ * Más amplia que `emailDelBot` a propósito: todo el dominio `turnia.invalid` (y subdominios), sin importar
+ * mayúsculas, espacios ni formas Unicode compatibles. Better Auth la usa para no iniciar sesión, no registrar,
+ * no vincular cuentas ni mandar correo a esas direcciones.
+ */
+export function esEmailReservado(email: unknown): boolean {
+  if (typeof email !== "string") return false;
+  const e = email.normalize("NFKC").trim().toLowerCase();
+  const arroba = e.lastIndexOf("@");
+  if (arroba === -1) return false;
+  const dominio = e.slice(arroba + 1);
+  return dominio === DOMINIO_EMAIL_RESERVADO || dominio.endsWith(`.${DOMINIO_EMAIL_RESERVADO}`);
+}
+
 /**
  * Worker (login de `turnia_worker`, sin tenant): devuelve el `usuarioId` del Bot del negocio, creándolo (usuario +
  * membresía `staff`) si hace falta. Idempotente, también bajo concurrencia. Es la ÚNICA vía: el worker no tiene

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { asegurarUsuarioBot, emailDelBot } from "./bot-usuario.js";
+import { asegurarUsuarioBot, emailDelBot, esEmailReservado } from "./bot-usuario.js";
 import { aplicarConfig, leerConfig } from "./config.js";
 import { reservarConSena } from "./pagos.js";
 import { cancelarTurno, consultarDisponibilidad, reprogramarTurno } from "./reservas.js";
@@ -14,6 +14,35 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   await env.cerrar();
+});
+
+describe("esEmailReservado", () => {
+  it("reconoce el email del Bot y todo el dominio reservado, sin importar forma", () => {
+    const bot = emailDelBot(randomUUID());
+    for (const e of [
+      bot,
+      bot.toUpperCase(),
+      ` ${bot} `,
+      "x@turnia.invalid",
+      "x@sub.turnia.invalid",
+      bot.replace("@", "＠"),
+    ]) {
+      expect(esEmailReservado(e), e).toBe(true);
+    }
+  });
+
+  it("no marca emails normales ni valores que no son texto", () => {
+    for (const e of [
+      "ana@turnia.test",
+      "ana@turnia.invalid.example.com",
+      "turnia.invalid",
+      "",
+      "bot@x.com",
+    ]) {
+      expect(esEmailReservado(e), e).toBe(false);
+    }
+    for (const e of [undefined, null, 5, {}]) expect(esEmailReservado(e)).toBe(false);
+  });
 });
 
 const LUNES = "2030-01-07";
