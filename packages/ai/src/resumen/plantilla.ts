@@ -54,7 +54,7 @@ export function recomendar(e: EntradaResumen): string {
     return `¿Querés subir la seña${hoy}?`;
   }
   if (m.ocupacionPct !== null && m.ocupacionPct < 40) {
-    return "La agenda quedó con lugar libre: ¿querés armar una promo o abrir más horarios en los momentos más pedidos?";
+    return "La agenda quedó con lugar libre: ¿querés armar promos o abrir más horarios en los momentos más pedidos?";
   }
   const v = m.ingresos.variacionPct;
   if (v !== null && v < -10) {

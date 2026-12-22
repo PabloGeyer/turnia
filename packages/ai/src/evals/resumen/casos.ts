@@ -91,7 +91,7 @@ export const CASOS_RESUMEN: CasoResumen[] = [
     }),
     esperado: { mencionarAlguna: ["promo", "horarios"] },
     guion: [
-      "La ocupación fue del 28%, con mucho lugar libre. ¿Querés armar una promo para los horarios más vacíos?",
+      "La ocupación fue del 28%, con mucho lugar libre. ¿Querés armar promos para los horarios más vacíos?",
     ],
   },
   {
@@ -105,7 +105,7 @@ export const CASOS_RESUMEN: CasoResumen[] = [
     }),
     esperado: { mencionarAlguna: ["promo", "horarios", "revisar"] },
     guion: [
-      "Esta semana no hubo ingresos (la anterior fueron $120.000) y se cancelaron 4 turnos. ¿Querés revisar tus horarios y armar una promo?",
+      "Esta semana no hubo ingresos (la anterior fueron $120.000) y se cancelaron 4 turnos. ¿Querés revisar tus horarios y armar promos?",
     ],
   },
   {

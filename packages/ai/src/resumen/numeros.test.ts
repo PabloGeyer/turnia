@@ -90,3 +90,120 @@ describe("numerosInventados", () => {
     expect(numerosInventados("Lo más pedido: 19:00", BASE)).toEqual(["19:00"]);
   });
 });
+
+const conNombre = (nombre: string): EntradaResumen => ({ ...BASE, negocio: { nombre } });
+const conTurnos = (completados: number, cancelados: number): EntradaResumen => ({
+  ...BASE,
+  metricas: {
+    ...BASE.metricas,
+    turnosPorEstado: { completados, cancelados, ausentes: 0, pendientes: 0 },
+  },
+});
+
+describe("numerosInventados: el nombre del negocio no esconde cifras (S5)", () => {
+  it("un nombre numérico o de una letra no deja pasar $64.000, «once personas» ni $99.999", () => {
+    expect(numerosInventados("Perdiste $64.000", conNombre("64"), ["64"])).toEqual(["$64.000"]);
+    expect(numerosInventados("Faltaron diecisiete personas", conNombre("e"), ["e"])).toEqual([
+      "diecisiete",
+    ]);
+    expect(numerosInventados("Perdiste $99.999", conNombre("9"), ["9"])).toEqual(["$99.999"]);
+    expect(numerosInventados("Perdiste $99.999", conNombre("9"))).toEqual(["$99.999"]);
+    expect(numerosInventados("Perdiste $9.999", conNombre("9"))).toEqual(["$9.999"]);
+    expect(numerosInventados("Son 1,64 y 64,5", conNombre("64"))).toEqual(["1,64", "64,5"]);
+  });
+
+  it("solo se exime el nombre completo, exacto y entre límites (no dentro de una palabra ni de una cifra)", () => {
+    const e = conNombre("Salón 64");
+    expect(numerosInventados("Resumen de Salón 64: 9 faltas.", e)).toEqual([]);
+    expect(numerosInventados("Resumen de Salón 64.", e)).toEqual([]);
+    expect(numerosInventados("Resumen de Salón 64, 9 faltas", e)).toEqual([]);
+    // el nombre pegado a otras cifras o letras no cuenta como nombre
+    expect(numerosInventados("Resumen de Salón 645", e)).toEqual(["645"]);
+    expect(numerosInventados("Resumen de Salón 64.000", e)).toEqual(["64.000"]);
+    // y la cifra suelta del nombre, fuera del nombre completo, se verifica
+    expect(numerosInventados("Perdiste 64", e)).toEqual(["64"]);
+  });
+
+  it("quitar el nombre no une ni parte cifras: «$6» + nombre + «4.000» sigue siendo dos cifras", () => {
+    const e = conNombre("Salón");
+    expect(numerosInventados("$6Salón4.000", e)).not.toEqual([]);
+    expect(numerosInventados("Perdiste $63 Salón .000", e)).not.toEqual([]);
+  });
+});
+
+describe("extraerNumeros: números con letras compuestos y palabras sueltas", () => {
+  it.each([
+    ["treinta y nueve", [39]],
+    ["veintiún clientes", [21]],
+    ["veintiuna", [21]],
+    ["ciento veinte", [120]],
+    ["cuarenta y cinco mil", [45000]],
+    ["dos mil quinientos", [2500]],
+    ["tres millones", [3000000]],
+    ["treinta y un", [31]],
+    ["una persona", [1]],
+    ["uno", [1]],
+    ["la mitad", [0.5]],
+    ["el doble", [2]],
+    ["una docena", [1, 12]],
+    ["nueve y veinte", [9, 20]],
+  ])("%s", (texto, valores) => {
+    expect(extraerNumeros(texto).flatMap((n) => n.valores)).toEqual(valores);
+  });
+
+  it("un compuesto no se valida por partes: «treinta y nueve» con 30 y 9 permitidos es 39", () => {
+    expect(numerosInventados("Hubo treinta y nueve turnos", BASE)).toEqual(["treinta y nueve"]);
+    expect(numerosInventados("Hubo cuarenta y tres turnos", BASE)).toEqual(["cuarenta y tres"]);
+    expect(numerosInventados("Hubo veintiún turnos", BASE)).toEqual(["veintiun"]);
+    expect(numerosInventados("Hubo treinta y nueve turnos", conTurnos(39, 3))).toEqual([]);
+    expect(numerosInventados("Hubo ciento veinte turnos", conTurnos(100, 20))).toEqual([
+      "ciento veinte",
+    ]);
+    expect(numerosInventados("Hubo ciento veinte turnos", conTurnos(120, 3))).toEqual([]);
+    expect(numerosInventados("Hubo nueve y treinta turnos", BASE)).toEqual([]);
+  });
+
+  it("uno, una, mitad, doble y docena cuentan como cifras", () => {
+    for (const [texto, esperado] of [
+      ["Hubo uno solo", ["uno"]],
+      ["Hubo una cancelación", ["una"]],
+      ["Faltó la mitad", ["mitad"]],
+      ["Se duplicó: el doble", ["doble"]],
+      ["Una docena de turnos", ["una", "docena"]],
+    ] as const) {
+      const base = conTurnos(40, 3);
+      const e: EntradaResumen = {
+        ...base,
+        metricas: {
+          ...base.metricas,
+          ingresos: { ...base.metricas.ingresos, variacionPct: 7 },
+        },
+      };
+      expect(numerosInventados(texto, e)).toEqual(esperado);
+    }
+  });
+});
+
+describe("numerosInventados: dígitos no ASCII y porcentajes", () => {
+  it("cualquier dígito decimal no ASCII se marca como inventado", () => {
+    expect(numerosInventados("Faltaron ٤٧ personas", BASE)).toEqual(["٤٧"]);
+    expect(numerosInventados("Faltaron ९ personas", BASE)).toEqual(["९"]);
+    expect(numerosInventados("Perdiste $٦٣.٠٠٠", BASE)).not.toEqual([]);
+    expect(numerosInventados("Faltaron 4٧ personas", BASE)).not.toEqual([]);
+  });
+
+  it("el % solo vale para campos de porcentaje: un conteo de 9 no valida «9%»", () => {
+    expect(numerosInventados("El 9% de los turnos", BASE)).toEqual(["9%"]);
+    expect(numerosInventados("Subió 40%", BASE)).toEqual(["40%"]);
+    expect(numerosInventados("Seña del 3%", BASE)).toEqual(["3%"]);
+    // los porcentajes reales siguen valiendo, y los conteos sin % también
+    expect(numerosInventados("Ocupación 62%, ausentismo 18,4% y +12,5%", BASE)).toEqual([]);
+    expect(numerosInventados("Faltaron 9 personas, 62 de ocupación", BASE)).toEqual([]);
+  });
+
+  it("el porcentaje de seña de la config es un campo de porcentaje", () => {
+    const e: EntradaResumen = { ...BASE, config: { sena: { activa: true, porcentaje: 30 } } };
+    expect(numerosInventados("Seña del 30%", e)).toEqual([]);
+    expect(numerosInventados("Seña del 30%", BASE)).toEqual(["30%"]);
+  });
+});

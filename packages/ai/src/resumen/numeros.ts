@@ -18,8 +18,10 @@ export interface NumeroEncontrado {
 const NUM_RE =
   /(\$\s?)?(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?::(\d{2}))?(\s?(?:mil|millones?|k)(?![\p{L}\d]))?(\s?%)?/giu;
 
-const PALABRAS: Record<string, number> = {
-  cero: 0,
+/** Unidades 1–9 (las únicas que pueden seguir a «treinta y …»). */
+const UNIDADES: Record<string, number> = {
+  uno: 1,
+  una: 1,
   dos: 2,
   tres: 3,
   cuatro: 4,
@@ -28,6 +30,9 @@ const PALABRAS: Record<string, number> = {
   siete: 7,
   ocho: 8,
   nueve: 9,
+};
+/** 10–29 (una sola palabra). */
+const HASTA_VEINTINUEVE: Record<string, number> = {
   diez: 10,
   once: 11,
   doce: 12,
@@ -40,6 +45,8 @@ const PALABRAS: Record<string, number> = {
   diecinueve: 19,
   veinte: 20,
   veintiuno: 21,
+  veintiun: 21,
+  veintiuna: 21,
   veintidos: 22,
   veintitres: 23,
   veinticuatro: 24,
@@ -48,6 +55,8 @@ const PALABRAS: Record<string, number> = {
   veintisiete: 27,
   veintiocho: 28,
   veintinueve: 29,
+};
+const DECENAS: Record<string, number> = {
   treinta: 30,
   cuarenta: 40,
   cincuenta: 50,
@@ -55,6 +64,8 @@ const PALABRAS: Record<string, number> = {
   setenta: 70,
   ochenta: 80,
   noventa: 90,
+};
+const CENTENAS: Record<string, number> = {
   cien: 100,
   ciento: 100,
   doscientos: 200,
@@ -66,10 +77,18 @@ const PALABRAS: Record<string, number> = {
   ochocientos: 800,
   novecientos: 900,
 };
-const PALABRAS_RE = new RegExp(
-  `(?<![\\p{L}\\d])(${Object.keys(PALABRAS).join("|")}|millon(?:es)?|mil)(?![\\p{L}\\d])`,
-  "gu",
-);
+/** Palabras que son una cantidad por sí solas. */
+const SUELTAS: Record<string, number> = { cero: 0, mitad: 0.5, doble: 2, docena: 12 };
+const ES_PALABRA_NUMERICA = new Set([
+  ...Object.keys(UNIDADES),
+  ...Object.keys(HASTA_VEINTINUEVE),
+  ...Object.keys(DECENAS),
+  ...Object.keys(CENTENAS),
+  ...Object.keys(SUELTAS),
+  "mil",
+  "millon",
+  "millones",
+]);
 
 function sinAcentos(t: string): string {
   return t.normalize("NFKD").replace(/\p{M}/gu, "");
@@ -95,6 +114,96 @@ function interpretar(s: string): number[] {
     return sep === "." ? [comoMiles] : [comoMiles, comoDecimal];
   }
   return [comoDecimal];
+}
+
+/**
+ * Números escritos con letras, completos: «treinta y nueve» es 39 (no 30 y 9), «ciento veinte» 120, «dos mil quinientos» 2500,
+ * «veintiún» 21. «uno/una», «mitad», «doble» y «docena» también cuentan. Un «mil» o «millones» pegado a una cifra ya se
+ * contó con la cifra («63 mil»). `plano` va en minúsculas y sin acentos.
+ */
+function numerosEnLetras(plano: string): NumeroEncontrado[] {
+  const palabras = [...plano.matchAll(/[\p{L}\p{Nd}]+/gu)].map((m) => ({
+    w: m[0],
+    ini: m.index ?? 0,
+    fin: (m.index ?? 0) + m[0].length,
+  }));
+  const res: NumeroEncontrado[] = [];
+  let i = 0;
+  while (i < palabras.length) {
+    const primera = palabras[i];
+    if (!primera || !ES_PALABRA_NUMERICA.has(primera.w)) {
+      i++;
+      continue;
+    }
+    if (
+      (primera.w === "mil" || primera.w.startsWith("millon")) &&
+      /\d$/.test(plano.slice(0, primera.ini).trimEnd())
+    ) {
+      i++;
+      continue;
+    }
+    if (primera.w in SUELTAS) {
+      res.push(letras(primera.w, SUELTAS[primera.w] ?? 0));
+      i++;
+      continue;
+    }
+    let total = 0;
+    let grupo = 0; // lo que va debajo de 1000
+    let conMil = false;
+    let ultimaFueDecena = false;
+    let j = i;
+    let fin = primera.fin;
+    while (j < palabras.length) {
+      const p = palabras[j];
+      if (!p) break;
+      if (j > i && !/^\s+$/.test(plano.slice(palabras[j - 1]?.fin ?? 0, p.ini))) break;
+      const w = p.w;
+      const sinDecena = grupo % 100 === 0;
+      if (w in CENTENAS && grupo % 1000 === 0) {
+        grupo += CENTENAS[w] ?? 0;
+        ultimaFueDecena = false;
+      } else if (w in HASTA_VEINTINUEVE && sinDecena) {
+        grupo += HASTA_VEINTINUEVE[w] ?? 0;
+        ultimaFueDecena = false;
+      } else if (w in DECENAS && sinDecena) {
+        grupo += DECENAS[w] ?? 0;
+        ultimaFueDecena = true;
+      } else if (w in UNIDADES && sinDecena) {
+        grupo += UNIDADES[w] ?? 0;
+        ultimaFueDecena = false;
+      } else if (w === "y" && ultimaFueDecena) {
+        const sig = palabras[j + 1];
+        const unidad = sig && (sig.w in UNIDADES || sig.w === "un") && grupo % 10 === 0;
+        if (!sig || !unidad || !/^\s+$/.test(plano.slice(p.fin, sig.ini))) break;
+        grupo += sig.w === "un" ? 1 : (UNIDADES[sig.w] ?? 0);
+        ultimaFueDecena = false;
+        j++;
+        fin = sig.fin;
+        j++;
+        continue;
+      } else if (w === "mil" && !conMil && total === 0) {
+        total += (grupo === 0 ? 1 : grupo) * 1000;
+        grupo = 0;
+        conMil = true;
+        ultimaFueDecena = false;
+      } else if ((w === "millon" || w === "millones") && total === 0 && !conMil) {
+        total += (grupo === 0 ? 1 : grupo) * 1000000;
+        grupo = 0;
+        ultimaFueDecena = false;
+      } else {
+        break;
+      }
+      fin = p.fin;
+      j++;
+    }
+    res.push(letras(plano.slice(primera.ini, fin), total + grupo));
+    i = Math.max(j, i + 1);
+  }
+  return res;
+}
+
+function letras(crudo: string, valor: number): NumeroEncontrado {
+  return { crudo, tipo: "palabra", valores: [valor], escala: 1, porcentaje: false };
 }
 
 /** Extrae todas las cifras de un texto, con cualquier formato soportado. */
@@ -123,44 +232,50 @@ export function extraerNumeros(texto: string): NumeroEncontrado[] {
       porcentaje: m[5] !== undefined,
     });
   }
-  // Números con letras: «nueve», «veinte». Un «mil» pegado a una cifra ya se contó arriba.
-  const plano = sinAcentos(t.toLowerCase());
-  for (const m of plano.matchAll(PALABRAS_RE)) {
-    const palabra = m[1] ?? "";
-    const antes = plano.slice(0, m.index).trimEnd();
-    if ((palabra === "mil" || palabra.startsWith("millon")) && /\d$/.test(antes)) continue;
-    const valor =
-      palabra === "mil" ? 1000 : palabra.startsWith("millon") ? 1000000 : PALABRAS[palabra];
-    if (valor === undefined) continue;
-    res.push({ crudo: palabra, tipo: "palabra", valores: [valor], escala: 1, porcentaje: false });
+  res.push(...numerosEnLetras(sinAcentos(t.toLowerCase())));
+  // Cualquier dígito decimal que no sea ASCII (árabe-índico, devanagari…) no se interpreta: es inventado.
+  for (const m of texto.matchAll(/\p{Nd}+/gu)) {
+    if (/[^0-9]/.test(m[0])) {
+      res.push({ crudo: m[0], tipo: "numero", valores: [], escala: 1, porcentaje: false });
+    }
   }
   return res;
 }
 
 interface Permitidos {
   numeros: number[];
+  /** Solo los campos de porcentaje (`pct`, `…Pct`, `porcentaje`): únicos que validan una cifra con «%». */
+  pct: number[];
   horas: Set<number>;
 }
 
-function recolectar(valor: unknown, acc: Permitidos): void {
-  if (typeof valor === "number" && Number.isFinite(valor)) acc.numeros.push(Math.abs(valor));
+const CAMPO_PORCENTAJE_RE = /pct|porcentaje/i;
+
+function recolectar(valor: unknown, acc: Permitidos, esPct = false): void {
+  const agregar = (v: number) => {
+    acc.numeros.push(v);
+    if (esPct) acc.pct.push(v);
+  };
+  if (typeof valor === "number" && Number.isFinite(valor)) agregar(Math.abs(valor));
   else if (typeof valor === "string") {
     for (const n of extraerNumeros(valor)) {
       if (n.tipo === "hora") {
         const v = n.valores[0] ?? 0;
         acc.horas.add(v);
         acc.numeros.push(Math.floor(v / 100), v % 100);
-      } else for (const v of n.valores) acc.numeros.push(Math.abs(v));
+      } else for (const v of n.valores) agregar(Math.abs(v));
     }
-  } else if (Array.isArray(valor)) for (const v of valor) recolectar(v, acc);
+  } else if (Array.isArray(valor)) for (const v of valor) recolectar(v, acc, esPct);
   else if (valor && typeof valor === "object") {
-    for (const v of Object.values(valor)) recolectar(v, acc);
+    for (const [k, v] of Object.entries(valor)) {
+      recolectar(v, acc, esPct || CAMPO_PORCENTAJE_RE.test(k));
+    }
   }
 }
 
 /** Números que el resumen puede decir: métricas y config (el período solo vale escrito como fecha, el nombre no vale). */
 function permitidos(entrada: EntradaResumen): Permitidos {
-  const acc: Permitidos = { numeros: [], horas: new Set() };
+  const acc: Permitidos = { numeros: [], pct: [], horas: new Set() };
   recolectar(entrada.metricas, acc);
   recolectar(entrada.config, acc);
   return acc;
@@ -177,11 +292,28 @@ function coincide(n: NumeroEncontrado, a: number[]): boolean {
   );
 }
 
-/** Nombres que pueden aparecer en el resumen y cuyas cifras no cuentan como datos. */
+const MARCA_NOMBRE = " \uE000 ";
+
+function escaparRegExp(t: string): string {
+  return t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Nombres que pueden aparecer en el resumen y cuyas cifras no cuentan como datos. Solo se exime la aparición EXACTA del nombre
+ * completo, entre límites: sin letra ni dígito pegados, ni «.»/«,» que lo unan a otra cifra («$64.000» no contiene el nombre «64»). Un
+ * nombre sin letras (solo cifras o símbolos) no se exime nunca. Cada aparición se cambia por una marca neutra rodeada de espacios, así
+ * que quitar el nombre no puede unir ni partir una cifra.
+ */
 function sinNombres(texto: string, nombres: string[]): string {
   let t = texto;
   for (const n of [...nombres].sort((a, b) => b.length - a.length)) {
-    if (n.trim() !== "") t = t.split(n).join(" ");
+    const nombre = n.trim();
+    if (nombre === "" || !/\p{L}/u.test(nombre)) continue;
+    const re = new RegExp(
+      `(?<![\\p{L}\\p{Nd}])(?<!\\p{Nd}[.,])${escaparRegExp(nombre)}(?![\\p{L}\\p{Nd}])(?![.,]\\p{Nd})`,
+      "gu",
+    );
+    t = t.replace(re, MARCA_NOMBRE);
   }
   return t;
 }
@@ -247,7 +379,10 @@ export function numerosInventados(
   );
   const malos: string[] = [];
   for (const n of extraerNumeros(limpio)) {
-    const ok = n.tipo === "hora" ? p.horas.has(n.valores[0] ?? -1) : coincide(n, p.numeros);
+    const ok =
+      n.tipo === "hora"
+        ? p.horas.has(n.valores[0] ?? -1)
+        : coincide(n, n.porcentaje ? p.pct : p.numeros);
     if (!ok) malos.push(n.crudo);
   }
   return malos;
