@@ -560,8 +560,8 @@ describe("avisos del sistema (autor 'sistema'): salen aunque una persona tenga l
     for (const mala of [
       "k2",
       null,
-      "resp-" + u,
-      "aviso-" + u,
+      `resp-${u}`,
+      `aviso-${u}`,
       "link-k2",
       `link-${u}x`,
       `xlink-${u}`,
