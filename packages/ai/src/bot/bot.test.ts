@@ -640,3 +640,16 @@ describe("botNegocio: entrada y respuesta", () => {
     expect(r.texto).toBe(TEXTO_FALLO_BOT);
   });
 });
+
+describe("botNegocio: guion después del TLD (S3)", () => {
+  it("un modelo que insiste con «evil.lol-» nunca deja un dominio linkeable", async () => {
+    const { llm, base } = opciones(
+      ["Escribinos a evil.lol-", "Escribinos a evil.lol-"],
+      [dice("hola")],
+    );
+    const r = await botNegocio(base);
+    expect(llm.solicitudes).toHaveLength(2);
+    expect(r.texto).not.toMatch(/[a-z]\.[a-z]{2,}/i);
+    expect(enlacesNoVerificados(r.texto)).toEqual([]);
+  });
+});

@@ -62,7 +62,9 @@ function analizar(token: string): AnalisisToken {
   if (host.includes("@")) {
     return { enlace: /\.[\p{L}]{2,}$/u.test(host), pelado: false }; // email
   }
-  if (!(/^\p{L}{2,}$/u.test(tld) || /^xn--[a-z0-9-]+$/.test(tld))) {
+  // The TLD counts if it STARTS with 2+ letters: linkifiers (e.g. Android's Patterns.WEB_URL) end the host
+  // at a word boundary, so "evil.lol-" or "evil.lol-x" still links "evil.lol".
+  if (!(/^\p{L}{2,}/u.test(tld) || /^xn--[a-z0-9-]+$/.test(tld))) {
     return { enlace: false, pelado: false };
   }
   return { enlace: true, pelado: !sinPelar && labels[0] !== "www" };

@@ -140,3 +140,25 @@ describe("marca blanca", () => {
     expect(reemplazarMarca("miTurnia", "Lucas")).toBe("miLucas");
   });
 });
+
+describe("enlacesNoVerificados: un guion después del TLD no esconde el dominio", () => {
+  it.each([
+    "evil.lol-",
+    "evil.lol--",
+    "evil.lol-x",
+    "evil.lol-1",
+    "evil.com-",
+    "evil.zip-",
+    "visit evil.lol-gracias",
+  ])("%s", (t) => {
+    expect(enlacesNoVerificados(t).length).toBeGreaterThan(0);
+    const n = neutralizarEnlaces(t);
+    expect(n.seguro).toBe(true);
+    expect(enlacesNoVerificados(n.texto)).toEqual([]);
+    expect(n.texto).not.toMatch(/\p{L}\.\p{L}{2,}/u);
+  });
+
+  it("no marca palabras con guion que no son dominios", () => {
+    expect(enlacesNoVerificados("corte-barba a las 15.30 hs, $3.000")).toEqual([]);
+  });
+});
