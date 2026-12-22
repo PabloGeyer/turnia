@@ -25,6 +25,8 @@ variables en el entorno de ejecución.
 | `RESEND_API_KEY` + `EMAIL_FROM` | Sí (las dos) | Credenciales de Resend para enviar emails reales. Si faltan en desarrollo/test, los emails se loguean por consola en vez de enviarse. |
 | `AUTH_CLIENT_IP_HEADER` | Sí | Header que el proxy inverso sobreescribe con la IP real del cliente (ver "Rate limiting" abajo). En desarrollo/test, si falta, el rate limit usa una clave fija en vez de confiar en `X-Forwarded-For`. |
 | `ASISTENTE_RATE_LIMIT_POR_MINUTO` / `REDIS_URL` | No | Turnos por minuto y usuario del asistente (default 10) y Redis opcional para compartir el contador (ver "Asistente"). |
+| `WHATSAPP_TOKENS_KEY` | Sí | Clave propia (32 bytes en base64) para cifrar los tokens de WhatsApp; ver "WhatsApp (Fase 5 · T6)". Sin ella en producción conectar falla cerrado. |
+| `WA_APP_ID` + `WA_APP_SECRET` + `WA_EMBEDDED_SIGNUP_CONFIG_ID` | No | App de Meta (Embedded Signup). Sin `WA_APP_ID`/`WA_APP_SECRET` se usa WhatsApp simulado. |
 | `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` | No | Credenciales de Google OAuth (T6b). Si falta cualquiera de las dos, el login con Google queda deshabilitado y el botón no se muestra. |
 
 `DATABASE_URL` (ver `packages/db/README.md`) es la conexión de la aplicación
@@ -153,6 +155,89 @@ proveedor). Sin `GROQ_API_KEY` el banner dice "Modo de prueba: la transcripción
 - **Acceso a `mp_cuenta`.** Las lecturas y escrituras (`conectarCuenta`, `leerCuenta`, `desconectarCuenta`, `estadoConexionMp`,
   `listarUltimosPagos`) viven en `packages/db/src/mp-cuenta.ts`; `src/server/pagos/cuenta.ts` solo las reexporta: la web no usa
   `schema` ni arma consultas.
+
+## WhatsApp (Fase 5 · T6)
+
+Tres páginas del panel, enlazadas desde `/panel`: `/panel/whatsapp` (conectar), `/panel/conversaciones` (bandeja) y
+`/panel/clientes` (clientes y borrado, S9). Todas actúan sobre el negocio activo de la **sesión**; ninguna acción
+recibe un `negocioId` del navegador y la base vuelve a exigirlo con RLS (otro negocio se ve como inexistente).
+
+### Conectar WhatsApp (S5, Embedded Signup)
+
+- **Variables.** `WA_APP_ID` + `WA_APP_SECRET` (las dos, si no se usa el proveedor simulado), `WA_EMBEDDED_SIGNUP_CONFIG_ID`
+  (id de la configuración de Embedded Signup de la app de Meta; el App ID y la configuración son públicos, el secret nunca
+  sale del servidor), `WA_GRAPH_VERSION` (opcional) y `WHATSAPP_TOKENS_KEY` (32 bytes en base64, `openssl rand -base64 32`).
+  **En producción `WHATSAPP_TOKENS_KEY` es obligatoria** y es una clave **propia**: no se cae a `PAGOS_TOKENS_KEY` ni a una de
+  desarrollo (conectar falla cerrado: `wa=config`). Fuera de producción hay una clave fija de desarrollo (no secreta, distinta
+  de la de pagos). Una clave presente pero mal formada falla en cualquier entorno. Si hay credenciales reales pero falta
+  `WA_EMBEDDED_SIGNUP_CONFIG_ID`, también falla cerrado.
+- **Modo de prueba (S10).** Sin `WA_APP_ID`/`WA_APP_SECRET` el proveedor es el simulado y la página lo dice ("Modo de prueba:
+  WhatsApp simulado"). "Conectar" no abre ninguna ventana de Meta: usa un número y un WABA de prueba (ids numéricos derivados
+  del negocio) y recorre el **mismo** camino del servidor (state, cookie, canje, cifrado, upsert).
+- **Flujo (SDK de JavaScript de Meta, no redirect).** `@turnia/whatsapp` expone el canje del código, los números y la
+  suscripción, pero no una URL de autorización: el alta es el popup del SDK (`FB.login` con `config_id`, `response_type: code`).
+  1. `iniciarSignupAction` (server action, solo dueño) emite un `state` de 32 bytes aleatorios y lo guarda con usuario + negocio +
+     vencimiento (10 min) en la cookie `turnia_wa_signup` (`httpOnly`, `SameSite=Lax`, `Secure` en producción, `path`
+     `/api/whatsapp/signup`), cifrada con AES-256-GCM (subclave propia derivada de `WHATSAPP_TOKENS_KEY`: la cookie de Mercado
+     Pago no sirve acá). El navegador recibe solo el `state`, el App ID y la configuración.
+  2. `app/panel/whatsapp/conectar.tsx` carga el SDK, abre el popup y espera el `code` **y** el evento `FINISH` de Meta (solo se aceptan
+     mensajes de `facebook.com`), y manda `{ state, code, wabaId, phoneNumberId }` a `POST /api/whatsapp/signup`.
+  3. `manejarSignup` (`src/server/whatsapp/signup.ts`), en orden: `Origin` exacto (CSRF) → sesión verificada → clave (falla
+     cerrado) → cuerpo (Zod estricto, tope 8 KB) → `state` (cookie, coincidencia exacta, no vencido, mismo usuario y negocio, un
+     solo uso) → dueño del negocio activo → canje del código → **el número tiene que estar en `GET /{waba}/phone_numbers` con el
+     token recién canjeado** (los ids del navegador no se creen; sin `phoneNumberId` se usa el único número del WABA) →
+     `subscribed_apps` → cifrado AES-256-GCM del token → `conectarWaCuenta` (RLS: solo dueño; un número ya usado por otro negocio →
+     `numero_en_uso`). Responde solo `{ codigo }` (nunca tokens ni texto de Meta) y borra la cookie; no se loguea ningún token,
+     código ni `state`.
+- **Un solo uso.** Igual que Mercado Pago: la cookie se borra y el proceso recuerda los `state` consumidos (por proceso; con
+  varias instancias, el segundo uso lo frena la cookie del navegador que inició el flujo).
+- **Desconectar** (`desconectarWhatsAppAction`): solo dueño; borra la fila de `wa_cuenta` (el token deja de existir en Turnia).
+  `@turnia/whatsapp` no tiene una llamada para dar de baja `subscribed_apps`: el mensaje le indica al dueño revocar el permiso
+  desde Meta.
+- **Staff.** No lee `wa_cuenta` (RLS): ve "WhatsApp está conectado (número) desde el …" con `estadoConexionWa`
+  (`wa_conexion_estado()`, sin token ni ids) y no puede conectar ni desconectar.
+- **No hecho a propósito.** No se llama a `registrarNumero` (`/register` con PIN): `packages/whatsapp/README.md` marca como no
+  confirmado que sea obligatorio en Embedded Signup. Si Meta lo exige, se agrega acá (PIN) sin tocar el resto.
+- **CSP.** La app no define una `Content-Security-Policy`; si se agrega una, hay que permitir `https://connect.facebook.net`
+  (script) y `https://www.facebook.com` (frame/connect) para el popup.
+
+### Bandeja `/panel/conversaciones` (S6)
+
+Cualquier miembro (dueño o equipo) ve las conversaciones del negocio activo. Las derivadas sin dueño van primero y se marcan
+("⚠ Necesita a una persona · motivo"). El motivo se traduce desde una lista fija (los códigos desconocidos dicen "Derivada a una
+persona"). La conversación muestra los últimos 100 mensajes **como texto plano**: React escapa todo, no hay
+`dangerouslySetInnerHTML` y `white-space: pre-wrap` conserva los saltos de línea (un mensaje con `<script>` se ve literal).
+
+- **Tomar conversación** (`tomarConversacion`): el bot se pausa; si la tiene otra persona → "Otra persona ya tomó esta conversación".
+- **Contestar** (`responderComoPersona`): solo en `humano`. Guarda el mensaje (`autor persona`, `pendiente`) y encola
+  `enviar-mensaje-persona`. Con la ventana de 24 h cerrada no hay formulario y se explica que hace falta una plantilla aprobada
+  (la base también lo rechaza: `fuera_de_ventana`); texto vacío o de más de 4096 caracteres se rechaza antes de la base.
+- **Devolver al bot** (`devolverAlBot`). La carrera bot/persona la resuelve el guard de la base (`FOR UPDATE`/`FOR SHARE`): si el bot
+  ya retomó, contestar da "El bot atiende esta conversación…"; nunca se mezclan.
+- Errores en español por código (`?r=` solo acepta códigos conocidos; cualquier otro texto de la URL se ignora).
+- **Cola (contrato provisorio con T5).** `src/server/conversaciones/cola.ts`: cola `whatsapp`, job `enviar-mensaje-persona`,
+  payload `{ negocioId, mensajeId }` (solo ids; el texto, el teléfono y el token no viajan por Redis), `jobId = persona-<mensajeId>`,
+  6 intentos con backoff exponencial desde 2 s. El worker lee el mensaje `pendiente`, lo envía con el token del negocio y llama a
+  `marcarEstadoEnvio`. Si Redis falla, el mensaje queda guardado `pendiente` y el panel avisa "el envío se demora"
+  (`mensaje.persona_no_encolado`, solo el id): T5 debería barrer los `persona` + `pendiente` sin job. Las constantes viven acá porque
+  `@turnia/core` está fuera de esta superficie: al fijar el contrato, moverlas a core.
+
+### Clientes `/panel/clientes` (S9)
+
+Lista (con búsqueda por nombre o teléfono) y ficha con los turnos del cliente (servicio, profesional, precio, estado; los
+miembros). Los turnos de un cliente se leen con una consulta de solo `SELECT` bajo `withTenant` en
+`src/server/clientes/panel.ts` (`listarTurnosDeCliente`): **`@turnia/db` todavía no expone esa lectura** (conviene moverla).
+
+**Borrar datos del cliente** (solo dueño; el staff ni ve el enlace y la base le responde `solo_owner`). Dos pasos: la página
+`/panel/clientes/<id>/borrar` lista qué se borra y qué se conserva, avisa de los **turnos futuros activos** (no se cancelan) y pide
+escribir `BORRAR`; la server action llama a `borrarCliente` (transacción única, idempotente) y vuelve a la lista con el resumen de lo
+que se borró, lo que se conserva y las advertencias. Se borran nombre, teléfono, el texto de los mensajes y el nombre/teléfono de
+los turnos; se conservan los turnos, los pagos y los metadatos de los mensajes. Turnia no puede borrar copias fuera de la base
+(audios, capturas): el mensaje se lo recuerda al dueño. Los números del resumen viajan en la URL como enteros acotados.
+
+Tests: `src/server/whatsapp/*.test.ts` (clave, `state`, mensajes y la integración con base real y proveedor simulado),
+`src/server/conversaciones/*.test.ts`, `src/server/clientes/clientes.integration.test.ts` y `src/app/panel/conversaciones/mensaje.test.tsx`
+(el HTML de un mensaje se ve literal). `vitest.config.ts` transforma JSX para estos tests (el `tsconfig` usa `jsx: preserve`).
 
 ## Autenticación
 
