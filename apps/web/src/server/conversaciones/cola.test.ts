@@ -1,5 +1,6 @@
+import { COLA_WHATSAPP, JOB_ENVIAR_MENSAJE_PERSONA } from "@turnia/core";
 import { describe, expect, it } from "vitest";
-import { COLA_WHATSAPP, crearEncoladorMensajePersona, JOB_ENVIAR_MENSAJE_PERSONA } from "./cola";
+import { crearEncoladorMensajePersona } from "./cola";
 
 const NEGOCIO = "0b9a7a52-6c0b-4f0e-9d6e-5a4f6f0f1a11";
 const MENSAJE = "7c1d2e3f-4a5b-4c6d-8e7f-90a1b2c3d4e5";

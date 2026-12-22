@@ -6,16 +6,15 @@ import {
   ClienteError,
   leerCliente,
   listarClientes,
-  withTenant,
+  listarTurnosDelClienteParaPanel,
+  type TurnoDelClienteParaPanel,
 } from "@turnia/db";
-import { sql } from "drizzle-orm";
 import { type Ctx, type Db, esUuid } from "../conversaciones/bandeja";
 
 /**
  * Clientes del panel (S9). Lecturas y borrado sobre el repositorio de `@turnia/db` (RLS: solo el
  * negocio activo; el borrado lo exige dueño en la base). Único agregado local: los turnos de un
- * cliente (`listarTurnosDeCliente`), una lectura de solo SELECT bajo `withTenant` — el repositorio
- * todavía no la expone (ver README).
+ * cliente: `listarTurnosDeCliente` es un alias de `listarTurnosDelClienteParaPanel` de `@turnia/db`.
  */
 export const CONFIRMACION_BORRADO = "BORRAR";
 
@@ -37,56 +36,15 @@ export async function leerClientePanel(
   return leerCliente(db, ctx, clienteId);
 }
 
-export interface TurnoDeCliente {
-  id: string;
-  inicio: Date;
-  fin: Date;
-  estado: string;
-  servicio: string;
-  profesional: string;
-  precio: number;
-  senaMonto: number;
-}
-
-type FilaTurno = {
-  id: string;
-  inicio: Date | string;
-  fin: Date | string;
-  estado: string;
-  servicio: string;
-  profesional: string;
-  precio: number;
-  sena_monto: number;
-};
+export type TurnoDeCliente = TurnoDelClienteParaPanel;
 
 /** Los turnos del cliente (hasta 100, del más nuevo al más viejo). Id inválido o ajeno → `[]`. */
-export async function listarTurnosDeCliente(
+export function listarTurnosDeCliente(
   db: Db,
   ctx: Ctx,
   clienteId: string,
 ): Promise<TurnoDeCliente[]> {
-  if (!esUuid(clienteId)) return [];
-  return withTenant(db, ctx, async (tx) => {
-    const r = await tx.execute<FilaTurno>(sql`
-      select t.id, t.inicio, t.fin, t.estado, s.nombre as servicio, p.nombre as profesional,
-             t.precio, t.sena_monto
-      from turno t
-      join servicio s on s.id = t.servicio_id and s.negocio_id = t.negocio_id
-      join profesional p on p.id = t.profesional_id and p.negocio_id = t.negocio_id
-      where t.cliente_id = ${clienteId} and t.negocio_id = ${ctx.negocioId}
-      order by t.inicio desc, t.id
-      limit 100`);
-    return r.rows.map((f) => ({
-      id: f.id,
-      inicio: new Date(f.inicio),
-      fin: new Date(f.fin),
-      estado: f.estado,
-      servicio: f.servicio,
-      profesional: f.profesional,
-      precio: f.precio,
-      senaMonto: f.sena_monto,
-    }));
-  });
+  return listarTurnosDelClienteParaPanel(db, ctx, clienteId);
 }
 
 /** Turnos que siguen activos (pendiente de seña o reservado) y todavía no empezaron. */

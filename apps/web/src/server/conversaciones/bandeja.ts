@@ -1,3 +1,4 @@
+import type { PayloadEnviarMensajePersona } from "@turnia/core";
 import {
   type ConversacionCodigo,
   type ConversacionDetalle,
@@ -5,11 +6,11 @@ import {
   type ConversacionResumen,
   devolverAlBot,
   listarConversaciones,
+  MENSAJE_CONTENIDO_MAX,
   obtenerConversacion,
   responderComoPersona,
   tomarConversacion,
 } from "@turnia/db";
-import type { PayloadEnviarMensajePersona } from "./cola";
 
 /**
  * Bandeja del panel (S6): todo lo que hace el panel con las conversaciones pasa por acá. Recibe el
@@ -17,8 +18,7 @@ import type { PayloadEnviarMensajePersona } from "./cola";
  * base lo vuelve a exigir con RLS (otro negocio se ve como inexistente) y resuelve la carrera
  * bot/persona con su guard (`FOR UPDATE` / `FOR SHARE`).
  */
-/** Mismo tope que la base (`mensaje_contenido_check`); `@turnia/db` no lo exporta. */
-export const MENSAJE_CONTENIDO_MAX = 4096;
+export { MENSAJE_CONTENIDO_MAX };
 
 export type Db = Parameters<typeof listarConversaciones>[0];
 export type Ctx = { usuarioId: string; negocioId: string };
