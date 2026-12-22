@@ -15,7 +15,7 @@ Cliente de la **WhatsApp Cloud API** (Graph API de Meta) con `fetch` plano (sin 
 | `suscribirApp({ accessToken, wabaId })` | `POST /{waba-id}/subscribed_apps` | — |
 | `registrarNumero({ accessToken, phoneNumberId, pin })` | `POST /{phone-number-id}/register` | — |
 
-`para` es E.164 **sin `+`** (solo dígitos, 8–15). Los ids que van en la ruta se validan antes de llamar (sin path traversal). `descargarMedia` rechaza por `file_size`, por `Content-Length` y cuenta bytes mientras lee el stream (lo corta apenas supera `maxBytes`).
+`para` es E.164 **sin `+`** (solo dígitos, 8–15). Los ids que van en la ruta se validan antes de llamar (sin path traversal). `descargarMedia` rechaza por `file_size`, por `Content-Length` y cuenta bytes mientras lee el stream (lo corta apenas supera `maxBytes`). El Bearer token solo se manda a la `url` de descarga si es `https` (sin credenciales ni puerto distinto de 443) y su host es `lookaside.fbsbx.com`, `*.fbcdn.net` o `*.whatsapp.net`; si no, `respuesta_invalida` sin tocar la red. `file_size` puede venir como número o como string numérico. En el webhook, un `entry` mal formado se saltea sin perder los demás.
 
 ### Embedded Signup: pasos
 1. El front obtiene `code` (y `waba_id`/`phone_number_id` por el evento del SDK de Meta).

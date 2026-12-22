@@ -36,8 +36,31 @@ const ExitoSchema = z.object({ success: z.literal(true) });
 const MediaSchema = z.object({
   url: z.url(),
   mime_type: z.string().min(1),
-  file_size: z.number().nonnegative().optional(),
+  // Meta devuelve file_size como número o como string numérico.
+  file_size: z
+    .union([z.number().nonnegative(), z.string().regex(/^\d+$/).transform(Number)])
+    .optional(),
 });
+
+/**
+ * Hosts de Meta desde los que se baja media. La doc de la Cloud API
+ * (https://developers.facebook.com/docs/whatsapp/cloud-api/reference/media) muestra
+ * `https://lookaside.fbsbx.com/whatsapp_business/attachments/...`; el CDN de Meta sirve archivos
+ * desde `*.fbcdn.net` y `*.whatsapp.net` (p. ej. `mmg.whatsapp.net`). Cualquier otro host, o
+ * http, credenciales en la URL o un puerto distinto de 443, no recibe el Bearer token.
+ */
+export function esUrlDeMediaDeMeta(valor: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(valor);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:" || u.username !== "" || u.password !== "") return false;
+  if (u.port !== "" && u.port !== "443") return false;
+  const h = u.hostname.toLowerCase();
+  return h === "lookaside.fbsbx.com" || h.endsWith(".fbcdn.net") || h.endsWith(".whatsapp.net");
+}
 // GET /oauth/access_token — https://developers.facebook.com/docs/facebook-login/guides/access-tokens/get-long-lived
 const TokenSchema = z.object({
   access_token: z.string().min(1),
@@ -243,7 +266,13 @@ export function crearWhatsAppCloudApi(opciones: OpcionesCloudApi): ProveedorWhat
           `El archivo supera el máximo de ${maxBytes} bytes`,
         );
       if (meta.file_size !== undefined && meta.file_size > maxBytes) throw demasiado();
-      // La URL de descarga también exige el Bearer token.
+      // La URL de descarga también exige el Bearer token: solo se manda a hosts de Meta por https.
+      if (!esUrlDeMediaDeMeta(meta.url)) {
+        throw new ErrorWhatsApp(
+          "respuesta_invalida",
+          "WhatsApp devolvió una URL de descarga no reconocida",
+        );
+      }
       const res = await pedir(meta.url, { method: "GET", accessToken }, mediaTimeoutMs);
       const declarado = Number(res.headers.get("content-length"));
       if (Number.isFinite(declarado) && declarado > maxBytes) {

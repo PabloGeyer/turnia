@@ -222,4 +222,49 @@ describe("parsearWebhook", () => {
     ];
     for (const e of eventos) expect(parsearWebhook(cuerpoWebhookDe(e))).toEqual([e]);
   });
+
+  it("un entry mal formado no rompe el lote: se saltea y se conservan los buenos", () => {
+    const bueno = {
+      id: "WABA",
+      changes: [
+        {
+          field: "messages",
+          value: {
+            metadata,
+            messages: [
+              {
+                from: "5491155556666",
+                id: "wamid.ok",
+                timestamp: "1700000000",
+                type: "text",
+                text: { body: "hola" },
+              },
+            ],
+          },
+        },
+      ],
+    };
+    for (const malo of [
+      { id: "W", changes: "bad" },
+      { id: "W", changes: null },
+      { id: "W", changes: { field: "messages" } },
+      null,
+      "texto",
+      42,
+      [],
+    ]) {
+      const ev = parsearWebhook({
+        object: "whatsapp_business_account",
+        entry: [malo, bueno, malo],
+      });
+      expect(ev, JSON.stringify(malo)).toHaveLength(1);
+      expect(ev[0]).toMatchObject({ waMessageId: "wamid.ok" });
+    }
+  });
+
+  it("entry que no es un array sigue siendo respuesta_invalida", () => {
+    expect(() => parsearWebhook({ object: "whatsapp_business_account", entry: "x" })).toThrow(
+      ErrorWhatsApp,
+    );
+  });
 });

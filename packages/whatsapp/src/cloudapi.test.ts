@@ -300,6 +300,61 @@ describe("descargarMedia", () => {
     expect(llamada(1).headers.Authorization).toBe(`Bearer ${TOKEN}`);
   });
 
+  it.each([
+    "http://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=1",
+    "https://evil.example/audio.ogg",
+    "https://lookaside.fbsbx.com.evil.example/a",
+    "https://evilfbcdn.net/a",
+    "https://fbcdn.net.evil.example/a",
+    "https://lookaside.fbsbx.com@evil.example/a",
+    "https://user:pass@lookaside.fbsbx.com/a",
+    "https://lookaside.fbsbx.com:8443/a",
+    "https://127.0.0.1/a",
+    "ftp://lookaside.fbsbx.com/a",
+  ])("no manda el token a una url de media fuera de Meta: %s", async (url) => {
+    const { wa, fetchMock } = montar([() => meta({ url })]);
+    const e = await fallo(wa.descargarMedia({ accessToken: TOKEN, mediaId: "777", maxBytes: 100 }));
+    expect(e.codigo).toBe("respuesta_invalida");
+    expect(fetchMock).toHaveBeenCalledTimes(1); // solo el GET a Graph
+    expect(e.message).not.toContain(TOKEN);
+    expect(e.message).not.toContain("evil");
+    expect(JSON.stringify(e)).not.toContain(TOKEN);
+  });
+
+  it.each([
+    "https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=1&ext=2&hash=3",
+    "https://scontent.xx.fbcdn.net/v/t1/a.ogg",
+    "https://mmg.whatsapp.net/v/t62/a.enc",
+  ])("acepta hosts de Meta: %s", async (url) => {
+    const { wa, llamada } = montar([() => meta({ url }), () => archivo(new Uint8Array([1]))]);
+    const r = await wa.descargarMedia({ accessToken: TOKEN, mediaId: "777", maxBytes: 100 });
+    expect([...r.bytes]).toEqual([1]);
+    expect(llamada(1).url).toBe(url);
+  });
+
+  it("acepta file_size como string numérico y lo respeta", async () => {
+    const ok = montar([() => meta({ file_size: "5" }), () => archivo(new Uint8Array(5))]);
+    expect(
+      (await ok.wa.descargarMedia({ accessToken: TOKEN, mediaId: "777", maxBytes: 100 })).bytes,
+    ).toHaveLength(5);
+    const grande = montar([() => meta({ file_size: "500" })]);
+    const e = await fallo(
+      grande.wa.descargarMedia({ accessToken: TOKEN, mediaId: "777", maxBytes: 100 }),
+    );
+    expect(e.codigo).toBe("media_demasiado_grande");
+    expect(grande.fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("file_size inválido (negativo o no numérico) es respuesta_invalida", async () => {
+    for (const file_size of ["-1", "abc", -5]) {
+      const { wa } = montar([() => meta({ file_size })]);
+      const e = await fallo(
+        wa.descargarMedia({ accessToken: TOKEN, mediaId: "777", maxBytes: 100 }),
+      );
+      expect(e.codigo, String(file_size)).toBe("respuesta_invalida");
+    }
+  });
+
   it("file_size declarado > maxBytes: no descarga", async () => {
     const { wa, fetchMock } = montar([() => meta({ file_size: 500 })]);
     const e = await fallo(wa.descargarMedia({ accessToken: TOKEN, mediaId: "777", maxBytes: 100 }));

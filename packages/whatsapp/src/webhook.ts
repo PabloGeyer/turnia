@@ -8,8 +8,11 @@ import { ErrorWhatsApp, type EstadoEnvio, type EventoWhatsApp } from "./tipos.js
 
 const Sobre = z.object({
   object: z.literal("whatsapp_business_account"),
-  entry: z.array(z.object({ changes: z.array(z.unknown()).default([]) }).passthrough()),
+  entry: z.array(z.unknown()),
 });
+
+// Un `entry` mal formado se saltea; no tira el lote entero.
+const Entrada = z.object({ changes: z.array(z.unknown()).default([]) }).passthrough();
 
 const Cambio = z.object({
   field: z.string(),
@@ -69,7 +72,7 @@ const aFecha = (s: string) => new Date(Number(s) * 1000);
 /**
  * Normaliza el body de un webhook de Meta. Lanza `respuesta_invalida` si el sobre no tiene
  * la forma de WhatsApp; los cambios, mensajes o estados individuales desconocidos o mal
- * formados se ignoran (nunca rompen el resto del lote). Tipos de mensaje que no son
+ * formados se ignoran, incluidos los `entry` enteros (nunca rompen el resto del lote). Tipos de mensaje que no son
  * texto/audio se devuelven como `tipoMensaje: "otros"` sin contenido.
  */
 export function parsearWebhook(body: unknown): EventoWhatsApp[] {
@@ -81,8 +84,10 @@ export function parsearWebhook(body: unknown): EventoWhatsApp[] {
     );
   }
   const eventos: EventoWhatsApp[] = [];
-  for (const entry of sobre.data.entry) {
-    for (const crudo of entry.changes) {
+  for (const crudoEntry of sobre.data.entry) {
+    const entry = Entrada.safeParse(crudoEntry);
+    if (!entry.success) continue;
+    for (const crudo of entry.data.changes) {
       const cambio = Cambio.safeParse(crudo);
       if (!cambio.success || cambio.data.field !== "messages") continue;
       const v = cambio.data.value;
