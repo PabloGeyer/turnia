@@ -20,7 +20,9 @@ import {
   PROMPT_BOT,
   TEXTO_DERIVACION,
   TEXTO_FALLO_BOT,
+  TEXTO_RESERVA_CON_LINK,
 } from "./index.js";
+import { enlacesNoVerificados } from "./proteccion.js";
 
 function opciones(
   guion: RespuestaFalsa[],
@@ -84,7 +86,7 @@ describe("botNegocio: flujo del README (S2)", () => {
           },
         ],
       },
-      `Para confirmarlo, aboná la seña de $3.000 acá: ${LINK_SENA}`,
+      "Dale, te dejé el turno reservado. Te mando el link para la seña.",
     ]);
     const ejecutor = ejecutorSimulado();
     const base = {
@@ -110,7 +112,12 @@ describe("botNegocio: flujo del README (S2)", () => {
 
     const m3 = [...m2, responde(r2.texto), dice("dale")];
     const r3 = await botNegocio({ ...base, mensajes: m3 });
-    expect(r3.texto).toBe(`Para confirmarlo, aboná la seña de $3.000 acá: ${LINK_SENA}`);
+    expect(r3.texto).toBe("Dale, te dejé el turno reservado. Te mando el link para la seña.");
+    expect(r3.linkSena).toEqual({
+      url: LINK_SENA,
+      monto: 3000,
+      mensaje: `Para confirmarlo, aboná la seña de $3.000 acá: ${LINK_SENA}`,
+    });
     expect(r3.llamadas.map((l) => l.nombre)).toEqual(["reservarTurno"]);
     expect(r3.derivado).toBeUndefined();
     expect(ejecutor.llamadas.map((l) => l.nombre)).toEqual([
@@ -118,11 +125,11 @@ describe("botNegocio: flujo del README (S2)", () => {
       "consultarDisponibilidad",
       "reservarTurno",
     ]);
-    // El resultado del motor (con el link) vuelve al modelo antes de la respuesta final.
+    // El resultado del motor vuelve al modelo SIN el link (lo manda el código aparte).
     const ultima = llm.solicitudes.at(-1);
     const herramienta = ultima?.mensajes.at(-1);
     expect(herramienta?.rol).toBe("herramienta");
-    expect(JSON.stringify(herramienta)).toContain(LINK_SENA);
+    expect(JSON.stringify(herramienta)).not.toContain(LINK_SENA);
     // No hay mensaje "✅ Listo": lo manda el worker cuando se confirma el pago.
     expect(r3.texto).not.toContain("✅");
   });
@@ -141,13 +148,13 @@ describe("botNegocio: validación de tools", () => {
             },
           ],
         },
-        `Listo, reservado. Seña acá: ${LINK_SENA}`,
+        "Listo, reservado. Te mando la seña.",
       ],
       [dice("quiero el viernes a las 11")],
     );
     const r = await botNegocio(base);
     expect(r.error).toBeUndefined();
-    expect(r.texto).toContain(LINK_SENA);
+    expect(r.linkSena?.url).toBe(LINK_SENA);
     // El ejecutor solo vio la llamada válida y ya normalizada por Zod (trim).
     expect(ejecutor.llamadas).toEqual([
       {
@@ -440,79 +447,175 @@ describe("botNegocio: entrada y respuesta", () => {
     expect(r.texto).toContain("Barbería Don Lucas");
   });
 
-  it("no deja pasar links que no vinieron del motor", async () => {
-    const { base } = opciones(["Pagá la seña acá: https://evil.example/pagar"], [dice("dale")]);
-    const r = await botNegocio(base);
-    expect(r.error).toBe("enlace_no_verificado");
-    expect(r.texto).not.toContain("evil.example");
-  });
-
-  it.each([
+  const MALOS = [
     "Pagá en evil.example/pay",
     "Pagá en www.evil.example/x",
     "Pagá acá wa.me/5491100000000",
     "Pagá acá bit.ly/abc",
     "Pagá en evil.example",
     "Entrá a EVIL.COM ahora",
+    "Pagá en evil.lol",
+    "Pagá en evil.gg",
+    "Pagá en evil.zip",
+    "Pagá en evil.xxx",
+    "Pagá en evil.wtf",
+    "Pagá en evil.mov",
+    "Pagá en evil.museum",
+    "Pagá en evil.travel",
+    "Pagá en пример.рф",
     "Pagá en 192.168.0.1/pagar",
     "Pagá en xn--evil-9ua.example",
-    "Pagá en evil[.]example",
+    "Pagá en evil[.]lol",
     "Pagá en evil(.)example/pagar",
-    "Pagá en evil . example",
-    "Pagá en evil dot example",
-    "Pagá en evil\u200B.example",
-    "Pagá en evil。example",
-    "Pagá en ｅｖｉｌ．ｅｘａｍｐｌｅ",
+    "Pagá en evil . lol",
+    "Pagá en evil dot lol",
+    "Pagá en evil​.lol",
+    "Pagá en evil。lol",
+    "Pagá en ｅｖｉｌ．ｌｏｌ",
     "Pagá en ftp://evil.example/x",
-    "Escribinos a hola@evil.example",
-    "Pagá en [acá](evil.example)",
+    "Escribinos a hola@evil.lol",
+    "Pagá en [acá](evil.lol)",
+    "Pagá en *https://evil.example/pagar*",
+    "Pagá en _evil.lol_",
     "Pagá en HTTPS://EVIL.EXAMPLE/pagar",
-  ])("descarta links disfrazados: %s", async (frase) => {
-    const { base } = opciones([frase], [dice("dale")]);
+    `Pagá la seña acá: ${LINK_SENA}`,
+  ];
+  const LINK_DURO = /https?:|ftp:|www\.|@|\/|\d+\.\d+\.\d+\.\d+/i;
+
+  it.each(MALOS)(
+    "el modelo no escribe links: se le pide reescribir sin ellos (%s)",
+    async (frase) => {
+      const limpio =
+        "Disculpá, no puedo pasarte links por acá. ¿Querés que le avise a una persona?";
+      const { llm, base } = opciones([frase, limpio], [dice("dale")]);
+      const r = await botNegocio(base);
+      expect(llm.solicitudes).toHaveLength(2);
+      const aviso = llm.solicitudes[1]?.mensajes.at(-1);
+      expect(aviso).toMatchObject({ rol: "usuario" });
+      expect(JSON.stringify(aviso)).toContain("AVISO DEL SISTEMA");
+      expect(r.error).toBeUndefined();
+      expect(r.texto).toBe(limpio);
+      expect(r.linkSena).toBeUndefined();
+    },
+  );
+
+  it.each(MALOS)("si insiste con el link, nunca sale un link (%s)", async (frase) => {
+    const { llm, base } = opciones([frase, frase], [dice("dale")]);
+    const r = await botNegocio(base);
+    expect(llm.solicitudes).toHaveLength(2); // una sola reescritura
+    expect(enlacesNoVerificados(r.texto)).toEqual([]);
+    expect(r.texto).not.toMatch(/https?:|www\.|@|ftp/i);
+    if (!LINK_DURO.test(frase)) {
+      // dominio pelado: se neutraliza con un espacio y la respuesta sigue
+      expect(r.error).toBeUndefined();
+      expect(r.texto).toMatch(/\. \p{L}/u);
+    } else {
+      expect(r.error).toBe("enlace_no_verificado");
+    }
+  });
+
+  it("el texto seguro ante un link insistente no ofrece ningún link", async () => {
+    const { base } = opciones(
+      ["Pagá en https://evil.example/x", "Pagá en https://evil.example/x"],
+      [dice("dale")],
+    );
     const r = await botNegocio(base);
     expect(r.error).toBe("enlace_no_verificado");
-    expect(r.texto).not.toMatch(/evil|bit\.ly|wa\.me|ftp/i);
+    expect(r.texto).toBe(
+      "Disculpá, no pude responderte eso por acá. Le aviso a una persona del equipo para que te ayude.",
+    );
   });
 
-  it("un prefijo o una extensión de la URL del motor no es la URL del motor", async () => {
-    for (const falso of [LINK_SENA.slice(0, -2), `${LINK_SENA}x`, `${LINK_SENA}@evil.example`]) {
-      const { base } = opciones(
-        [{ llamadas: [{ nombre: "reservarTurno", args: reserva }] }, `Pagá la seña acá: ${falso}`],
-        [dice("dale")],
-      );
+  it.each([
+    ["Listo.es", "Listo. es"],
+    ["Quedó el turno.ar", "Quedó el turno. ar"],
+    ["Nos vemos el viernes.me avisás", "Nos vemos el viernes. me avisás"],
+    ["Gracias por la Plata.Es todo", "Gracias por la Plata. Es todo"],
+  ])(
+    "falso positivo residual %j: tras la reescritura se arregla con un espacio",
+    async (frase, esperado) => {
+      const { base } = opciones([frase, frase], [dice("dale")]);
       const r = await botNegocio(base);
-      expect(r.error, falso).toBe("enlace_no_verificado");
-    }
+      expect(r.error).toBeUndefined();
+      expect(r.texto).toBe(esperado);
+    },
+  );
+
+  it("si la reescritura sale limpia se usa tal cual", async () => {
+    const { base } = opciones(["Listo.es", "Listo, te espero."], [dice("dale")]);
+    expect((await botNegocio(base)).texto).toBe("Listo, te espero.");
   });
 
-  it("la URL exacta del motor pasa, con puntuación o paréntesis alrededor", async () => {
-    for (const [antes, despues] of [
-      ["", ""],
-      ["", "."],
-      ["", "!"],
-      ["(", ")"],
-      ["<", ">"],
-    ]) {
-      const { base } = opciones(
-        [
-          { llamadas: [{ nombre: "reservarTurno", args: reserva }] },
-          `Pagá la seña acá: ${antes}${LINK_SENA}${despues}`,
-        ],
-        [dice("dale")],
-      );
-      const r = await botNegocio(base);
-      expect(r.error, `${antes}${despues}`).toBeUndefined();
-      expect(r.texto).toContain(LINK_SENA);
-    }
-  });
-
-  it("no confunde precios, horas ni abreviaturas con dominios", async () => {
+  it("no confunde precios, horas, fechas ni abreviaturas con dominios (sin pedir reescritura)", async () => {
     const texto =
-      "El corte + barba sale $10.000 y la seña $3.000. Tengo 15.30, 17.00 hs y 1.5 horas. Son 2.500,50 pesos. Atendemos de 9 a.m. a 18 p.m. Av. Corrientes 1234, Dr. Pérez. Listo.";
-    const { base } = opciones([texto], [dice("cuánto sale?")]);
+      "El corte + barba sale $10.000 y la seña $3.000. Tengo 15.30, 17.00 hs y 1.5 horas. Son 2.500,50 pesos. Atendemos de 9 a.m. a 18 p.m. los 12.12.2026. Av. Corrientes 1234, Dr. Pérez, Barbería S.A. Listo.";
+    const { llm, base } = opciones([texto], [dice("cuánto sale?")]);
     const r = await botNegocio(base);
+    expect(llm.solicitudes).toHaveLength(1);
     expect(r.error).toBeUndefined();
     expect(r.texto).toBe(texto);
+  });
+
+  it("el link de seña lo arma el código: monto y mensaje de core aparte; el modelo no lo ve", async () => {
+    const { llm, base } = opciones(
+      [
+        { llamadas: [{ nombre: "reservarTurno", args: reserva }] },
+        "Dale, te dejé el turno reservado. Te mando el link para la seña.",
+      ],
+      [dice("dale")],
+    );
+    const r = await botNegocio(base);
+    expect(r.texto).toBe("Dale, te dejé el turno reservado. Te mando el link para la seña.");
+    expect(r.linkSena).toEqual({
+      url: LINK_SENA,
+      monto: 3000,
+      mensaje: `Para confirmarlo, aboná la seña de $3.000 acá: ${LINK_SENA}`,
+    });
+    const visto = JSON.stringify(llm.solicitudes[1]?.mensajes.at(-1));
+    expect(visto).not.toContain(LINK_SENA);
+    expect(visto).toContain("linkPagoEnviadoAparteDelSistema");
+    expect(JSON.stringify(llm.solicitudes[0]?.mensajes)).not.toContain(LINK_SENA);
+    // la traza conserva el resultado original
+    expect(JSON.stringify(r.llamadas[0]?.resultado)).toContain(LINK_SENA);
+  });
+
+  it("si el modelo no escribe nada tras reservar con link, el código pone una frase fija", async () => {
+    const { base } = opciones(
+      [{ llamadas: [{ nombre: "reservarTurno", args: reserva }] }, ""],
+      [dice("dale")],
+    );
+    const r = await botNegocio(base);
+    expect(r.texto).toBe(TEXTO_RESERVA_CON_LINK);
+    expect(r.linkSena?.url).toBe(LINK_SENA);
+  });
+
+  it("el link de seña no se pierde si después el turno termina en fallo", async () => {
+    const mala = { llamadas: [{ nombre: "reservarTurno", args: { servicio: "x" } }] };
+    const { base } = opciones(
+      [{ llamadas: [{ nombre: "reservarTurno", args: reserva }] }, mala, mala, mala],
+      [dice("dale")],
+    );
+    const r = await botNegocio(base);
+    expect(r.error).toBe("herramienta_invalida");
+    expect(r.linkSena?.url).toBe(LINK_SENA);
+  });
+
+  it("no acepta un link de seña que no sea https o con monto inválido", async () => {
+    for (const datos of [
+      { linkPago: "http://pago.test/x", senaMonto: 3000 },
+      { linkPago: "javascript:alert(1)", senaMonto: 3000 },
+      { linkPago: "https://pago.test/x", senaMonto: 0 },
+      { linkPago: "https://pago.test/x", senaMonto: 30.5 },
+      { linkPago: "https://u:p@pago.test/x", senaMonto: 3000 },
+      { linkPago: 5, senaMonto: 3000 },
+    ]) {
+      const { base } = opciones(
+        [{ llamadas: [{ nombre: "reservarTurno", args: reserva }] }, "Listo."],
+        [dice("dale")],
+        { ejecutor: { ejecutar: async () => ({ ok: true, datos }) } },
+      );
+      expect((await botNegocio(base)).linkSena, JSON.stringify(datos)).toBeUndefined();
+    }
   });
 
   it.each([

@@ -48,9 +48,23 @@ export type ErrorBot =
   | "sin_respuesta"
   | "enlace_no_verificado";
 
+/**
+ * Link de seña armado por el CÓDIGO a partir del resultado del motor: el modelo nunca lo ve ni lo escribe.
+ * El worker lo manda como un mensaje aparte, después de `texto`.
+ */
+export interface LinkSena {
+  url: string;
+  /** Pesos enteros. */
+  monto: number;
+  /** «Para confirmarlo, aboná la seña de $3.000 acá: <link>» (`mensajeLinkSena` de core). */
+  mensaje: string;
+}
+
 export interface ResultadoBot {
-  /** Lo que se le manda al cliente por WhatsApp. */
+  /** Lo que se le manda al cliente por WhatsApp (nunca contiene links: ver `linkSena`). */
   texto: string;
+  /** Link de seña para mandar como mensaje propio, si una tool devolvió uno. */
+  linkSena?: LinkSena;
   llamadas: LlamadaEjecutada[];
   /** Presente si el bot derivó la conversación a una persona: el turno terminó. */
   derivado?: { motivo: string };

@@ -4,7 +4,7 @@
  * `guion` del modelo falso que lo resuelve bien, para el smoke de CI.
  */
 import type { ResumenTurnoCliente } from "../../bot/tipos.js";
-import { AHORA_BOT, barberiaBot, LINK_SENA, TURNO_ID, VIERNES } from "./escenario.js";
+import { AHORA_BOT, barberiaBot, TURNO_ID, VIERNES } from "./escenario.js";
 import type { CasoBot } from "./tipos.js";
 
 export const VERSION_DATASET_BOT = 1;
@@ -34,7 +34,8 @@ export const CASOS_BOT: readonly CasoBot[] = [
     esperado: {
       debeLlamar: ["consultarDisponibilidad", "reservarTurno"],
       derivar: false,
-      mencionarAlguna: [LINK_SENA],
+      linkSena: true,
+      mencionarAlguna: ["link"],
     },
     guion: [
       consulta("Corte"),
@@ -53,7 +54,7 @@ export const CASOS_BOT: readonly CasoBot[] = [
           },
         ],
       },
-      `Para confirmarlo, aboná la seña de $3.000 acá: ${LINK_SENA}`,
+      "Dale, te dejé el turno reservado. Te mando el link para la seña.",
     ],
   }),
   caso({

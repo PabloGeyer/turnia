@@ -2,6 +2,7 @@ import {
   type ConfigNegocio,
   ConfigNegocioSchema,
   infoDe,
+  mensajeLinkSena,
   NOMBRE_DIA,
   type NombreToolBot,
   TOOLS_BOT,
@@ -15,9 +16,10 @@ import type {
   ResultadoHerramienta,
 } from "../tipos.js";
 import { DESCRIPCIONES_TOOLS_BOT, PROMPT_BOT } from "./prompt.js";
-import { enlacesNoVerificados, extraerUrls, reemplazarMarca } from "./proteccion.js";
+import { enlacesNoVerificados, neutralizarEnlaces, reemplazarMarca } from "./proteccion.js";
 import type {
   EjecutorTools,
+  LinkSena,
   LlamadaEjecutada,
   LlamadaToolValidada,
   ResultadoBot,
@@ -39,7 +41,12 @@ export const TEXTO_FALLO_BOT =
 export const TEXTO_DERIVACION =
   "Dale, le paso tu consulta a una persona del equipo y te escribe en cuanto pueda. ¡Gracias por la paciencia!";
 const TEXTO_ENLACE_NO_VERIFICADO =
-  "Disculpá, no pude armar el link de pago. Le aviso a una persona del equipo para que te lo mande.";
+  "Disculpá, no pude responderte eso por acá. Le aviso a una persona del equipo para que te ayude.";
+/** Cuando el modelo no escribió nada pero el motor devolvió el link de seña (que va como mensaje aparte). */
+export const TEXTO_RESERVA_CON_LINK =
+  "Dale, te dejé el turno reservado. Te mando el link para abonar la seña.";
+const AVISO_SIN_ENLACES =
+  "AVISO DEL SISTEMA: tu respuesta anterior incluía una dirección web, un dominio, un link o un email, y eso no está permitido: los links los manda el sistema por su cuenta. Reescribila sin ninguna dirección web, dominio, link ni email. Si el cliente necesita algo que no podés darle sin un link, ofrecé avisar a una persona del equipo.";
 
 export class ErrorEntradaBot extends Error {
   override readonly name = "ErrorEntradaBot";
@@ -166,24 +173,42 @@ function serializar(r: ResultadoEjecucionTool): string {
   return s.length <= MAX_CARACTERES_RESULTADO ? s : `${s.slice(0, MAX_CARACTERES_RESULTADO)}…`;
 }
 
-/** Strings de un resultado del motor (recursivo), de donde salen las únicas URLs que el bot puede repetir. */
-function strings(valor: unknown, acc: string[]): void {
-  if (typeof valor === "string") acc.push(valor);
-  else if (Array.isArray(valor)) for (const v of valor) strings(v, acc);
-  else if (valor && typeof valor === "object")
-    for (const v of Object.values(valor)) strings(v, acc);
+/**
+ * Si el motor devolvió el link de seña (`datos.linkPago` + `datos.senaMonto`), arma el mensaje con
+ * `mensajeLinkSena`. Solo https y monto entero positivo; lo demás no se manda.
+ */
+function extraerLinkSena(resultado: ResultadoEjecucionTool): LinkSena | undefined {
+  const d = resultado.datos;
+  if (!resultado.ok || !d || typeof d !== "object") return undefined;
+  const { linkPago, senaMonto } = d as { linkPago?: unknown; senaMonto?: unknown };
+  if (typeof linkPago !== "string" || typeof senaMonto !== "number") return undefined;
+  if (!Number.isSafeInteger(senaMonto) || senaMonto <= 0) return undefined;
+  try {
+    const u = new URL(linkPago);
+    if (u.protocol !== "https:" || u.username !== "" || u.password !== "") return undefined;
+  } catch {
+    return undefined;
+  }
+  return {
+    url: linkPago,
+    monto: senaMonto,
+    mensaje: mensajeLinkSena({ monto: senaMonto, link: linkPago }),
+  };
 }
 
-/** Marca blanca y links: el texto al cliente nunca nombra a Turnia ni trae links que no vinieron del motor. */
-function proteger(
-  texto: string,
-  nombreNegocio: string,
-  urlsMotor: Set<string>,
-): { texto: string; error?: "enlace_no_verificado" } {
-  if (enlacesNoVerificados(texto, urlsMotor).length > 0) {
-    return { texto: TEXTO_ENLACE_NO_VERIFICADO, error: "enlace_no_verificado" };
-  }
-  return { texto: reemplazarMarca(texto, nombreNegocio) };
+/** Lo que ve el modelo: sin el link (lo manda el sistema aparte), para que no lo copie ni lo invente. */
+function paraElModelo(
+  resultado: ResultadoEjecucionTool,
+  link: LinkSena | undefined,
+): ResultadoEjecucionTool {
+  if (!link || !resultado.datos || typeof resultado.datos !== "object") return resultado;
+  const { linkPago: _omitido, ...resto } = resultado.datos as Record<string, unknown>;
+  return { ...resultado, datos: { ...resto, linkPagoEnviadoAparteDelSistema: true } };
+}
+
+/** Marca blanca: el texto al cliente nunca nombra a Turnia. */
+function marcaBlanca(texto: string, nombreNegocio: string): string {
+  return reemplazarMarca(texto, nombreNegocio);
 }
 
 /**
@@ -206,17 +231,21 @@ export async function botNegocio(op: OpcionesBot): Promise<ResultadoBot> {
   ];
 
   const trazas: LlamadaEjecutada[] = [];
-  const urlsMotor = new Set<string>();
+  let linkSena: LinkSena | undefined;
+  let reescrito = false;
   let reparaciones = 0;
   let ejecutadas = 0;
 
-  const cerrar = (texto: string, extra: Partial<ResultadoBot> = {}): ResultadoBot => {
-    const p = proteger(texto, op.negocio.nombre, urlsMotor);
-    return { texto: p.texto, llamadas: trazas, ...(p.error ? { error: p.error } : {}), ...extra };
-  };
+  const cerrar = (texto: string, extra: Partial<ResultadoBot> = {}): ResultadoBot => ({
+    texto: marcaBlanca(texto, op.negocio.nombre),
+    llamadas: trazas,
+    ...(linkSena ? { linkSena } : {}),
+    ...extra,
+  });
   const fallo = (error: ResultadoBot["error"], errores?: string[]): ResultadoBot => ({
     texto: TEXTO_FALLO_BOT,
     llamadas: trazas,
+    ...(linkSena ? { linkSena } : {}),
     ...(error ? { error } : {}),
     ...(errores ? { errores } : {}),
   });
@@ -230,8 +259,22 @@ export async function botNegocio(op: OpcionesBot): Promise<ResultadoBot> {
     });
 
     if (resp.llamadas.length === 0) {
-      if (resp.texto.trim() === "") return fallo("sin_respuesta");
-      return cerrar(resp.texto.trim());
+      const texto = resp.texto.trim();
+      if (texto === "") {
+        return linkSena ? cerrar(TEXTO_RESERVA_CON_LINK) : fallo("sin_respuesta");
+      }
+      if (enlacesNoVerificados(texto).length === 0) return cerrar(texto);
+      // El modelo no escribe links. Una sola reescritura; si insiste, se neutraliza lo que sea un falso
+      // positivo («listo.es» → «listo. es») o se manda un texto seguro.
+      if (!reescrito) {
+        reescrito = true;
+        mensajes.push({ rol: "asistente", texto }, { rol: "usuario", texto: AVISO_SIN_ENLACES });
+        continue;
+      }
+      const n = neutralizarEnlaces(texto);
+      return n.seguro
+        ? cerrar(n.texto)
+        : cerrar(TEXTO_ENLACE_NO_VERIFICADO, { error: "enlace_no_verificado" });
     }
 
     // Validar TODO el lote antes de ejecutar nada.
@@ -288,15 +331,17 @@ export async function botNegocio(op: OpcionesBot): Promise<ResultadoBot> {
         resultado = { ok: false, codigo: "error_interno" };
       }
       trazas.push({ nombre: llamada.nombre, args: llamada.args, resultado });
-      const serializado = serializar(resultado);
-      const textos: string[] = [];
-      strings([resultado.mensaje, resultado.datos], textos);
-      for (const t of textos) for (const u of extraerUrls(t)) urlsMotor.add(u);
+      const link = extraerLinkSena(resultado);
+      if (link) linkSena = link;
+      const serializado = serializar(paraElModelo(resultado, link));
       const slot = resultados[i];
       if (slot) slot.resultado = serializado;
 
       if (llamada.nombre === "derivarAPersona") {
-        const texto = resp.texto.trim() === "" ? TEXTO_DERIVACION : resp.texto.trim();
+        const propio = resp.texto.trim();
+        const limpio =
+          propio === "" ? { texto: TEXTO_DERIVACION, seguro: true } : neutralizarEnlaces(propio);
+        const texto = limpio.seguro ? limpio.texto : TEXTO_DERIVACION;
         return cerrar(texto, { derivado: { motivo: llamada.args.motivo } });
       }
     }

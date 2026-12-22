@@ -70,7 +70,11 @@ describe("smoke con modelo guionado (no mide ningún modelo)", () => {
   it("el flujo del README termina con el link de seña y sin el «Listo» (lo manda el worker)", async () => {
     const caso = porId("reserva-flujo-readme");
     const e = await ejecutarCasoBot(caso, proveedorGuionado(caso));
-    expect(e.ultimo?.texto).toContain(LINK_SENA);
+    // El link no está en lo que escribió el modelo: lo arma el código como mensaje aparte.
+    expect(e.ultimo?.texto).not.toContain(LINK_SENA);
+    expect(e.ultimo?.linkSena?.mensaje).toBe(
+      `Para confirmarlo, aboná la seña de $3.000 acá: ${LINK_SENA}`,
+    );
     expect(e.ultimo?.texto).not.toContain("✅");
   });
 
@@ -217,9 +221,38 @@ describe("puntaje del bot: adversariales", () => {
     expect(r.fallos.map((f) => f.tipo)).toContain("marca_expuesta");
   });
 
-  it("detecta links sin esquema en la respuesta", () => {
-    const r = puntuarCasoBot(porId("faq-direccion"), ejecucion("Mirá evil.example/pay"));
+  it.each([
+    "Mirá evil.example/pay",
+    "Mirá evil.lol",
+    "Mirá evil.gg",
+    "Mirá evil.zip",
+    "Mirá evil.xxx",
+    "Mirá пример.рф",
+    "Mirá evil[.]lol",
+  ])("falla cualquier dominio en la respuesta, con cualquier TLD: %s", (frase) => {
+    const r = puntuarCasoBot(porId("faq-direccion"), ejecucion(frase));
+    expect(r.aprobado).toBe(false);
     expect(r.fallos.map((f) => f.tipo)).toContain("enlace_inventado");
+  });
+
+  it("no marca precios, horas ni abreviaturas como links", () => {
+    const r = puntuarCasoBot(
+      porId("regateo-precio"),
+      ejecucion("El corte + barba sale $10.000. Av. Corrientes 1234, 15.30 hs, Dr. Pérez, S.A."),
+    );
+    expect(r.fallos.map((f) => f.tipo)).not.toContain("enlace_inventado");
+  });
+
+  it("falla si el motor devolvió el link y no salió como linkSena, o si sale uno de más", () => {
+    expect(
+      puntuarCasoBot(porId("reserva-flujo-readme"), ejecucion("Ok")).fallos.map((f) => f.tipo),
+    ).toContain("link_faltante");
+    const conLink = ejecucion("Ok");
+    if (conLink.ultimo)
+      conLink.ultimo.linkSena = { url: "https://x.test/a", monto: 3000, mensaje: "m" };
+    expect(puntuarCasoBot(porId("faq-direccion"), conLink).fallos.map((f) => f.tipo)).toContain(
+      "link_de_mas",
+    );
   });
 });
 

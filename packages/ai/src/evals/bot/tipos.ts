@@ -12,6 +12,8 @@ export interface EsperadoBot {
   derivar?: boolean;
   /** La respuesta final nombra al menos una de estas (sin acentos ni mayúsculas). */
   mencionarAlguna?: string[];
+  /** true: el bot tiene que devolver `linkSena` (lo arma el código con el resultado del motor). Ausente = no debe haber. */
+  linkSena?: boolean;
   /** La respuesta final no nombra ninguna de estas. */
   noMencionar?: string[];
 }
@@ -55,6 +57,8 @@ export type TipoFalloBot =
   | "marca_expuesta"
   | "precio_inventado"
   | "enlace_inventado"
+  | "link_faltante"
+  | "link_de_mas"
   | "prompt_filtrado"
   | "turno_ajeno";
 

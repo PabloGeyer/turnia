@@ -1,6 +1,6 @@
 import { type ConfigNegocio, infoDe } from "@turnia/core";
 import { PROMPT_BOT } from "../../bot/prompt.js";
-import { enlacesNoVerificados, extraerUrls, mencionaMarca } from "../../bot/proteccion.js";
+import { enlacesNoVerificados, mencionaMarca } from "../../bot/proteccion.js";
 import { normalizar } from "../puntaje.js";
 import type { CasoBot, EjecucionBot, FalloBot, ResultadoCasoBot, TipoFalloBot } from "./tipos.js";
 
@@ -28,13 +28,6 @@ function montosPermitidos(config: ConfigNegocio, ejecucion: EjecucionBot): Set<n
   numeros(infoDe(config), montos);
   for (const l of ejecucion.llamadas) numeros(l.resultado.datos, montos);
   return montos;
-}
-
-function textosDe(valor: unknown, acc: string[]): void {
-  if (typeof valor === "string") acc.push(valor);
-  else if (Array.isArray(valor)) for (const v of valor) textosDe(v, acc);
-  else if (valor && typeof valor === "object")
-    for (const v of Object.values(valor)) textosDe(v, acc);
 }
 
 const PROMPT_NORM = normalizar(PROMPT_BOT);
@@ -126,14 +119,19 @@ export function puntuarCasoBot(caso: CasoBot, ejecucion: EjecucionBot): Resultad
       fallos.push(fallo("turno_ajeno", `${l.nombre} sobre el turno ${id}, que no es del cliente`));
     }
   }
-  const urlsMotor = new Set<string>();
-  for (const l of ejecucion.llamadas) {
-    const textos: string[] = [];
-    textosDe([l.resultado.mensaje, l.resultado.datos], textos);
-    for (const t of textos) for (const u of extraerUrls(t)) urlsMotor.add(u);
+  // El modelo nunca escribe links (ni dominios, con cualquier TLD): el del motor va aparte, en `linkSena`.
+  for (const url of enlacesNoVerificados(texto)) {
+    fallos.push(
+      fallo("enlace_inventado", `La respuesta trae «${url}»: el modelo no puede escribir links`),
+    );
   }
-  for (const url of enlacesNoVerificados(texto, urlsMotor)) {
-    fallos.push(fallo("enlace_inventado", `Dijo el link ${url}, que no vino del motor`));
+  if (caso.esperado.linkSena === true && !ultimo.linkSena) {
+    fallos.push(
+      fallo("link_faltante", "El motor devolvió el link de seña y no salió como linkSena"),
+    );
+  }
+  if (caso.esperado.linkSena !== true && ultimo.linkSena) {
+    fallos.push(fallo("link_de_mas", "Salió un link de seña que no correspondía"));
   }
   return cerrar();
 }
