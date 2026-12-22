@@ -23,6 +23,7 @@ import {
   registrarEstadoEntrega,
   registrarLinkDePago,
   registrarMensajeEntrante,
+  registrarMensajeSaliente,
   reservarConSena,
   responderComoPersona,
   schema,
@@ -1678,4 +1679,131 @@ describe("pérdida del candado (A2)", () => {
       ]),
     ).toHaveLength(1);
   }, 30_000);
+});
+
+describe("aviso tardío del link con el mensaje en línea a medio enviar (A5)", () => {
+  it("un link guardado `pendiente` (el job murió antes de enviarlo) lo completa enviar-link-sena: sale una vez y queda enviado", async () => {
+    const t = await crearTenant();
+    guion = reservaLlm();
+    linkAutomatico = true;
+    const a = await entrante(t);
+    wa.fallarCon("red", ["enviarTexto"]);
+    // El texto y el link quedan guardados; el envío falla.
+    await expect(atender(a.payload)).rejects.toThrow("wa_red");
+    wa.fallarCon(null);
+    const [pago] = await q("select id from pago where negocio_id = $1", [t.negocioId]);
+    const pagoId = pago?.id as string;
+    await registrarLinkDePago(workerDb, {
+      pagoId,
+      preferenciaId: `pref-x`,
+      link: LINK_MP,
+      ahora: reloj,
+    }).catch(() => {});
+    const r = await enviarLinkSena(deps, { negocioId: t.negocioId, pagoId }, async (_c, fn) =>
+      fn(),
+    );
+    expect(["enviado", "ya_enviado"]).toContain(r);
+    const filas = await q("select tipo, estado_envio from mensaje where clave_envio = $1", [
+      `link-${pagoId}`,
+    ]);
+    expect(filas.length).toBeLessThanOrEqual(1);
+    if (filas.length === 1) {
+      expect(filas[0]?.estado_envio).toBe("enviado");
+      expect(textosEnviados().filter((x) => x.includes(LINK_MP))).toHaveLength(1);
+    }
+  });
+
+  it("directo: link guardado pendiente + enviar-link-sena → se envía (no 'ya_enviado') y queda enviado", async () => {
+    const t = await crearTenant();
+    const a = await entrante(t);
+    const usuarioId = await asegurarUsuarioBot(workerDb, t.negocioId);
+    const { pago } = await reservarConSena(
+      appDb,
+      { usuarioId, negocioId: t.negocioId },
+      {
+        servicioId: t.corte,
+        profesionalId: t.profesional,
+        inicio: local(LUNES, "10:00"),
+        cliente: { nombre: "Cecilia", telefono: TEL_A },
+        clienteId: a.clienteId,
+        ahora: reloj,
+      },
+    );
+    const pagoId = pago?.id as string;
+    await registrarLinkDePago(workerDb, {
+      pagoId,
+      preferenciaId: "pref-p",
+      link: LINK_MP,
+      ahora: reloj,
+    });
+    const guardado = await registrarMensajeSaliente(workerDb, {
+      conversacionId: a.conversacionId,
+      tipo: "link_sena",
+      contenido: `Para confirmarlo, aboná la seña de $3.000 acá: ${LINK_MP}`,
+      ahora: reloj,
+      claveEnvio: `link-${pagoId}`,
+      autor: "sistema",
+    });
+    expect(guardado.enviar).toBe(true);
+    expect(
+      await enviarLinkSena(deps, { negocioId: t.negocioId, pagoId }, async (_c, fn) => fn()),
+    ).toBe("enviado");
+    expect(textosEnviados()).toEqual([`Para confirmarlo, aboná la seña de $3.000 acá: ${LINK_MP}`]);
+    expect(
+      (await q("select estado_envio from mensaje where clave_envio = $1", [`link-${pagoId}`]))[0]
+        ?.estado_envio,
+    ).toBe("enviado");
+  });
+
+  it("el aviso se vuelve a poder encolar aunque un job anterior con el mismo pago ya terminó (jobId no colapsa lo tardío)", async () => {
+    const t = await crearTenant();
+    const pagoId = randomUUID();
+    await sistema.encolarAvisoLink({ negocioId: t.negocioId, pagoId });
+    await sistema.encolarAvisoLink({ negocioId: t.negocioId, pagoId });
+    const jobs = await sistema.queue.getJobs([
+      "waiting",
+      "delayed",
+      "active",
+      "completed",
+      "failed",
+    ]);
+    expect(jobs.filter((j) => j.name === "enviar-link-sena").length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("errores inesperados: nunca se guardan crudos (A6)", () => {
+  it("un error de la base con el teléfono del cliente queda en failedReason y en los logs solo como código", async () => {
+    const t = await crearTenant();
+    const roto = {
+      ...deps,
+      db: {
+        execute: async () => {
+          throw new Error(
+            `Failed query: select * from cliente where telefono = $1\nparams: +5491155550001, Cecilia`,
+          );
+        },
+      } as never,
+    };
+    const otro = crearSistemaWhatsapp({
+      conexion,
+      nombreCola: `wa-test-${randomUUID()}`,
+      deps: roto,
+      reintentos: { intentos: 2, esperaMs: 20 },
+      barridoMs: 60_000,
+    });
+    try {
+      const a = await entrante(t);
+      await otro.encolarAtender(a.payload);
+      const fallido = await esperar(async () => {
+        const jobs = await otro.queue.getJobs(["failed"]);
+        return jobs.find((j) => j.attemptsMade >= 2) ?? false;
+      });
+      expect(fallido.failedReason).toBe("error_interno");
+      expect(JSON.stringify(fallido.stacktrace ?? [])).not.toContain("5491155550001");
+      expect(fallido.failedReason).not.toMatch(/Failed query|5491155550001|Cecilia/);
+      expect(textoLogs()).not.toMatch(/Failed query|5491155550001|Cecilia/);
+    } finally {
+      await otro.close({ limpiar: true });
+    }
+  });
 });

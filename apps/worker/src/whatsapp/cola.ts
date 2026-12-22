@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { COLA_WHATSAPP, opcionesJobMensajePersona } from "@turnia/core";
 import { listarConversacionesPendientes, listarPersonasPendientes } from "@turnia/db";
 import { DelayedError, type Job, Queue, UnrecoverableError, Worker } from "bullmq";
@@ -62,6 +63,15 @@ export interface SistemaWhatsapp {
   close(opciones?: { limpiar?: boolean }): Promise<void>;
 }
 
+const CODIGO_SEGURO = /^[a-z0-9_]{1,60}$/;
+
+/** El mensaje del error si ya es un código corto propio; si no, `error_interno`. Nunca texto del proveedor ni de la base. */
+export function codigoSeguro(error: unknown): string {
+  return error instanceof Error && CODIGO_SEGURO.test(error.message)
+    ? error.message
+    : "error_interno";
+}
+
 export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsapp {
   const nombre = o.nombreCola ?? QUEUE_WHATSAPP;
   const { deps } = o;
@@ -86,7 +96,8 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
     retardoMs = 0,
   ): Promise<void> {
     await queue.add(JOB_ENVIAR_LINK_SENA, payload, {
-      jobId: `enviar-link-${payload.pagoId}`,
+      // Sin colapsar con un job anterior ya terminado (un aviso tardío debe poder correr); la idempotencia es la `claveEnvio`.
+      jobId: `enviar-link-${payload.pagoId}-${randomUUID().slice(0, 8)}`,
       attempts: 8,
       backoff: { type: "exponential", delay: reintentos.esperaMs },
       ...(retardoMs > 0 ? { delay: retardoMs } : {}),
@@ -99,7 +110,7 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
     turnoId: string;
   }): Promise<void> {
     await queue.add(JOB_ENVIAR_CONFIRMACION, payload, {
-      jobId: `confirmacion-${payload.turnoId}`,
+      jobId: `confirmacion-${payload.turnoId}-${randomUUID().slice(0, 8)}`,
       attempts: 6,
       backoff: { type: "exponential", delay: reintentos.esperaMs },
       ...retencion,
@@ -162,7 +173,14 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
         throw new Error(error.message);
       }
       if (error instanceof FalloTransitorio) throw new Error(error.codigo);
-      throw error;
+      if (error instanceof DelayedError) throw error;
+      // Nada crudo a Redis ni a los logs: un error inesperado (p. ej. de la base, con sus parámetros: teléfonos, textos)
+      // se reduce a un código corto. Los códigos propios (`[a-z0-9_]`) pasan tal cual.
+      const codigo = codigoSeguro(error);
+      deps.log("wa.job_error", { job: job.name, codigo });
+      throw error instanceof UnrecoverableError
+        ? new UnrecoverableError(codigo)
+        : new Error(codigo);
     }
   }
 
