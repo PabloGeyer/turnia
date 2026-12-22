@@ -1,14 +1,31 @@
-import { CORE_PACKAGE } from "@turnia/core";
-import { createDb, registrarWebhookEvento } from "@turnia/db";
-import { crearProveedorPagosDesdeEnv } from "@turnia/pagos";
+import { crearProveedoresDesdeEnv } from "@turnia/ai";
+import { COLA_PAGOS, CORE_PACKAGE, encolarCrearLinkSena } from "@turnia/core";
 import {
+  createDb,
+  marcarMensajesAtendidos,
+  negocioPorPhoneNumberId,
+  registrarEstadoEntrega,
+  registrarMensajeEntrante,
+  registrarWebhookEvento,
+} from "@turnia/db";
+import { crearProveedorPagosDesdeEnv } from "@turnia/pagos";
+import { crearProveedorWhatsAppDesdeEnv } from "@turnia/whatsapp";
+import { Queue } from "bullmq";
+import {
+  getBotDatabaseUrl,
   getHealthHost,
   getHealthPort,
+  getLimitesBot,
   getNotificationUrl,
   getPagosTokensKey,
+  getPlantillasWa,
   getRedisUrl,
+  getWaAppSecret,
+  getWaAudioMaxBytes,
+  getWaVerifyToken,
   getWebhookMaxBytes,
   getWebhookSecret,
+  getWhatsappTokensKey,
   getWorkerDatabaseUrl,
 } from "./config.js";
 import {
@@ -22,6 +39,9 @@ import { crearSistemaPagos } from "./pagos/cola.js";
 import { logPagos } from "./pagos/log.js";
 import { crearManejadorWebhook } from "./pagos/webhook.js";
 import { crearShutdown } from "./shutdown.js";
+import { crearSistemaWhatsapp } from "./whatsapp/cola.js";
+import { logBot } from "./whatsapp/log.js";
+import { crearManejadoresWhatsapp } from "./whatsapp/webhook.js";
 
 const url = getRedisUrl();
 const conexion = crearConexionRedis(url);
@@ -32,6 +52,79 @@ conexionHealth.on("error", () => {});
 const worker = crearWorkerEjemplo(conexion);
 worker.on("error", (err) => console.error(`worker error: ${err.message}`));
 worker.on("failed", (job, err) => console.error(`job ${job?.id} failed: ${err.message}`));
+
+// WhatsApp (Fase 5 · T5): webhook de Meta + bot. Needs WHATSAPP_TOKENS_KEY (required in production; in
+// development its absence leaves the module off, loudly). The pagos module (below) gets its notices through `avisos`.
+const claveWhatsapp = getWhatsappTokensKey();
+const whatsapp = (() => {
+  if (!claveWhatsapp) {
+    console.warn(
+      "WHATSAPP_TOKENS_KEY no está configurada: el webhook y el bot de WhatsApp están DESACTIVADOS.",
+    );
+    return null;
+  }
+  const appSecret = getWaAppSecret();
+  const verifyToken = getWaVerifyToken();
+  if (!appSecret)
+    console.warn("WA_APP_SECRET no está configurada: POST /webhooks/whatsapp responde 503.");
+  if (!verifyToken)
+    console.warn("WA_VERIFY_TOKEN no está configurada: GET /webhooks/whatsapp responde 403.");
+  if (!process.env.WORKER_DATABASE_URL || !process.env.BOT_DATABASE_URL) {
+    console.warn(
+      "WORKER_DATABASE_URL o BOT_DATABASE_URL no están configuradas: se usa DATABASE_URL, que no limita los permisos de los roles turnia_worker / turnia_app (solo desarrollo).",
+    );
+  }
+  const wa = crearProveedorWhatsAppDesdeEnv();
+  const ia = crearProveedoresDesdeEnv();
+  for (const a of [...wa.advertencias, ...ia.advertencias]) console.warn(a);
+  if (process.env.NODE_ENV === "production" && wa.modo !== "real") {
+    // Un WhatsApp simulado en producción diría "enviado" sin mandar nada: nunca se arranca así.
+    throw new Error(
+      "WA_APP_ID y WA_APP_SECRET deben estar configuradas en producción (WhatsApp real)",
+    );
+  }
+  const { db, pool } = createDb(getWorkerDatabaseUrl());
+  const { db: dbApp, pool: poolApp } = createDb(getBotDatabaseUrl());
+  const colaPagos = new Queue(COLA_PAGOS, { connection: conexion });
+  const sistema = crearSistemaWhatsapp({
+    conexion,
+    deps: {
+      db,
+      dbApp,
+      redis: conexion,
+      wa: wa.proveedor,
+      llm: ia.llm,
+      stt: ia.stt,
+      clave: claveWhatsapp,
+      ahora: () => new Date(),
+      log: logBot,
+      plantillas: getPlantillasWa(),
+      audioMaxBytes: getWaAudioMaxBytes(),
+      limites: getLimitesBot(),
+      esperaLinkMs: 6000,
+      encolarLinkSena: (payload) => encolarCrearLinkSena(colaPagos, payload),
+      encolarAvisoLink: (payload, retardoMs) => sistema.encolarAvisoLink(payload, retardoMs),
+    },
+  });
+  sistema.worker.on("failed", (job, err) =>
+    logBot("wa.job_fallido", { job: job?.name, motivo: err.message.slice(0, 100) }),
+  );
+  const manejadores = crearManejadoresWhatsapp({
+    appSecret,
+    verifyToken,
+    ahora: () => new Date(),
+    negocioDe: (phoneNumberId) => negocioPorPhoneNumberId(db, phoneNumberId),
+    registrarEntrante: (input) => registrarMensajeEntrante(db, input),
+    marcarAtendidos: (input) => marcarMensajesAtendidos(db, input),
+    registrarEstado: (input) => registrarEstadoEntrega(db, input),
+    encolar: (payload) => sistema.encolarAtender(payload),
+    log: logBot,
+  });
+  return { sistema, pool, poolApp, colaPagos, manejadores, modo: `${wa.modo}/${ia.modo}` };
+})();
+whatsapp?.sistema
+  .programar()
+  .catch((err: Error) => console.error(`whatsapp schedule error: ${err.message}`));
 
 // Pagos (Fase 4 · T5): webhook de Mercado Pago + jobs. Needs PAGOS_TOKENS_KEY (required in
 // production; in development its absence leaves the payments module off, loudly).
@@ -63,6 +156,7 @@ const pagos = (() => {
     notificationUrl: getNotificationUrl(),
     ahora: () => new Date(),
     log: logPagos,
+    ...(whatsapp ? { avisos: whatsapp.sistema.avisosDePagos } : {}),
   });
   sistema.worker.on("failed", (job, err) =>
     logPagos("pago.job_fallido", { job: job?.name, motivo: err.message.slice(0, 100) }),
@@ -93,18 +187,23 @@ const health = createHealthServer({
     await conexionHealth.ping();
   },
   ...(pagos ? { webhook: pagos.webhook } : {}),
+  ...(whatsapp ? { whatsapp: whatsapp.manejadores } : {}),
 });
 const host = getHealthHost();
 const port = getHealthPort();
 health.listen(port, host, () => {
   console.log(
-    `turnia worker started (core: ${CORE_PACKAGE}, queue: ${QUEUE_EJEMPLO}, health: ${host}:${port}, pagos: ${pagos ? `on (${pagos.modo})` : "off"})`,
+    `turnia worker started (core: ${CORE_PACKAGE}, queue: ${QUEUE_EJEMPLO}, health: ${host}:${port}, pagos: ${pagos ? `on (${pagos.modo})` : "off"}, whatsapp: ${whatsapp ? `on (${whatsapp.modo})` : "off"})`,
   );
 });
 
 const shutdown = crearShutdown({
   close: async () => {
     await worker.close();
+    await whatsapp?.sistema.close();
+    await whatsapp?.colaPagos.close();
+    await whatsapp?.pool.end();
+    await whatsapp?.poolApp.end();
     await pagos?.sistema.close();
     await pagos?.pool.end();
     await new Promise<void>((resolve) => health.close(() => resolve()));
@@ -113,6 +212,9 @@ const shutdown = crearShutdown({
   },
   forceClose: () => {
     void worker.close(true).catch(() => {});
+    void whatsapp?.sistema.worker.close(true).catch(() => {});
+    void whatsapp?.pool.end().catch(() => {});
+    void whatsapp?.poolApp.end().catch(() => {});
     void pagos?.sistema.worker.close(true).catch(() => {});
     void pagos?.pool.end().catch(() => {});
     health.closeAllConnections();

@@ -70,6 +70,7 @@ export function crearSistemaPagos(o: OpcionesSistemaPagos): SistemaPagos {
     ahora: o.ahora,
     log: o.log,
     notificationUrl: o.notificationUrl,
+    ...(o.avisos ? { avisos: o.avisos } : {}),
   };
   const queue = new Queue(nombre, { connection: o.conexion });
 

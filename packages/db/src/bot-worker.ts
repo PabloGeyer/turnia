@@ -282,3 +282,64 @@ export async function conversacionDeTurno(
   const f = r.rows[0];
   return f ? { conversacionId: f.conversacion_id, clienteId: f.cliente_id } : null;
 }
+
+export interface PersonaPendiente {
+  mensajeId: string;
+  negocioId: string;
+  conversacionId: string;
+  /** `null`: el cliente fue borrado y el texto se borró con él (no se envía). */
+  contenido: string | null;
+  estadoEnvio: EstadoEnvio;
+  creadoAt: Date;
+}
+
+/**
+ * Un mensaje que una persona del negocio escribió desde el panel (autor `persona`) tal como lo ve el worker para
+ * enviarlo por WhatsApp; `null` si no existe o no es de ese negocio.
+ */
+export async function leerMensajePersona(
+  db: Db,
+  input: { negocioId: string; mensajeId: string },
+): Promise<PersonaPendiente | null> {
+  assertUuid(input.negocioId, "negocioId");
+  assertUuid(input.mensajeId, "mensajeId");
+  const [f] = await db
+    .select({
+      mensajeId: schema.mensaje.id,
+      negocioId: schema.mensaje.negocioId,
+      conversacionId: schema.mensaje.conversacionId,
+      contenido: schema.mensaje.contenido,
+      estadoEnvio: schema.mensaje.estadoEnvio,
+      creadoAt: schema.mensaje.creadoAt,
+    })
+    .from(schema.mensaje)
+    .where(
+      and(
+        eq(schema.mensaje.id, input.mensajeId),
+        eq(schema.mensaje.negocioId, input.negocioId),
+        eq(schema.mensaje.direccion, "saliente"),
+        eq(schema.mensaje.autor, "persona"),
+      ),
+    );
+  return f ? ({ ...f } as PersonaPendiente) : null;
+}
+
+/**
+ * Red de seguridad del job `enviar-mensaje-persona`: mensajes de personas todavía `pendiente` creados entre
+ * `ahora - maxAntiguedadMs` y `ahora - minAntiguedadMs` (el panel guarda y después encola: si Redis estaba caído no hay job).
+ */
+export async function listarPersonasPendientes(
+  db: Db,
+  input: { ahora: Date; minAntiguedadMs: number; maxAntiguedadMs: number; limite: number },
+): Promise<{ negocioId: string; mensajeId: string }[]> {
+  const desde = new Date(input.ahora.getTime() - input.maxAntiguedadMs);
+  const hasta = new Date(input.ahora.getTime() - input.minAntiguedadMs);
+  const limite = Math.min(Math.max(Math.trunc(input.limite), 1), 500);
+  const r = await db.execute<{ negocio_id: string; id: string }>(sql`
+    select negocio_id, id from mensaje
+    where direccion = 'saliente' and autor = 'persona' and estado_envio = 'pendiente'
+      and creado_at >= ${desde} and creado_at <= ${hasta}
+    order by orden
+    limit ${limite}`);
+  return r.rows.map((f) => ({ negocioId: f.negocio_id, mensajeId: f.id }));
+}

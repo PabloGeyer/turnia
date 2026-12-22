@@ -6,9 +6,15 @@ export interface HealthOptions {
   timeoutMs?: number;
   /** Public `POST /webhooks/mercadopago` handler; without it that route is a 404. `/health` stays unauthenticated. */
   webhook?: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
+  /** Public `GET`/`POST /webhooks/whatsapp` handlers (handshake + deliveries); without them that route is a 404. */
+  whatsapp?: {
+    verificar: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
+    recibir: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
+  };
 }
 
 const WEBHOOK_PATH = "/webhooks/mercadopago";
+const WHATSAPP_PATH = "/webhooks/whatsapp";
 
 function send(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "content-type": "application/json" });
@@ -19,8 +25,20 @@ export function createHealthServer({
   checkRedis,
   timeoutMs = 2000,
   webhook,
+  whatsapp,
 }: HealthOptions): Server {
   return createServer((req, res) => {
+    if (whatsapp && req.url?.split("?")[0] === WHATSAPP_PATH) {
+      const manejador =
+        req.method === "GET" ? whatsapp.verificar : req.method === "POST" ? whatsapp.recibir : null;
+      if (manejador) {
+        manejador(req, res).catch(() => {
+          if (!res.headersSent) send(res, 500, { status: "error" });
+          else res.destroy();
+        });
+        return;
+      }
+    }
     if (webhook && req.method === "POST" && req.url?.split("?")[0] === WEBHOOK_PATH) {
       webhook(req, res).catch(() => {
         if (!res.headersSent) send(res, 500, { status: "error" });

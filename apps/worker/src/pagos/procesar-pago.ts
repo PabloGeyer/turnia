@@ -81,6 +81,14 @@ export async function procesarPago(deps: DepsPagos, evento: EventoPago): Promise
     monto: pago.monto,
     ahora: aprobadoAt,
   });
+  if (confirmacion.resultado === "confirmado" && deps.avisos) {
+    // Fase 5 · T5: el cliente que reservó por WhatsApp recibe el «✅ Listo» (el job de aviso decide si hay conversación).
+    try {
+      await deps.avisos.pagoConfirmado({ negocioId, turnoId: referencia.turnoId });
+    } catch {
+      deps.log("pago.aviso_confirmacion_no_encolado", { turnoId: referencia.turnoId });
+    }
+  }
   return confirmacion.resultado;
 }
 

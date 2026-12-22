@@ -6,8 +6,10 @@ import {
   conversacionDeTurno,
   guardarTranscripcion,
   leerConversacionParaBot,
+  leerMensajePersona,
   listarConversacionesPendientes,
   listarEntrantesPendientes,
+  listarPersonasPendientes,
   listarSalientesPendientes,
   marcarMensajesAtendidos,
   registrarEstadoEntrega,
@@ -17,6 +19,8 @@ import {
   marcarEstadoEnvio,
   registrarMensajeEntrante,
   registrarMensajeSaliente,
+  responderComoPersona,
+  tomarConversacion,
 } from "./conversaciones.js";
 import { reservarConSena } from "./pagos.js";
 import { crearEntorno, type Entorno, type Tenant } from "./test-harness.js";
@@ -382,5 +386,49 @@ describe("lecturas del motor para el bot (bajo el usuario Bot, con RLS)", () => 
     expect(
       await conversacionDeTurno(env.workerDb, { negocioId: otro.negocioId, turnoId: r1.turno.id }),
     ).toBeNull();
+  });
+});
+
+describe("mensajes de personas pendientes de envío", () => {
+  it("leerMensajePersona lee solo el de ese negocio y listarPersonasPendientes respeta el rango y el estado", async () => {
+    const t = await env.crearTenant();
+    const otro = await env.crearTenant();
+    const e = await entrante(t, { ahora: new Date() });
+    const ctx = { usuarioId: t.owner, negocioId: t.negocioId };
+    await tomarConversacion(env.appDb, ctx, {
+      conversacionId: e.conversacionId,
+      ahora: new Date(),
+    });
+    const { mensajeId } = await responderComoPersona(env.appDb, ctx, {
+      conversacionId: e.conversacionId,
+      contenido: "  Hola, te escribe Ana  ",
+      ahora: new Date(),
+    });
+    expect(
+      await leerMensajePersona(env.workerDb, { negocioId: otro.negocioId, mensajeId }),
+    ).toBeNull();
+    expect(
+      await leerMensajePersona(env.workerDb, { negocioId: t.negocioId, mensajeId }),
+    ).toMatchObject({
+      mensajeId,
+      conversacionId: e.conversacionId,
+      contenido: "Hola, te escribe Ana",
+      estadoEnvio: "pendiente",
+    });
+    const rango = (min: number, max: number) =>
+      listarPersonasPendientes(env.workerDb, {
+        ahora: new Date(Date.now() + 60_000),
+        minAntiguedadMs: min,
+        maxAntiguedadMs: max,
+        limite: 500,
+      }).then((l) => l.filter((x) => x.negocioId === t.negocioId));
+    expect(await rango(30_000, 3_600_000)).toEqual([{ negocioId: t.negocioId, mensajeId }]);
+    expect(await rango(0, 1_000)).toEqual([]);
+    await marcarEstadoEnvio(env.workerDb, {
+      mensajeId,
+      estado: "enviado",
+      waMessageId: "wamid.p1",
+    });
+    expect(await rango(30_000, 3_600_000)).toEqual([]);
   });
 });

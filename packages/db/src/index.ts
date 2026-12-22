@@ -21,10 +21,13 @@ export {
   type EntrantePendiente,
   guardarTranscripcion,
   leerConversacionParaBot,
+  leerMensajePersona,
   listarConversacionesPendientes,
   listarEntrantesPendientes,
+  listarPersonasPendientes,
   listarSalientesPendientes,
   marcarMensajesAtendidos,
+  type PersonaPendiente,
   registrarEstadoEntrega,
   type SalientePendiente,
 } from "./bot-worker.js";

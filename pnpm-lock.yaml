@@ -333,6 +333,9 @@ importers:
 
   apps/worker:
     dependencies:
+      '@turnia/ai':
+        specifier: workspace:*
+        version: link:../../packages/ai
       '@turnia/core':
         specifier: workspace:*
         version: link:../../packages/core
@@ -342,6 +345,9 @@ importers:
       '@turnia/pagos':
         specifier: workspace:*
         version: link:../../packages/pagos
+      '@turnia/whatsapp':
+        specifier: workspace:*
+        version: link:../../packages/whatsapp
       bullmq:
         specifier: 'catalog:'
         version: 6.7.14(ioredis@6.1.1)(pg@8.23.1)
