@@ -330,6 +330,12 @@ export async function registrarMensajeSaliente(
     ahora: Date;
     claveEnvio?: string;
     atendidos?: string[];
+    /**
+     * `bot` (por defecto): chat del bot; se bloquea si una persona tiene la conversación. `sistema`: aviso del sistema
+     * (link de la seña, confirmación del pago): sale aunque una persona tenga la conversación; mantiene la ventana de
+     * 24 h (fuera de ella, solo `plantilla`) y no se escribe a un cliente borrado.
+     */
+    autor?: "bot" | "sistema";
   },
 ): Promise<MensajeSalienteResultado> {
   assertUuid(input.conversacionId, "conversacionId");
@@ -345,6 +351,9 @@ export async function registrarMensajeSaliente(
   ) {
     invalido(`claveEnvio debe ser un texto de 1 a ${CLAVE_ENVIO_MAX} caracteres`);
   }
+  const autor = input.autor ?? "bot";
+  if (autor !== "bot" && autor !== "sistema")
+    invalido("El autor de un saliente automático es bot o sistema");
   const atendidos = (input.atendidos ?? []).map((id) => assertUuid(id, "atendidos"));
   try {
     return await conReintentoDeadlock(() =>
@@ -396,7 +405,8 @@ export async function registrarMensajeSaliente(
         const previo = await existente();
         if (previo) return previo;
         if (f.borrado_at !== null) return { enviar: false, motivo: "cliente_borrado" } as const;
-        if (f.estado !== "bot") return { enviar: false, motivo: "humano" } as const;
+        if (autor === "bot" && f.estado !== "bot")
+          return { enviar: false, motivo: "humano" } as const;
         if (
           input.tipo !== "plantilla" &&
           !ventanaAbierta(aFecha(f.ultimo_mensaje_cliente_at), ahora)
@@ -405,7 +415,7 @@ export async function registrarMensajeSaliente(
         }
         const ins = await tx.execute<{ id: string }>(sql`
           insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio, clave_envio, creado_at)
-          values (${input.conversacionId}, ${f.negocio_id}, 'saliente', 'bot', ${input.tipo}, ${contenido}, 'pendiente', ${clave}, ${ahora})
+          values (${input.conversacionId}, ${f.negocio_id}, 'saliente', ${autor}, ${input.tipo}, ${contenido}, 'pendiente', ${clave}, ${ahora})
           on conflict (negocio_id, clave_envio) do nothing
           returning id`);
         const id = ins.rows[0]?.id;
@@ -482,7 +492,7 @@ export async function marcarEstadoEnvio(
 export interface MensajeVista {
   id: string;
   direccion: "entrante" | "saliente";
-  autor: "cliente" | "bot" | "persona";
+  autor: "cliente" | "bot" | "persona" | "sistema";
   tipo: string;
   /** `null`: audio sin transcribir o cliente borrado. */
   contenido: string | null;
@@ -494,7 +504,7 @@ export interface MensajeVista {
 type FilaMensaje = {
   id: string;
   direccion: "entrante" | "saliente";
-  autor: "cliente" | "bot" | "persona";
+  autor: "cliente" | "bot" | "persona" | "sistema";
   tipo: string;
   contenido: string | null;
   estado_envio: string | null;
@@ -783,7 +793,7 @@ export interface ConversacionResumen {
   ultimoMensaje: {
     contenido: string | null;
     direccion: "entrante" | "saliente";
-    autor: "cliente" | "bot" | "persona";
+    autor: "cliente" | "bot" | "persona" | "sistema";
     tipo: string;
     creadoAt: Date;
   } | null;
@@ -796,7 +806,7 @@ type FilaResumen = FilaEstado & {
   ultimo_mensaje_cliente_at: Date | string | null;
   u_contenido: string | null;
   u_direccion: "entrante" | "saliente" | null;
-  u_autor: "cliente" | "bot" | "persona" | null;
+  u_autor: "cliente" | "bot" | "persona" | "sistema" | null;
   u_tipo: string | null;
   u_creado_at: Date | string | null;
 };

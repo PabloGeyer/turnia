@@ -127,6 +127,13 @@
       "when": 1797940578714,
       "tag": "0017_mensaje_envio_atendido",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1797944650319,
+      "tag": "0018_mensaje_aviso_sistema",
+      "breakpoints": true
     }
   ]
 }

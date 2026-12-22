@@ -703,7 +703,7 @@ export const mensaje = pgTable(
     }).onDelete("cascade"),
     index("mensaje_conversacion_orden_idx").on(table.conversacionId, table.orden),
     check("mensaje_direccion_check", sql`${table.direccion} IN ('entrante', 'saliente')`),
-    check("mensaje_autor_check", sql`${table.autor} IN ('cliente', 'bot', 'persona')`),
+    check("mensaje_autor_check", sql`${table.autor} IN ('cliente', 'bot', 'persona', 'sistema')`),
     check(
       "mensaje_tipo_check",
       sql`${table.tipo} IN ('texto', 'audio', 'imagen', 'otro', 'plantilla', 'link_sena')`,

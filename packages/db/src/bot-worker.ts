@@ -103,7 +103,7 @@ export interface SalientePendiente {
   creadoAt: Date;
 }
 
-/** Respuestas del bot guardadas pero todavía sin enviar (`pendiente`): un envío que se cortó a la mitad. */
+/** Respuestas del bot y avisos del sistema guardados pero todavía sin enviar (`pendiente`): un envío que se cortó a la mitad. */
 export async function listarSalientesPendientes(
   db: Db,
   conversacionId: string,
@@ -122,7 +122,7 @@ export async function listarSalientesPendientes(
       and(
         eq(schema.mensaje.conversacionId, conversacionId),
         eq(schema.mensaje.direccion, "saliente"),
-        eq(schema.mensaje.autor, "bot"),
+        inArray(schema.mensaje.autor, ["bot", "sistema"]),
         eq(schema.mensaje.estadoEnvio, "pendiente"),
       ),
     )
@@ -254,7 +254,7 @@ export async function listarConversacionesPendientes(
       union all
       select m.negocio_id, m.conversacion_id, m.creado_at
       from mensaje m
-      where m.direccion = 'saliente' and m.autor = 'bot' and m.estado_envio = 'pendiente'
+      where m.direccion = 'saliente' and m.autor in ('bot', 'sistema') and m.estado_envio = 'pendiente'
         and m.creado_at >= ${desde} and m.creado_at <= ${hasta}
     ) t
     group by negocio_id, conversacion_id

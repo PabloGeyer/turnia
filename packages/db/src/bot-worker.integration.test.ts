@@ -14,6 +14,7 @@ import {
   marcarMensajesAtendidos,
   registrarEstadoEntrega,
 } from "./bot-worker.js";
+import { borrarCliente } from "./clientes.js";
 import {
   derivarConversacion,
   marcarEstadoEnvio,
@@ -430,5 +431,102 @@ describe("mensajes de personas pendientes de envío", () => {
       waMessageId: "wamid.p1",
     });
     expect(await rango(30_000, 3_600_000)).toEqual([]);
+  });
+});
+
+describe("avisos del sistema (autor 'sistema'): salen aunque una persona tenga la conversación", () => {
+  async function enHumano() {
+    const t = await env.crearTenant();
+    const e = await entrante(t, { ahora: new Date() });
+    await derivarConversacion(env.workerDb, {
+      conversacionId: e.conversacionId,
+      motivo: "pidio_persona",
+      ahora: new Date(),
+    });
+    return { t, e };
+  }
+
+  it("con la conversación en humano: el chat del bot sigue bloqueado y el aviso del sistema se registra", async () => {
+    const { e } = await enHumano();
+    const base = { conversacionId: e.conversacionId, tipo: "texto" as const, ahora: new Date() };
+    expect(
+      await registrarMensajeSaliente(env.workerDb, {
+        ...base,
+        contenido: "chat",
+        claveEnvio: "c1",
+      }),
+    ).toEqual({ enviar: false, motivo: "humano" });
+    const r = await registrarMensajeSaliente(env.workerDb, {
+      ...base,
+      contenido: "✅ Listo",
+      claveEnvio: "c2",
+      autor: "sistema",
+    });
+    expect(r.enviar).toBe(true);
+    const [m] = await env.q(
+      "select autor, tipo, estado_envio from mensaje where clave_envio = 'c2'",
+    );
+    expect(m).toEqual({ autor: "sistema", tipo: "texto", estado_envio: "pendiente" });
+    // Idempotente por clave, como el del bot.
+    expect(
+      await registrarMensajeSaliente(env.workerDb, {
+        ...base,
+        contenido: "x",
+        claveEnvio: "c2",
+        autor: "sistema",
+      }),
+    ).toMatchObject({ enviar: true, reanudado: true });
+  });
+
+  it("mantiene la ventana de 24 h (texto fuera de ella no; plantilla sí) y no escribe a un cliente borrado", async () => {
+    const t = await env.crearTenant();
+    const e = await entrante(t, { ahora: new Date(Date.now() - 25 * 3_600_000) });
+    const base = {
+      conversacionId: e.conversacionId,
+      contenido: "aviso",
+      ahora: new Date(),
+      autor: "sistema" as const,
+    };
+    expect(await registrarMensajeSaliente(env.workerDb, { ...base, tipo: "link_sena" })).toEqual({
+      enviar: false,
+      motivo: "fuera_de_ventana",
+    });
+    expect(
+      (await registrarMensajeSaliente(env.workerDb, { ...base, tipo: "plantilla" })).enviar,
+    ).toBe(true);
+    const ctx = { usuarioId: t.owner, negocioId: t.negocioId };
+    await borrarCliente(env.appDb, ctx, { clienteId: e.clienteId, ahora: new Date() });
+    expect(
+      await registrarMensajeSaliente(env.workerDb, { ...base, tipo: "plantilla", claveEnvio: "z" }),
+    ).toEqual({
+      enviar: false,
+      motivo: "cliente_borrado",
+    });
+  });
+
+  it("la base (trigger y RLS) lo hace cumplir: el worker no puede insertar chat de 'bot' en humano ni el panel escribir como 'sistema'", async () => {
+    const { t, e } = await enHumano();
+    const insertar = (autor: string, tipo = "texto") =>
+      env.asWorker(
+        `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio)
+         values ($1, $2, 'saliente', $3, $4, 'x', 'pendiente')`,
+        [e.conversacionId, t.negocioId, autor, tipo],
+      );
+    await expect(insertar("bot")).rejects.toMatchObject({ constraint: "mensaje_bot_pausado" });
+    await expect(insertar("sistema")).resolves.toBeDefined();
+    await expect(insertar("persona")).rejects.toBeDefined();
+    const comoPanel = env.asApp(t.negocioId, t.owner);
+    await expect(
+      comoPanel(
+        `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio)
+         values ($1, $2, 'saliente', 'sistema', 'texto', 'x', 'pendiente')`,
+        [e.conversacionId, t.negocioId],
+      ),
+    ).rejects.toBeDefined();
+    await expect(
+      env.q("update mensaje set autor = 'bot' where conversacion_id = $1 and autor = 'sistema'", [
+        e.conversacionId,
+      ]),
+    ).rejects.toMatchObject({ constraint: "mensaje_inmutable" });
   });
 });
