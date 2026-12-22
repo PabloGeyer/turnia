@@ -252,6 +252,6 @@ describe("migración 0014: clientes, conversaciones, mensajes y wa_cuenta", () =
     );
     expect(salida).toMatch(/nothing to migrate/i);
     expect(existsSync(path.join(out, "meta/_journal.json"))).toBe(true);
-    expect(readdirSync(out).filter((f) => f.endsWith(".sql")).length).toBe(16);
+    expect(readdirSync(out).filter((f) => f.endsWith(".sql")).length).toBe(17);
   }, 60_000);
 });

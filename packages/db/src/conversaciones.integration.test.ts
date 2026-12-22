@@ -659,11 +659,11 @@ describe("mensajes salientes: ventana de 24 h y el guard bot ↔ humano", () => 
     const b = await env.crearTenant();
     const { conversacionId } = await entrante(t);
     const insertBot = (autor: string) =>
-      `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio)
-       values ($1, $2, 'saliente', '${autor}', 'texto', 'x', 'pendiente')`;
+      `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio, creado_at)
+       values ($1, $2, 'saliente', '${autor}', 'texto', 'x', 'pendiente', '${AHORA.toISOString()}')`;
     const insertPersona = (usuario: string) =>
-      `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, usuario_id, estado_envio)
-       values ($1, $2, 'saliente', 'persona', 'texto', 'x', '${usuario}', 'pendiente')`;
+      `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, usuario_id, estado_envio, creado_at)
+       values ($1, $2, 'saliente', 'persona', 'texto', 'x', '${usuario}', 'pendiente', '${AHORA.toISOString()}')`;
     const staff = env.asApp(t.negocioId, t.staff);
 
     // conversación en 'bot': la persona no puede escribir (guard), la app no escribe como bot ni como cliente
@@ -937,9 +937,9 @@ describe("carreras: derivación/toma vs respuesta del bot, devolución vs respue
     try {
       await wclient.query("begin");
       await wclient.query(
-        `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio)
-         values ($1, $2, 'saliente', 'bot', 'texto', 'respuesta', 'pendiente')`,
-        [conversacionId, t.negocioId],
+        `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio, creado_at)
+         values ($1, $2, 'saliente', 'bot', 'texto', 'respuesta', 'pendiente', $3)`,
+        [conversacionId, t.negocioId, AHORA],
       );
       let tomo = false;
       const toma = tomarConversacion(env.appDb, ctxOwner(t), {
@@ -1173,5 +1173,139 @@ describe("bandeja: listar y leer conversaciones (miembros, aislado por negocio)"
     ).toHaveLength(1);
     expect(await sqlstate(env.asWorker("select email from usuario limit 1"))).toBe("42501");
     expect(await sqlstate(env.asWorker("select nombre from profesional limit 1"))).toBe("42501");
+  });
+});
+
+describe("ventana de 24 h aplicada por la base (SQL directo, defensa en profundidad)", () => {
+  const insertar = (autor: "bot" | "persona", tipo: string, creado: Date, usuario?: string) =>
+    `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio, creado_at${
+      usuario ? ", usuario_id" : ""
+    })
+     values ($1, $2, 'saliente', '${autor}', '${tipo}', 'x', 'pendiente', '${creado.toISOString()}'${
+       usuario ? `, '${usuario}'` : ""
+     })`;
+  const cuenta = async (conversacionId: string) =>
+    (await env.q("select 1 from mensaje where conversacion_id = $1", [conversacionId])).length;
+
+  it("el worker no puede insertar texto ni link_sena libres fuera de la ventana; las plantillas sí", async () => {
+    const t = await env.crearTenant();
+    const { conversacionId } = await entrante(t);
+    const args = [conversacionId, t.negocioId];
+    const antes = await cuenta(conversacionId);
+    for (const tipo of ["texto", "link_sena"]) {
+      for (const creado of [
+        mas(VENTANA_MENSAJES_MS),
+        mas(VENTANA_MENSAJES_MS + 3_600_000),
+        mas(-6 * 60_000),
+      ]) {
+        expect(
+          await constraintDe(env.asWorker(insertar("bot", tipo, creado), args)),
+          `${tipo} ${creado.toISOString()}`,
+        ).toBe("mensaje_fuera_de_ventana");
+      }
+    }
+    expect(await cuenta(conversacionId)).toBe(antes);
+    // dentro de la ventana (con la tolerancia de 5 min del core), sí
+    for (const tipo of ["texto", "link_sena"]) {
+      for (const creado of [mas(0), mas(VENTANA_MENSAJES_MS - 1), mas(-4 * 60_000)]) {
+        await env.asWorker(insertar("bot", tipo, creado), args);
+      }
+    }
+    expect(await cuenta(conversacionId)).toBe(antes + 6);
+    // plantilla: siempre
+    await env.asWorker(insertar("bot", "plantilla", mas(10 * VENTANA_MENSAJES_MS)), args);
+    expect(await cuenta(conversacionId)).toBe(antes + 7);
+  });
+
+  it("la app tampoco puede insertar texto de persona fuera de la ventana", async () => {
+    const t = await env.crearTenant();
+    const { conversacionId } = await entrante(t);
+    await derivarConversacion(env.workerDb, { conversacionId, motivo: "x", ahora: AHORA });
+    const staff = env.asApp(t.negocioId, t.staff);
+    const args = [conversacionId, t.negocioId];
+    const antes = await cuenta(conversacionId);
+    expect(
+      await constraintDe(
+        staff(insertar("persona", "texto", mas(VENTANA_MENSAJES_MS), t.staff), args),
+      ),
+    ).toBe("mensaje_fuera_de_ventana");
+    expect(await cuenta(conversacionId)).toBe(antes);
+    await staff(insertar("persona", "texto", mas(VENTANA_MENSAJES_MS - 1), t.staff), args);
+    expect(await cuenta(conversacionId)).toBe(antes + 1);
+  });
+
+  it("la ventana se mide con el último mensaje del cliente: uno nuevo la reabre", async () => {
+    const t = await env.crearTenant();
+    const telefono = tel();
+    const { conversacionId } = await entrante(t, { telefono });
+    const args = [conversacionId, t.negocioId];
+    const tarde = mas(VENTANA_MENSAJES_MS + 60_000);
+    expect(await sqlstate(env.asWorker(insertar("bot", "texto", tarde), args))).toBe("23514");
+    await entrante(t, { telefono, ahora: mas(VENTANA_MENSAJES_MS) });
+    await env.asWorker(insertar("bot", "texto", tarde), args);
+  });
+
+  it("las funciones de la API siguen devolviendo fuera_de_ventana sin escribir", async () => {
+    const t = await env.crearTenant();
+    const { conversacionId } = await entrante(t);
+    expect(
+      await registrarMensajeSaliente(env.workerDb, {
+        conversacionId,
+        tipo: "texto",
+        contenido: "hola",
+        ahora: mas(VENTANA_MENSAJES_MS),
+      }),
+    ).toEqual({ enviar: false, motivo: "fuera_de_ventana" });
+    expect(await cuenta(conversacionId)).toBe(1);
+  });
+});
+
+describe("duplicado entrante en carrera: no mueve la ventana ni el contacto", () => {
+  it("una reentrega con un `ahora` posterior que espera al original no deja rastro", async () => {
+    const t = await env.crearTenant();
+    const telefono = tel();
+    const primero = await entrante(t, { telefono });
+    const waMessageId = `wamid.${randomUUID()}`;
+    // El "original" todavía no hizo commit: tiene el wa_message_id, pero la reentrega no lo ve.
+    const original = await env.workerPool.connect();
+    try {
+      await original.query("begin");
+      const { rows } = await original.query(
+        `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, wa_message_id, creado_at)
+         values ($1, $2, 'entrante', 'cliente', 'texto', 'hola', $3, $4) returning id`,
+        [primero.conversacionId, t.negocioId, waMessageId, AHORA],
+      );
+      const originalId = rows[0].id as string;
+      const reentrega = entrante(t, { telefono, waMessageId, ahora: mas(3 * 3_600_000) });
+      // esperar a que la reentrega quede bloqueada en el insert del mensaje
+      for (let i = 0; i < 100; i++) {
+        const [w] = await env.q(
+          "select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'",
+        );
+        if ((w?.n as number) > 0) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await original.query("commit");
+      const r = await reentrega;
+      expect(r).toMatchObject({
+        duplicado: true,
+        debeResponderBot: false,
+        clienteNuevo: false,
+        mensajeId: originalId,
+        conversacionId: primero.conversacionId,
+        clienteId: primero.clienteId,
+      });
+    } finally {
+      await original.query("rollback").catch(() => {});
+      original.release();
+    }
+    const [c] = await env.q("select ultimo_contacto_at from cliente where id = $1", [
+      primero.clienteId,
+    ]);
+    const [v] = await env.q("select ultimo_mensaje_cliente_at from conversacion where id = $1", [
+      primero.conversacionId,
+    ]);
+    expect(c?.ultimo_contacto_at).toEqual(AHORA);
+    expect(v?.ultimo_mensaje_cliente_at).toEqual(AHORA);
   });
 });

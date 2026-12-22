@@ -166,6 +166,13 @@ export interface MensajeEntranteResultado {
 
 const TIPOS_ENTRANTES: readonly string[] = ["texto", "audio", "imagen", "otro"];
 
+/** Señal interna para abortar (rollback) la transacción de una reentrega que perdió la carrera. */
+class DuplicadoEntrante extends Error {
+  constructor(readonly resultado: MensajeEntranteResultado) {
+    super("mensaje entrante duplicado");
+  }
+}
+
 async function conReintentoDeadlock<T>(fn: () => Promise<T>): Promise<T> {
   for (let intento = 1; ; intento++) {
     try {
@@ -251,18 +258,21 @@ export async function registrarMensajeEntrante(
           returning id`);
         const nuevo = ins.rows[0];
         if (!nuevo) {
+          // Otra entrega del mismo mensaje ganó mientras esperábamos: el upsert de arriba pudo haber movido
+          // `ultimo_contacto_at` / `ultimo_mensaje_cliente_at` con el `ahora` de esta reentrega. Se deshace TODO
+          // (rollback) y se devuelve lo que ya está guardado: un duplicado no deja rastro.
           const [existente] = (
             await tx.execute<{ id: string }>(sql`
               select id from mensaje where negocio_id = ${negocioId} and wa_message_id = ${waMessageId}`)
           ).rows;
-          return {
+          throw new DuplicadoEntrante({
             duplicado: true,
             clienteId: cliente.id,
             conversacionId: c.id,
             mensajeId: existente?.id ?? "",
             clienteNuevo: false,
             debeResponderBot: false,
-          };
+          });
         }
         return {
           duplicado: false,
@@ -275,6 +285,7 @@ export async function registrarMensajeEntrante(
       }),
     );
   } catch (error) {
+    if (error instanceof DuplicadoEntrante) return error.resultado;
     throw traducirError(error);
   }
 }
@@ -343,6 +354,9 @@ export async function registrarMensajeSaliente(
     );
   } catch (error) {
     if (constraintDe(error) === "mensaje_bot_pausado") return { enviar: false, motivo: "humano" };
+    if (constraintDe(error) === "mensaje_fuera_de_ventana") {
+      return { enviar: false, motivo: "fuera_de_ventana" };
+    }
     throw traducirError(error);
   }
 }
@@ -672,6 +686,12 @@ export async function responderComoPersona(
       return { mensajeId: id };
     });
   } catch (error) {
+    if (constraintDe(error) === "mensaje_fuera_de_ventana") {
+      throw new ConversacionError(
+        "fuera_de_ventana",
+        "Pasaron más de 24 horas desde el último mensaje del cliente: solo se puede enviar una plantilla.",
+      );
+    }
     if (constraintDe(error) === "mensaje_persona_requiere_humano") {
       throw new ConversacionError("no_esta_en_humano", "Tomá la conversación antes de contestar.");
     }

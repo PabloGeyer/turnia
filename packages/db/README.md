@@ -505,6 +505,8 @@ y el `derivada_motivo` (un código, nunca texto del cliente). Quien integre T5 d
 `INSERT ... ON CONFLICT (negocio_id, cliente_id) DO UPDATE` de la conversación (dos mensajes simultáneos de un número nuevo dejan **un** cliente y **una** conversación;
 la ventana usa `greatest`: nunca retrocede); (3) `INSERT ... ON CONFLICT (negocio_id, wa_message_id) DO NOTHING` del mensaje (si una entrega simultánea ganó, esta es la
 duplicada). `debeResponderBot` es `false` si la conversación está en `humano`: el mensaje se guarda igual.
+Un duplicado que pierde la carrera (pasó el paso 1 mientras la entrega original aún no había hecho commit) **deshace toda su transacción** —incluidos los upserts del cliente y
+la conversación—: una reentrega con un `ahora` posterior no mueve `ultimo_contacto_at` ni `ultimo_mensaje_cliente_at`. Test determinista con el original sin commit.
 
 **Carrera derivar/tomar ↔ respuesta del bot.** Quien cambia el estado (`derivarConversacion`, `tomarConversacion`, `devolverAlBot`) toma la fila de la conversación
 `FOR UPDATE`; quien escribe como bot o persona la toma `FOR SHARE` y verifica el estado bajo ese lock (`registrarMensajeSaliente`, `responderComoPersona`, **y** el trigger
@@ -522,6 +524,7 @@ ya en `bot` → `ya_en_bot`. `responderComoPersona` (cualquier miembro, con la c
 escribió; solo `plantilla` pasa. `VENTANA_MENSAJES_MS` **es** `VENTANA_SERVICIO_MS` de `@turnia/core` y la decisión sale de su `ventanaAbierta` (con su tolerancia de 5 min a relojes
 adelantados); `validarTelefonoE164` pasa primero por `normalizarTelefonoAR` de core (el `wa_id` sin «+», `011 15…` y `+54 9…` dan el mismo cliente) y solo
 acepta otros países si ya vienen en E.164 (lo que exige `cliente_telefono_check`). `src/core-sync.integration.test.ts` lo fija. `ahora` lo aporta quien llama.
+**La base también lo hace cumplir (migración `0016_mensaje_ventana_guard.sql`):** `mensaje_validar` rechaza (`mensaje_fuera_de_ventana`, `23514`) un `INSERT` saliente de `texto` o `link_sena` —del bot o de una persona, desde el worker o la app, con SQL directo o no— si `creado_at - ultimo_mensaje_cliente_at` no está en `[-5 min, 24 h)`; las plantillas pasan siempre. La referencia es `creado_at` (por defecto `now()`; las funciones lo fijan con `ahora`): el guard ataja olvidos y bugs, no a un worker que mienta sobre la hora. Va como migración nueva y no editando 0014: el esquema de Drizzle no cambia y quien ya corrió 0014/0015 solo aplica 0016.
 
 **Bandeja (panel).** `listarConversaciones(db, ctx, { estado?, limite? })` (más reciente primero, con cliente y último mensaje, sin clientes borrados) y `obtenerConversacion(db, ctx, id, { limiteMensajes? })`
 (últimos N mensajes en orden). El worker lee el historial con `listarMensajesRecientes`.
@@ -557,6 +560,10 @@ guards del staff: no aplica configuración (`solo_owner`), no borra clientes, no
   (RLS: solo la propia fila); quien arme un listado de equipo debe excluir los emails que cumplen `^bot\+<uuid>@turnia\.invalid$` (`emailDelBot`).
 - **Riesgo aceptado:** un worker comprometido puede actuar como el Bot de cualquier negocio (reservar/cancelar turnos como staff); es el mismo alcance que ya tenía
   con pagos y mensajes. La atribución de `usuario_id` en `mensaje` y `conversacion` sigue siendo solo de personas (el bot escribe como `autor = 'bot'`).
+
+- **Para T5 (worker): autorización por turno.** El Bot es staff y el motor lo deja operar sobre **cualquier** turno del negocio. La `EjecutorTools` del worker **debe comprobar
+  `turno.cliente_id` contra el cliente de la conversación** antes de cancelar o reprogramar (con o sin `turnoId`) y responder `turno_no_encontrado` si no coincide; ni la base ni el modelo
+  lo impiden («cancelá el turno de Juan»).
 
 Tests: `src/bot-usuario.integration.test.ts`.
 
