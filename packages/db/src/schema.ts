@@ -673,9 +673,29 @@ export const mensaje = pgTable(
     // Solo salientes: pendiente | enviado | entregado | leido | fallido | cancelado.
     estadoEnvio: text("estado_envio"),
     creadoAt: timestamp("creado_at", { withTimezone: true }).notNull().default(sql`now()`),
+    // Fase 5 · T5. Solo salientes del worker: clave de idempotencia del envío ("resp-<mensaje>", "link-<pago>"…).
+    // Única por negocio: reintentar el mismo envío encuentra el mensaje ya guardado en vez de crear otro.
+    claveEnvio: text("clave_envio"),
+    // Fase 5 · T5. Solo entrantes: cuándo el bot terminó con el mensaje (respondió o lo descartó). NULL = pendiente.
+    atendidoAt: timestamp("atendido_at", { withTimezone: true }),
   },
   (table) => [
     unique("mensaje_negocio_wa_message_unique").on(table.negocioId, table.waMessageId),
+    unique("mensaje_negocio_clave_envio_unique").on(table.negocioId, table.claveEnvio),
+    check(
+      "mensaje_clave_envio_check",
+      sql`${table.claveEnvio} IS NULL OR (length(${table.claveEnvio}) BETWEEN 1 AND 200 AND ${table.direccion} = 'saliente')`,
+    ),
+    check(
+      "mensaje_atendido_check",
+      sql`${table.atendidoAt} IS NULL OR ${table.direccion} = 'entrante'`,
+    ),
+    index("mensaje_entrante_pendiente_idx")
+      .on(table.creadoAt)
+      .where(sql`${table.direccion} = 'entrante' AND ${table.atendidoAt} IS NULL`),
+    index("mensaje_saliente_pendiente_idx")
+      .on(table.creadoAt)
+      .where(sql`${table.direccion} = 'saliente' AND ${table.estadoEnvio} = 'pendiente'`),
     foreignKey({
       name: "mensaje_conversacion_fk",
       columns: [table.conversacionId, table.negocioId],

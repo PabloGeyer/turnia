@@ -1,4 +1,11 @@
 export {
+  type CatalogoBot,
+  leerCatalogoBot,
+  leerTurnoDelNegocio,
+  listarTurnosDeCliente,
+  type TurnoDeCliente,
+} from "./bot-motor.js";
+export {
   asegurarUsuarioBot,
   type BotUsuarioCodigo,
   BotUsuarioError,
@@ -6,6 +13,21 @@ export {
   emailDelBot,
   esEmailReservado,
 } from "./bot-usuario.js";
+export {
+  type ConversacionDeTurno,
+  type ConversacionParaBot,
+  type ConversacionPendiente,
+  conversacionDeTurno,
+  type EntrantePendiente,
+  guardarTranscripcion,
+  leerConversacionParaBot,
+  listarConversacionesPendientes,
+  listarEntrantesPendientes,
+  listarSalientesPendientes,
+  marcarMensajesAtendidos,
+  registrarEstadoEntrega,
+  type SalientePendiente,
+} from "./bot-worker.js";
 export { createDb, getAuthDatabaseUrl, getDatabaseUrl } from "./client.js";
 export {
   actualizarNombreCliente,
@@ -37,6 +59,7 @@ export {
   versionDe,
 } from "./config.js";
 export {
+  CLAVE_ENVIO_MAX,
   type ConversacionCodigo,
   type ConversacionDetalle,
   ConversacionError,

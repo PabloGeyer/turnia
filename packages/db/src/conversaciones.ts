@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { VENTANA_SERVICIO_MS, ventanaAbierta as ventanaAbiertaCore } from "@turnia/core";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import {
   aFecha,
@@ -295,8 +295,11 @@ export async function registrarMensajeEntrante(
 // ---------------------------------------------------------------------------
 
 export type MensajeSalienteResultado =
-  | { enviar: true; mensajeId: string }
-  | { enviar: false; motivo: "humano" | "fuera_de_ventana" | "cliente_borrado" };
+  /** `reanudado`: ese `claveEnvio` ya tenía su mensaje, todavía `pendiente` (un reintento): hay que terminar de enviarlo. */
+  | { enviar: true; mensajeId: string; reanudado?: boolean }
+  | { enviar: false; motivo: "humano" | "fuera_de_ventana" | "cliente_borrado" }
+  /** Ese `claveEnvio` ya tiene su mensaje y no está pendiente (enviado, fallido o cancelado): no se envía de nuevo. */
+  | { enviar: false; motivo: "ya_enviado"; mensajeId: string };
 
 type FilaConversacionBloqueada = {
   estado: string;
@@ -305,15 +308,29 @@ type FilaConversacionBloqueada = {
   borrado_at: Date | string | null;
 };
 
+export const CLAVE_ENVIO_MAX = 200;
+
 /**
  * Registra una respuesta del BOT (autor `bot`, estado de envío `pendiente`) y dice si hay que enviarla.
  * Bajo `FOR SHARE` de la conversación: `{ enviar: false, motivo: "humano" }` si una persona la tomó (el bot está pausado),
  * `"fuera_de_ventana"` si pasaron 24 h del último mensaje del cliente y no es una plantilla, `"cliente_borrado"`.
  * Solo se envía por WhatsApp si devuelve `enviar: true`; después, `marcarEstadoEnvio`.
+ *
+ * Fase 5 · T5 (idempotencia): con `claveEnvio` (única por negocio) un reintento no crea un segundo mensaje: si el mensaje de
+ * esa clave sigue `pendiente` devuelve `enviar: true, reanudado: true` (hay que terminar de enviarlo); si ya salió (o falló, o
+ * se canceló) devuelve `ya_enviado`. Con `atendidos` (ids de entrantes de esa conversación) los marca atendidos en la MISMA
+ * transacción que guarda la respuesta: o queda la respuesta y los entrantes atendidos, o ninguna de las dos cosas.
  */
 export async function registrarMensajeSaliente(
   db: Db,
-  input: { conversacionId: string; tipo: TipoSaliente; contenido: string; ahora: Date },
+  input: {
+    conversacionId: string;
+    tipo: TipoSaliente;
+    contenido: string;
+    ahora: Date;
+    claveEnvio?: string;
+    atendidos?: string[];
+  },
 ): Promise<MensajeSalienteResultado> {
   assertUuid(input.conversacionId, "conversacionId");
   if (!["texto", "plantilla", "link_sena"].includes(input.tipo)) {
@@ -321,6 +338,14 @@ export async function registrarMensajeSaliente(
   }
   const contenido = texto(input.contenido, "contenido", false) as string;
   const ahora = instante(input.ahora, "ahora");
+  const clave = input.claveEnvio ?? null;
+  if (
+    clave !== null &&
+    (typeof clave !== "string" || clave.length < 1 || clave.length > CLAVE_ENVIO_MAX)
+  ) {
+    invalido(`claveEnvio debe ser un texto de 1 a ${CLAVE_ENVIO_MAX} caracteres`);
+  }
+  const atendidos = (input.atendidos ?? []).map((id) => assertUuid(id, "atendidos"));
   try {
     return await conReintentoDeadlock(() =>
       db.transaction(async (tx) => {
@@ -335,6 +360,41 @@ export async function registrarMensajeSaliente(
             "conversacion_no_encontrada",
             "No encontramos esa conversación",
           );
+        const marcarAtendidos = async () => {
+          if (atendidos.length === 0) return;
+          await tx
+            .update(schema.mensaje)
+            .set({ atendidoAt: ahora })
+            .where(
+              and(
+                eq(schema.mensaje.conversacionId, input.conversacionId),
+                eq(schema.mensaje.direccion, "entrante"),
+                isNull(schema.mensaje.atendidoAt),
+                inArray(schema.mensaje.id, atendidos),
+              ),
+            );
+        };
+        const existente = async (): Promise<MensajeSalienteResultado | null> => {
+          if (clave === null) return null;
+          const e = await tx.execute<{
+            id: string;
+            conversacion_id: string;
+            estado_envio: string | null;
+          }>(sql`
+            select id, conversacion_id, estado_envio from mensaje
+            where negocio_id = ${f.negocio_id} and clave_envio = ${clave}`);
+          const m = e.rows[0];
+          if (!m) return null;
+          if (m.conversacion_id !== input.conversacionId) {
+            invalido("claveEnvio ya pertenece a otra conversación");
+          }
+          await marcarAtendidos();
+          return m.estado_envio === "pendiente"
+            ? { enviar: true, mensajeId: m.id, reanudado: true }
+            : { enviar: false, motivo: "ya_enviado", mensajeId: m.id };
+        };
+        const previo = await existente();
+        if (previo) return previo;
         if (f.borrado_at !== null) return { enviar: false, motivo: "cliente_borrado" } as const;
         if (f.estado !== "bot") return { enviar: false, motivo: "humano" } as const;
         if (
@@ -344,11 +404,18 @@ export async function registrarMensajeSaliente(
           return { enviar: false, motivo: "fuera_de_ventana" } as const;
         }
         const ins = await tx.execute<{ id: string }>(sql`
-          insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio, creado_at)
-          values (${input.conversacionId}, ${f.negocio_id}, 'saliente', 'bot', ${input.tipo}, ${contenido}, 'pendiente', ${ahora})
+          insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio, clave_envio, creado_at)
+          values (${input.conversacionId}, ${f.negocio_id}, 'saliente', 'bot', ${input.tipo}, ${contenido}, 'pendiente', ${clave}, ${ahora})
+          on conflict (negocio_id, clave_envio) do nothing
           returning id`);
         const id = ins.rows[0]?.id;
-        if (!id) throw new Error("el insert del mensaje no devolvió la fila");
+        if (!id) {
+          // Un reintento simultáneo con la misma clave ganó la carrera: devuelve lo suyo.
+          const otro = await existente();
+          if (otro) return otro;
+          throw new Error("el insert del mensaje no devolvió la fila");
+        }
+        await marcarAtendidos();
         return { enviar: true, mensajeId: id } as const;
       }),
     );
