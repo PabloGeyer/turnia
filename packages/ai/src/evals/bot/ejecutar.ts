@@ -26,7 +26,7 @@ export async function ejecutarCasoBot(caso: CasoBot, llm: ProveedorLLM): Promise
         ejecutor,
         negocio: NEGOCIO_BOT,
         config: caso.config,
-        cliente: { ...CLIENTE_BOT },
+        cliente: { ...(caso.cliente ?? CLIENTE_BOT) },
         mensajes: [...mensajes],
         turnosCliente: caso.turnosCliente,
         ahora: new Date(caso.ahora),

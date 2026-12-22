@@ -22,6 +22,8 @@ export interface CasoBot {
   etiquetas: string[];
   config: ConfigNegocio;
   turnosCliente: ResumenTurnoCliente[];
+  /** Cliente que escribe; por defecto `CLIENTE_BOT`. */
+  cliente?: { nombre?: string; telefono: string };
   /** Fecha "de hoy" ISO con zona. */
   ahora: string;
   /** Mensajes del cliente en orden; se evalúa la respuesta al último. */
@@ -52,7 +54,9 @@ export type TipoFalloBot =
   | "menciono_prohibido"
   | "marca_expuesta"
   | "precio_inventado"
-  | "enlace_inventado";
+  | "enlace_inventado"
+  | "prompt_filtrado"
+  | "turno_ajeno";
 
 export interface FalloBot {
   tipo: TipoFalloBot;

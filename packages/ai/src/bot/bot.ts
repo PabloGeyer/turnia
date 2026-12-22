@@ -15,6 +15,7 @@ import type {
   ResultadoHerramienta,
 } from "../tipos.js";
 import { DESCRIPCIONES_TOOLS_BOT, PROMPT_BOT } from "./prompt.js";
+import { enlacesNoVerificados, extraerUrls, reemplazarMarca } from "./proteccion.js";
 import type {
   EjecutorTools,
   LlamadaEjecutada,
@@ -165,21 +166,24 @@ function serializar(r: ResultadoEjecucionTool): string {
   return s.length <= MAX_CARACTERES_RESULTADO ? s : `${s.slice(0, MAX_CARACTERES_RESULTADO)}…`;
 }
 
-const URL_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
+/** Strings de un resultado del motor (recursivo), de donde salen las únicas URLs que el bot puede repetir. */
+function strings(valor: unknown, acc: string[]): void {
+  if (typeof valor === "string") acc.push(valor);
+  else if (Array.isArray(valor)) for (const v of valor) strings(v, acc);
+  else if (valor && typeof valor === "object")
+    for (const v of Object.values(valor)) strings(v, acc);
+}
 
 /** Marca blanca y links: el texto al cliente nunca nombra a Turnia ni trae links que no vinieron del motor. */
 function proteger(
   texto: string,
   nombreNegocio: string,
-  resultados: string[],
+  urlsMotor: Set<string>,
 ): { texto: string; error?: "enlace_no_verificado" } {
-  const permitidos = resultados.join("\n");
-  for (const url of texto.match(URL_RE) ?? []) {
-    if (!permitidos.includes(url.replace(/[.,;:!?]+$/, ""))) {
-      return { texto: TEXTO_ENLACE_NO_VERIFICADO, error: "enlace_no_verificado" };
-    }
+  if (enlacesNoVerificados(texto, urlsMotor).length > 0) {
+    return { texto: TEXTO_ENLACE_NO_VERIFICADO, error: "enlace_no_verificado" };
   }
-  return { texto: texto.replace(/turnia/gi, nombreNegocio) };
+  return { texto: reemplazarMarca(texto, nombreNegocio) };
 }
 
 /**
@@ -202,12 +206,12 @@ export async function botNegocio(op: OpcionesBot): Promise<ResultadoBot> {
   ];
 
   const trazas: LlamadaEjecutada[] = [];
-  const textosResultado: string[] = [];
+  const urlsMotor = new Set<string>();
   let reparaciones = 0;
   let ejecutadas = 0;
 
   const cerrar = (texto: string, extra: Partial<ResultadoBot> = {}): ResultadoBot => {
-    const p = proteger(texto, op.negocio.nombre, textosResultado);
+    const p = proteger(texto, op.negocio.nombre, urlsMotor);
     return { texto: p.texto, llamadas: trazas, ...(p.error ? { error: p.error } : {}), ...extra };
   };
   const fallo = (error: ResultadoBot["error"], errores?: string[]): ResultadoBot => ({
@@ -285,7 +289,9 @@ export async function botNegocio(op: OpcionesBot): Promise<ResultadoBot> {
       }
       trazas.push({ nombre: llamada.nombre, args: llamada.args, resultado });
       const serializado = serializar(resultado);
-      textosResultado.push(serializado);
+      const textos: string[] = [];
+      strings([resultado.mensaje, resultado.datos], textos);
+      for (const t of textos) for (const u of extraerUrls(t)) urlsMotor.add(u);
       const slot = resultados[i];
       if (slot) slot.resultado = serializado;
 

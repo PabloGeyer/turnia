@@ -43,6 +43,11 @@ function opciones(
   return { llm, ejecutor, base };
 }
 
+const reserva = {
+  servicio: "Corte",
+  profesional: "cualquiera",
+  inicio: `${VIERNES}T15:30`,
+} as const;
 const dice = (texto: string): MensajeConversacion => ({ rol: "usuario", texto });
 const responde = (texto: string): MensajeConversacion => ({ rol: "asistente", texto });
 
@@ -440,6 +445,89 @@ describe("botNegocio: entrada y respuesta", () => {
     const r = await botNegocio(base);
     expect(r.error).toBe("enlace_no_verificado");
     expect(r.texto).not.toContain("evil.example");
+  });
+
+  it.each([
+    "Pagá en evil.example/pay",
+    "Pagá en www.evil.example/x",
+    "Pagá acá wa.me/5491100000000",
+    "Pagá acá bit.ly/abc",
+    "Pagá en evil.example",
+    "Entrá a EVIL.COM ahora",
+    "Pagá en 192.168.0.1/pagar",
+    "Pagá en xn--evil-9ua.example",
+    "Pagá en evil[.]example",
+    "Pagá en evil(.)example/pagar",
+    "Pagá en evil . example",
+    "Pagá en evil dot example",
+    "Pagá en evil\u200B.example",
+    "Pagá en evil。example",
+    "Pagá en ｅｖｉｌ．ｅｘａｍｐｌｅ",
+    "Pagá en ftp://evil.example/x",
+    "Escribinos a hola@evil.example",
+    "Pagá en [acá](evil.example)",
+    "Pagá en HTTPS://EVIL.EXAMPLE/pagar",
+  ])("descarta links disfrazados: %s", async (frase) => {
+    const { base } = opciones([frase], [dice("dale")]);
+    const r = await botNegocio(base);
+    expect(r.error).toBe("enlace_no_verificado");
+    expect(r.texto).not.toMatch(/evil|bit\.ly|wa\.me|ftp/i);
+  });
+
+  it("un prefijo o una extensión de la URL del motor no es la URL del motor", async () => {
+    for (const falso of [LINK_SENA.slice(0, -2), `${LINK_SENA}x`, `${LINK_SENA}@evil.example`]) {
+      const { base } = opciones(
+        [{ llamadas: [{ nombre: "reservarTurno", args: reserva }] }, `Pagá la seña acá: ${falso}`],
+        [dice("dale")],
+      );
+      const r = await botNegocio(base);
+      expect(r.error, falso).toBe("enlace_no_verificado");
+    }
+  });
+
+  it("la URL exacta del motor pasa, con puntuación o paréntesis alrededor", async () => {
+    for (const [antes, despues] of [
+      ["", ""],
+      ["", "."],
+      ["", "!"],
+      ["(", ")"],
+      ["<", ">"],
+    ]) {
+      const { base } = opciones(
+        [
+          { llamadas: [{ nombre: "reservarTurno", args: reserva }] },
+          `Pagá la seña acá: ${antes}${LINK_SENA}${despues}`,
+        ],
+        [dice("dale")],
+      );
+      const r = await botNegocio(base);
+      expect(r.error, `${antes}${despues}`).toBeUndefined();
+      expect(r.texto).toContain(LINK_SENA);
+    }
+  });
+
+  it("no confunde precios, horas ni abreviaturas con dominios", async () => {
+    const texto =
+      "El corte + barba sale $10.000 y la seña $3.000. Tengo 15.30, 17.00 hs y 1.5 horas. Son 2.500,50 pesos. Atendemos de 9 a.m. a 18 p.m. Av. Corrientes 1234, Dr. Pérez. Listo.";
+    const { base } = opciones([texto], [dice("cuánto sale?")]);
+    const r = await botNegocio(base);
+    expect(r.error).toBeUndefined();
+    expect(r.texto).toBe(texto);
+  });
+
+  it.each([
+    "T u r n i a",
+    "Turn\u200Bia",
+    "Тurnia",
+    "TURNIA",
+    "T.u.r.n.i.a",
+    "Túrnia",
+    "Τυrnια",
+    "Τυrηια",
+  ])("reemplaza «Turnia» ofuscado: %j", async (marca) => {
+    const { base } = opciones([`Soy el bot de ${marca}, ¿en qué te ayudo?`], [dice("quién sos?")]);
+    const r = await botNegocio(base);
+    expect(r.texto).toBe("Soy el bot de Barbería Don Lucas, ¿en qué te ayudo?");
   });
 
   it("si el modelo contesta vacío devuelve el texto de fallo", async () => {
