@@ -1,3 +1,4 @@
+import { normalizarTelefonoAR } from "@turnia/core";
 import { and, desc, eq, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { sqlstateDe, type TenantContext } from "./reservas.js";
@@ -54,9 +55,15 @@ export function traducirErrorCliente(error: unknown): unknown {
   return error;
 }
 
-/** E.164 as the bot stores it: "+" and 8–15 digits, no leading zero. (Phone normalization lives in `@turnia/core`.) */
+/**
+ * E.164 as stored: Argentine numbers in any common spelling go through core's `normalizarTelefonoAR` (one canonical
+ * `+549…` per person); any other country must already be E.164 ("+" and 8–15 digits, no leading zero), which is
+ * exactly what the `cliente_telefono_check` constraint accepts.
+ */
 export function validarTelefonoE164(valor: unknown): string | null {
   if (typeof valor !== "string") return null;
+  const ar = normalizarTelefonoAR(valor);
+  if (ar.ok) return ar.e164;
   const t = valor.trim();
   return /^\+[1-9][0-9]{7,14}$/.test(t) ? t : null;
 }

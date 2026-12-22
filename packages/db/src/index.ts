@@ -1,3 +1,9 @@
+export {
+  asegurarUsuarioBot,
+  type BotUsuarioCodigo,
+  BotUsuarioError,
+  emailDelBot,
+} from "./bot-usuario.js";
 export { createDb, getAuthDatabaseUrl, getDatabaseUrl } from "./client.js";
 export {
   actualizarNombreCliente,

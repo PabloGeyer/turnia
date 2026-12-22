@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { VENTANA_SERVICIO_MS, ventanaAbierta as ventanaAbiertaCore } from "@turnia/core";
 import { and, eq, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import {
@@ -30,8 +31,8 @@ type Db = NodePgDatabase<typeof schema>;
  * `registrarMensajeSaliente` devuelva `enviar: true`.
  */
 
-/** Ventana de 24 h para texto libre (Meta). Fuera de ella solo se envían plantillas. Se unificará con `@turnia/core` (T1). */
-export const VENTANA_MENSAJES_MS = 24 * 3_600_000;
+/** Ventana de 24 h para texto libre (Meta): la constante de `@turnia/core`, no una copia. */
+export const VENTANA_MENSAJES_MS = VENTANA_SERVICIO_MS;
 export const MENSAJE_CONTENIDO_MAX = 4096;
 export const WA_MESSAGE_ID_MAX = 256;
 const MOTIVO_REGEX = /^[a-z0-9_]{1,100}$/;
@@ -348,7 +349,7 @@ export async function registrarMensajeSaliente(
 
 /** La ventana está abierta mientras no pasen 24 h completas desde el último mensaje del cliente. */
 function ventanaAbierta(ultimo: Date | null, ahora: Date): boolean {
-  return ultimo !== null && ahora.getTime() - ultimo.getTime() < VENTANA_MENSAJES_MS;
+  return ventanaAbiertaCore({ ultimoMensajeClienteEn: ultimo, ahora });
 }
 
 const ESTADOS_ENVIO_FINALES: readonly string[] = [

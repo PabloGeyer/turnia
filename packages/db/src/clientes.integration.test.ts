@@ -105,14 +105,8 @@ describe("obtenerOCrearCliente (worker): idempotente y por negocio (S9)", () => 
 
   it("rechaza teléfonos que no son E.164 y nombres inválidos sin guardar nada", async () => {
     const t = await env.crearTenant();
-    for (const telefono of [
-      "5491155550000",
-      "+0123456789",
-      "+54 9 11 5555",
-      "+54911",
-      "",
-      "+5491155550000x",
-    ]) {
+    // "5491155550000" (el wa_id de WhatsApp, sin «+») ya no se rechaza: core lo normaliza a "+5491155550000".
+    for (const telefono of ["+0123456789", "+54 9 11 5555", "+54911", "", "+5491155550000x"]) {
       await expect(
         obtenerOCrearCliente(env.workerDb, { negocioId: t.negocioId, telefono, ahora: AHORA }),
       ).rejects.toMatchObject({ codigo: "datos_invalidos" });

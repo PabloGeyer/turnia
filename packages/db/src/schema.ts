@@ -7,6 +7,7 @@ import {
   foreignKey,
   index,
   integer,
+  jsonb,
   pgEnum,
   pgTable,
   primaryKey,
@@ -148,11 +149,18 @@ export const configTurnos = pgTable(
     senaReembolsableHastaHoras: integer("sena_reembolsable_hasta_horas").notNull().default(24),
     // Fase 4 (S6): minutos que un turno `pendiente_sena` conserva el horario antes de liberarse.
     senaPlazoPagoMinutos: integer("sena_plazo_pago_minutos").notNull().default(30),
+    // Fase 5 (S8): info del negocio para el bot (`InfoNegocioConfig` de core). NULL = sin cargar (infoVacia).
+    // La forma la valida el esquema de core en la app; la base solo exige un objeto acotado.
+    info: jsonb("info"),
   },
   (table) => [
     check("config_turnos_anticipacion_min_check", sql`${table.anticipacionMinMinutos} >= 0`),
     check("config_turnos_anticipacion_max_check", sql`${table.anticipacionMaxDias} >= 0`),
     check("config_turnos_reembolso_check", sql`${table.senaReembolsableHastaHoras} >= 0`),
+    check(
+      "config_turnos_info_check",
+      sql`${table.info} IS NULL OR (jsonb_typeof(${table.info}) = 'object' AND octet_length(${table.info}::text) <= 65536)`,
+    ),
     check("config_turnos_sena_plazo_check", sql`${table.senaPlazoPagoMinutos} BETWEEN 5 AND 1440`),
     check(
       "config_turnos_sena_check",

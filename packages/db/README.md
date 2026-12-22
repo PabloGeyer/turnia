@@ -519,14 +519,14 @@ en las dos direcciones y 20 repeticiones en paralelo de cada carrera.
 ya en `bot` → `ya_en_bot`. `responderComoPersona` (cualquier miembro, con la conversación en `humano`) → `no_esta_en_humano` / `fuera_de_ventana`.
 
 **Ventana de 24 h.** `registrarMensajeSaliente` y `responderComoPersona` rechazan texto libre (`texto`, `link_sena`) si `ahora - ultimo_mensaje_cliente_at >= 24 h` (justo a las 24 h ya está cerrada) o si el cliente nunca
-escribió; solo `plantilla` pasa. La constante `VENTANA_MENSAJES_MS` está duplicada con la regla pura de `@turnia/core` (T1) y la validación de teléfono E.164 con la normalización de core: unificar
-cuando T1 se mergee. `ahora` lo aporta quien llama.
+escribió; solo `plantilla` pasa. `VENTANA_MENSAJES_MS` **es** `VENTANA_SERVICIO_MS` de `@turnia/core` y la decisión sale de su `ventanaAbierta` (con su tolerancia de 5 min a relojes
+adelantados); `validarTelefonoE164` pasa primero por `normalizarTelefonoAR` de core (el `wa_id` sin «+», `011 15…` y `+54 9…` dan el mismo cliente) y solo
+acepta otros países si ya vienen en E.164 (lo que exige `cliente_telefono_check`). `src/core-sync.integration.test.ts` lo fija. `ahora` lo aporta quien llama.
 
 **Bandeja (panel).** `listarConversaciones(db, ctx, { estado?, limite? })` (más reciente primero, con cliente y último mensaje, sin clientes borrados) y `obtenerConversacion(db, ctx, id, { limiteMensajes? })`
 (últimos N mensajes en orden). El worker lee el historial con `listarMensajesRecientes`.
 
-**Preguntas abiertas para T5.** (1) El bot actúa con "las tools del motor" (`reservarTurno`, `cancelarTurno`…), que corren como `turnia_app` bajo `withTenant` y exigen un `usuarioId` miembro:
-hace falta decidir qué identidad usa el bot (p. ej. un usuario de servicio miembro de cada negocio) o agregar variantes para el worker. (2) El historial completo de mensajes (`contenido`) lo lee el worker con el mismo
+**Preguntas abiertas para T5.** (1) Resuelta: el bot usa el usuario de servicio del negocio (ver "Identidad del bot"). (2) El historial completo de mensajes (`contenido`) lo lee el worker con el mismo
 rol que ya ve tokens: es el modelo aceptado (ver "Worker comprometido" en Pagos).
 
 **Riesgos aceptados.** El worker comprometido puede escribir mensajes del bot, derivar conversaciones y leer el token cifrado de WhatsApp (sin la clave no lo descifra); no puede devolver el control al bot ni
@@ -534,6 +534,31 @@ escribir como persona ni cambiar teléfonos. Un owner puede borrar a cualquier c
 
 Tests: `src/clientes.integration.test.ts`, `src/conversaciones.integration.test.ts`, `src/wa-cuenta.integration.test.ts` y `src/clientes.migracion0014.integration.test.ts` (migra 0000→0013, siembra,
 aplica la 0014, compara el catálogo con una base nueva y verifica que `drizzle-kit generate` no encuentra cambios). Setup compartido en `src/test-harness.ts` (no se publica).
+
+### Identidad del bot (integración Fase 5, migración `0015_config_info_bot.sql`)
+
+El motor corre como `turnia_app` bajo `withTenant` y exige un `usuarioId` miembro. El bot usa un **usuario de servicio "Bot" por negocio**:
+`usuario` con email `bot+<negocioId>@turnia.invalid` (dominio que nunca recibe correo) y nombre `Bot`, más `membresia` con rol **`staff`**. Hereda todos los
+guards del staff: no aplica configuración (`solo_owner`), no borra clientes, no ve otro negocio. `asegurarUsuarioBot(db, negocioId)` (worker) devuelve su
+`usuarioId`, creándolo si falta; es idempotente, también en paralelo.
+
+- **No puede iniciar sesión:** no tiene fila en `account` (ni password ni proveedor) ni sesiones, y el email nunca está verificado; Better Auth no tiene con qué
+  autenticarlo (credenciales y magic link/reset necesitan correo, que `.invalid` no recibe). Los tests lo comprueban a nivel de base; un test de
+  sign-in real con Better Auth pertenece a `apps/web` (este paquete no depende de él).
+- **El worker no crea usuarios ni membresías arbitrarios:** la única vía es `public.asegurar_usuario_bot(p_negocio_id uuid)`, `SECURITY DEFINER`
+  (`search_path = pg_catalog, public, pg_temp`, `row_security = off`), `REVOKE ALL FROM PUBLIC`, `EXECUTE` solo `turnia_worker`. No recibe email ni rol: solo
+  puede crear/devolver el Bot de un negocio que existe, siempre `staff`. El worker sigue sin grants sobre `usuario` ni `membresia`.
+- **Nadie lo promueve ni lo reparte:** el trigger `membresia_bot_acotada` (DEFINER) rechaza que un usuario con email de Bot tenga otro rol que `staff` o
+  pertenezca a otro negocio (`23514`), también para owners y SQL directo. El trigger `usuario_email_reservado` impide que los roles de la app
+  (`turnia_auth`, `turnia_app`, `turnia_worker`) registren o renombren un usuario con un email reservado (nadie puede "ocupar" el Bot de un negocio antes de que
+  exista); si aun así existiera con cuenta o sesión, la función no lo adopta (`usuario_bot_invalido`).
+- **`membresia_conserva_owner` no cambia:** el Bot es `staff`, no cuenta como owner; un owner puede sacarlo del negocio y se recrea al pedirlo de nuevo.
+- **Listas de personas:** hoy no hay listado de miembros en el producto. Un miembro sí ve la fila de `membresia` del Bot (es staff) pero no su `usuario`
+  (RLS: solo la propia fila); quien arme un listado de equipo debe excluir los emails que cumplen `^bot\+<uuid>@turnia\.invalid$` (`emailDelBot`).
+- **Riesgo aceptado:** un worker comprometido puede actuar como el Bot de cualquier negocio (reservar/cancelar turnos como staff); es el mismo alcance que ya tenía
+  con pagos y mensajes. La atribución de `usuario_id` en `mensaje` y `conversacion` sigue siendo solo de personas (el bot escribe como `autor = 'bot'`).
+
+Tests: `src/bot-usuario.integration.test.ts`.
 
 ## Configuración (Fase 3 · T2)
 
@@ -586,6 +611,15 @@ ambos al calcular la disponibilidad. La migración levanta `FORCE ROW LEVEL SECU
 **Bloqueos.** Se guardan como instantes en la zona del negocio: `"AAAA-MM-DD"` es el día completo (desde las
 00:00 hasta las 00:00 del día siguiente) y `"AAAA-MM-DDTHH:MM"` un tramo con hora. Identidad: profesional +
 desde + hasta (el motivo se actualiza). Los bloqueos que la propuesta no incluye se borran.
+
+**Info del negocio (Fase 5 · S8, migración 0015).** `ConfigNegocio.info` (dirección, cómo llegar, medios de pago, datos útiles) se guarda en
+`config_turnos.info` (`jsonb`, `NULL` = sin cargar). Se eligió una columna jsonb y no tablas normalizadas porque la info es un documento chico que se
+reemplaza entero, la forma exacta ya la valida `InfoNegocioSchema` de `@turnia/core` (una sola fuente de verdad, sin duplicar sus reglas en CHECKs) y
+entra en la misma fila, transacción y hash de versión que el resto de `config_turnos`. La base solo exige `CHECK config_turnos_info_check` (objeto
+JSON de hasta 64 KB). Forma canónica: medios de pago en el orden de la lista cerrada, `datosUtiles` por pregunta; una info vacía equivale a ausente (`leerConfig`
+no la devuelve y la versión es la misma que sin info). `aplicarConfig` la valida con el esquema de core (`propuesta_invalida` con mensajes en español, sin
+escribir nada), solo para owners; una propuesta sin `info` borra la guardada. Una info corrupta en la base (editada a mano) da `error_base`.
+Tests: `src/config-info.integration.test.ts` (incluye el upgrade 0014 → 0015 con datos).
 
 Un `leerConfig`/`aplicarConfig` con un `usuarioId` o `negocioId` que no es UUID devuelve `sin_acceso`.
 
