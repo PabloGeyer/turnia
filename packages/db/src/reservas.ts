@@ -48,6 +48,10 @@ export type ReservaCodigo =
   | "turno_ya_cancelado"
   | "turno_no_cancelable"
   | "turno_pasado"
+  /** Marking attendance (Fase 6): the turno is not `reservado` (cancelado, pendiente_sena, or already marked the other way). */
+  | "turno_no_marcable"
+  /** Marking attendance (Fase 6): the turno has not started yet. */
+  | "turno_futuro"
   /** The database guards (trigger on turno) rejected a write the app thought valid, e.g. the servicio changed mid-booking. */
   | "reserva_invalida"
   /** Any other database error during the write; details are withheld (they can carry client data). */

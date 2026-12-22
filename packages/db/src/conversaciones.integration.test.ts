@@ -1172,7 +1172,11 @@ describe("bandeja: listar y leer conversaciones (miembros, aislado por negocio)"
       await env.asWorker("select 1 from mensaje where conversacion_id = $1", [e.conversacionId]),
     ).toHaveLength(1);
     expect(await sqlstate(env.asWorker("select email from usuario limit 1"))).toBe("42501");
-    expect(await sqlstate(env.asWorker("select nombre from profesional limit 1"))).toBe("42501");
+    // Fase 6: del profesional el worker lee solo (id, negocio_id, nombre); el resto de sus columnas y de servicio sigue vedado.
+    expect(await sqlstate(env.asWorker("select dias_franco from profesional limit 1"))).toBe(
+      "42501",
+    );
+    expect(await sqlstate(env.asWorker("select duracion_min from servicio limit 1"))).toBe("42501");
   });
 });
 

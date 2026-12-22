@@ -514,7 +514,7 @@ describe("turno ↔ cliente (cliente_id opcional)", () => {
     ).toBe("23503");
   });
 
-  it("el worker puede leer turno.cliente_id pero sigue sin ver nombre ni teléfono del turno", async () => {
+  it("el worker puede leer turno.cliente_id pero sigue sin ver el teléfono del turno (el nombre sí desde la Fase 6)", async () => {
     const t = await env.crearTenant();
     const { servicioId } = await sembrar(t);
     const { cliente } = await obtenerOCrearClienteDelNegocio(env.appDb, ctxOwner(t), {
@@ -532,9 +532,11 @@ describe("turno ↔ cliente (cliente_id opcional)", () => {
     expect(
       (await env.asWorker("select cliente_id from turno where id = $1", [turno.id]))[0]?.cliente_id,
     ).toBe(cliente.id);
+    // Fase 6: el resumen del día nombra al cliente del turno, así que `cliente_nombre` (solo el nombre) se lee; el teléfono no.
     expect(
-      await sqlstate(env.asWorker("select cliente_nombre from turno where id = $1", [turno.id])),
-    ).toBe("42501");
+      (await env.asWorker("select cliente_nombre from turno where id = $1", [turno.id]))[0]
+        ?.cliente_nombre,
+    ).toBe("C");
     expect(
       await sqlstate(env.asWorker("select cliente_telefono from turno where id = $1", [turno.id])),
     ).toBe("42501");

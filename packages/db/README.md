@@ -633,6 +633,87 @@ Un `leerConfig`/`aplicarConfig` con un `usuarioId` o `negocioId` que no es UUID 
 Tests: `src/config.integration.test.ts` y `src/config.migracion.integration.test.ts` (migración sobre datos
 de la 0010: backfill, migrador dueño no superusuario, migrador sin permisos).
 
+## Panel y alertas (Fase 6 · T2)
+
+Alertas por WhatsApp al celular del dueño, recordatorios del día anterior, "¿Vino?" y los datos para las métricas (migración
+`0019_panel_alertas.sql`; repositorio en `src/alertas.ts` y `src/panel.ts`, exportado desde `@turnia/db`). Sin Meta todavía: la base y estas funciones
+no mandan nada; quien las llama (web, worker) encola y envía. Como la 0018 ya está en main no se editó ninguna migración anterior: tablas nuevas, un
+índice nuevo y grants nuevos. **Instantes:** `ahora` lo aporta quien llama (la base no tiene reloj), **salvo la verificación del celular**, que usa el reloj
+de la base a propósito (ver abajo). Todas las tablas nuevas tienen RLS `ENABLE` + `FORCE`.
+
+**Esquema.**
+
+| Tabla | Contenido |
+|---|---|
+| `alertas_negocio` | 1:1 con `negocio` (la fila se crea al primer guardado; sin fila rigen los valores por defecto). Toggles `sena_recibida`, `turno_cancelado`, `resumen_diario` (+ `resumen_diario_hora`), `resumen_semanal` (+ `_dia` 0 = domingo … 6, + `_hora`), `algo_anda_mal`, más `recordatorio_hora` (S8: hora local del recordatorio, 10 por defecto; no estaba en el pedido pero S8 la hace configurable). Horas 0–23 con CHECK. `celular_dueno` (E.164, CHECK), `celular_verificado_at` y el código en curso: `codigo_hash` (HMAC-SHA256 hex, 64), `codigo_expira_at`, `codigo_intentos` (0–5), `codigo_pedido_at`. Defaults: seña, cancelación y "algo anda mal" activos; resumen diario activo a las 8; semanal apagado (lunes 9). |
+| `notificacion_enviada` | `negocio_id`, `tipo` (`recordatorio`, `sena_recibida`, `turno_cancelado`, `resumen_diario`, `resumen_semanal`, `algo_anda_mal`, `verificacion`), `clave` (1–200: id del turno, fecha local `AAAA-MM-DD`, id del pago, `claveEnvio` de la verificación…), `enviado_at`. `UNIQUE (negocio_id, tipo, clave)`. |
+| `confirmacion_turno` | `turno_id` (PK; FK compuesta `(turno_id, negocio_id)`), `negocio_id`, `confirmado_at`: el cliente tocó "Confirmo" en el recordatorio. Se eligió una tabla aparte y no una columna de `turno` para no tocar la máquina de estados de `turno_validar()` (el turno sigue `reservado`: no existe un estado "confirmado"). |
+| `turno_reservado_fin_idx` | Índice parcial sobre `turno(fin) WHERE estado = 'reservado'` para el autocompletado. |
+
+**Permisos** (grants por columna; los `INSERT` del código nombran sus columnas):
+
+| Tabla | `turnia_app` | `turnia_worker` |
+|---|---|---|
+| `alertas_negocio` | **Solo owners** del negocio activo (política `es_owner`): `SELECT` de todo menos el código; `INSERT`/`UPDATE` de toggles, horas y `celular_dueno`. El staff ve 0 filas y recibe `42501` al escribir. **Nadie** tiene grant sobre `codigo_hash`, `codigo_expira_at`, `codigo_intentos`, `codigo_pedido_at` ni `celular_verificado_at` (ni el owner: si leyera el hash adivinaría offline los 6 dígitos y "verificaría" un celular que no tiene). Sin `DELETE`. | `SELECT` de preferencias, `celular_dueno` y `celular_verificado_at`; **nunca** el código. No escribe. |
+| `notificacion_enviada` | `SELECT` (miembros, solo su negocio); sin escritura. | `SELECT` e `INSERT (negocio_id, tipo, clave, enviado_at)`; sin `UPDATE` ni `DELETE` (una clave reclamada no se reabre). |
+| `confirmacion_turno` | `SELECT` (miembros). | `SELECT` e `INSERT`; el trigger `confirmacion_turno_validar` exige un turno `reservado` de ese negocio (`confirmacion_turno_reservado`, `23514`). |
+| otras (nuevos grants del worker) | — | `config_turnos (negocio_id, zona_horaria)` (la hora local de cada negocio), `profesional (id, negocio_id, nombre)` y `turno (cliente_nombre)` (resumen del día). Sigue sin ver `precio`, `cliente_telefono`, `ocupado_hasta` ni `created_at` del turno. |
+
+**Preferencias (S3, S7).** `leerAlertas(db, ctx)` → `{ preferencias, celular, celularVerificadoAt, celularVerificado }` para cualquier miembro: las
+preferencias salen de la función definer `alertas_preferencias()` (el staff las ve; sin fila devuelve los defaults) y el celular solo lo ve el owner (`null`
+para el staff, que únicamente sabe si está verificado). `guardarAlertas(db, ctx, cambios)` (owner; `solo_owner` para el staff) guarda solo los campos que
+vienen, valida horas, día y celular (se normaliza con `validarTelefonoE164`) y devuelve lo guardado. Un trigger (`alertas_negocio_validar`) **reinicia la
+verificación y el código en curso cuando cambia el celular** (también al quitarlo); guardar el mismo número no. `codigo_pedido_at` se conserva: cambiar de
+número no salta la espera entre pedidos.
+
+**Verificación del celular (S6).** Dos funciones `SECURITY DEFINER` (`search_path = pg_catalog, public, pg_temp`, `row_security = off`, `REVOKE ALL FROM PUBLIC`,
+`EXECUTE` solo `turnia_app`; el worker no las ejecuta) son la única vía que escribe el código:
+
+- `pedirVerificacionCelular(db, ctx, { secreto? })` (owner): genera un código de 6 dígitos (`crypto.randomInt`), guarda **solo** `HMAC-SHA256(secreto, "<negocioId>:<celular>:<código>")` con vencimiento a **10 min**
+  y un máximo de **5 intentos**, y **devuelve** `{ codigo, celular, expiraAt, pedidoAt, claveEnvio }`. Diseño: el código viaja a quien llama (la web), que lo encola para que el **worker** lo mande por el
+  WhatsApp del negocio (`reclamarNotificacion` con tipo `verificacion` y `claveEnvio`); el worker nunca lee el hash. Sin celular → `sin_celular`; ya verificado → `ya_verificado`; un pedido cada 60 s
+  (`demasiado_pronto`, cada pedido cuesta un mensaje). El job que lleva el código no debe loguearlo.
+- `confirmarCelular(db, ctx, codigo, { secreto? })` (owner): bajo `FOR UPDATE` de la fila (los intentos en paralelo se serializan: 12 simultáneos dan exactamente 5 `codigo_incorrecto` y el resto
+  `intentos_agotados`), **cuenta el intento antes de comparar** y compara los hashes en la base **sin cortocircuito** (`comparar_constante`, recorre todos los caracteres). El resultado se **devuelve** desde la función
+  (si lanzara, el rollback desharía el conteo) y recién después se traduce a `AlertasError`: `codigo_incorrecto` (con `intentosRestantes`), `codigo_expirado`, `intentos_agotados`, `sin_codigo`. Con éxito fija
+  `celular_verificado_at` y borra el código. Un código con formato inválido es `datos_invalidos` y no gasta intento. Un código vencido o agotado se reemplaza pidiendo otro (reinicia los intentos).
+- **El reloj es el de la base** (`now()` del pedido y de la confirmación), a diferencia del resto del paquete: son decisiones de seguridad y no queremos que un owner con SQL propio pueda pasar un `ahora` falso
+  para alargar el vencimiento o saltear la espera. Los tests mueven `codigo_expira_at`/`codigo_pedido_at` con SQL de administrador.
+- **Límite conocido:** 6 dígitos son 10⁶ combinaciones; con el hash a la vista se adivinan al instante. Por eso el hash no lo lee ningún rol de la app y, **en producción, `secreto` debe ser un secreto del servidor** (el mismo al pedir y al confirmar:
+  con él, ni quien lea la base puede adivinar el código). Sin secreto el hash igual está atado al negocio y al celular. El código en claro pasa por la cola de jobs (Redis): tratarlo como dato sensible de vida corta.
+
+**Una sola vez (S3, S8).** `reclamarNotificacion(db, { negocioId, tipo, clave, ahora })` (worker) → `{ nuevo }`: `INSERT … ON CONFLICT DO NOTHING` sobre `UNIQUE (negocio_id, tipo, clave)`. Con cientos de reclamos
+simultáneos exactamente uno recibe `nuevo: true` (test con 20). Semántica **"como máximo una vez"**: reclamar **antes** de enviar y enviar solo si `nuevo`; si el envío falla definitivamente la fila ya está
+(el job no reintenta solo; una alerta perdida es mejor que un mensaje de pago duplicado). `notificacionEnviada(db, clave)` consulta sin escribir. Claves sugeridas: `recordatorio` = id del turno (`claveRecordatorio`),
+`resumen_diario` = fecha local del negocio, `resumen_semanal` = fecha del lunes, `sena_recibida` = id del pago, `turno_cancelado` = id del turno, `algo_anda_mal` = `<causa>:<fecha>`, `verificacion` = `claveEnvio`.
+
+**Marcar "¿Vino?" y autocompletado (S9).**
+
+- `marcarAsistencia(db, ctx, { turnoId, estado: "completado" | "ausente", ahora })` (cualquier miembro, `turnia_app` bajo RLS; **la firma lleva `ahora`** porque "pasado" se decide con el reloj inyectado):
+  solo `reservado` del negocio activo que ya empezó (`inicio <= ahora`; uno que empieza justo ahora se puede marcar). Errores `ReservaError`: `turno_no_encontrado` (inexistente, de otro negocio o sin ser miembro), `turno_futuro`, `turno_no_marcable`
+  (cancelado, `pendiente_sena` o ya marcado al revés; `ReservaCodigo` suma esos dos códigos). Repetir la misma marca es idempotente (`cambio: false`). `completado` y `ausente` son finales (`turno_validar`, sin cambios). No toca pagos: la seña de un ausente se queda en el negocio.
+  La base **no** impide que un miembro con SQL propio marque un turno futuro (no tiene reloj); el camino soportado es esta función.
+- `autocompletarVencidos(db, { ahora, limite })` (worker) → `{ completados: [{ turnoId, negocioId }], hayMas }`: pasa a `completado` los `reservado` con `fin + 48 h <= ahora` (**exactamente 48 h ya cuenta**, un milisegundo menos no; `AUTOCOMPLETAR_HORAS`), por lotes de `limite` (1–1000), más viejos primero,
+  `FOR UPDATE SKIP LOCKED` (corridas simultáneas y una persona marcando el mismo turno no se pisan: gana una; la otra recibe `turno_no_marcable` o el turno ya no aparece). Nunca toca `pendiente_sena`, `cancelado`, `completado` ni `ausente`. Repetir mientras `hayMas`.
+
+**Recordatorios (S8).** `turnosParaRecordar(db, { desde, hasta, limite? })` (worker): turnos `reservado` con inicio en `[desde, hasta)` de clientes no borrados **que todavía no tienen su `notificacion_enviada` de tipo `recordatorio` con clave = id del turno**, por inicio, con lo que el job necesita: cliente (id,
+teléfono, nombre), `conversacionId` (nulo si el cliente aún no escribió) y `ultimoMensajeClienteAt` (decide texto libre o plantilla), nombres de servicio, profesional y negocio, `zonaHoraria` y `recordatorioHora`. Solo turnos con `cliente_id` (los cargados a mano sin cliente no tienen un teléfono confiable).
+El teléfono sale de `cliente`, no de `turno` (el worker sigue sin `turno.cliente_telefono`). Un turno ya confirmado igual se recuerda. La respuesta del cliente:
+`registrarConfirmacionRecordatorio(db, { turnoId, clienteId, ahora })` → `confirmado | ya_confirmado | turno_no_reservado | turno_no_encontrado` (**exige el `clienteId` de la conversación**: el id del turno viaja en el botón y no es una credencial; bloquea el turno `FOR UPDATE` como el resto de los caminos). **Cancelar** es el `cancelarTurno` de siempre con
+`quienCancela: "cliente"` llamado como el Bot (regla de seña de S8 incluida); no hay función nueva.
+
+**Lecturas del worker para los jobs.** `leerAlertasDelNegocio(db, negocioId)` (preferencias, celular, `celularVerificado`, zona; **solo se le escribe al celular si está verificado**) y `listarNegociosParaResumenes(db, { limite, despuesDe? })` (negocios con celular verificado y algún resumen activo, por id; el job decide con
+`zonaHoraria` si ya es la hora). `leerResumenDelDia(db, { negocioId, desde, hasta })` → `{ negocioNombre, turnos (reservados del día con cliente, servicio, profesional y `confirmado`, hasta 200), pendientesSena, hayMas }`, o `null` si el negocio no existe; el día local lo calcula quien llama.
+
+**Métricas (S2, S10).** `leerDatosMetricas(db, ctx, { desde, hasta })` (cualquier miembro, `turnia_app` bajo RLS; un negocio ajeno o un no miembro recibe todo vacío; rango máximo 400 días) devuelve **datos crudos, sin calcular**: `turnos` (id, estado, inicio, fin, precio, senaMonto, clienteId, profesionalId, servicioId) que empiezan en el
+rango; `pagos` aprobados o reembolsados con su aprobación o reembolso en el rango (monto, estado, `aprobadoAt`, `reembolsadoAt`, `reembolsoMotivo`); `franjas`, `bloqueos` que se solapan, `feriados` (±1 día), `profesionales` (activo, `diasFranco`, `horariosPropios`) y `config` (zona, `atiendeFeriados`) para la capacidad; y
+`clientesPrimerTurno` (el primer turno reservado/completado/ausente de cada cliente con turnos en el rango, mirando **toda** la historia, para separar nuevos de recurrentes sin traer años de turnos). Los tipos son locales: `@turnia/core` define su forma de entrada en T1 y la integración mapea estos campos.
+
+**Riesgos aceptados.** Un worker comprometido puede reclamar (o no reclamar) notificaciones, registrar confirmaciones de turnos `reservado` y leer el celular del dueño y los nombres de clientes del día; no lee el código de verificación, no verifica celulares, no escribe preferencias. Un owner puede cargar **cualquier** celular, pero solo queda verificado quien reciba el código (con el límite de 6 dígitos de arriba). `notificacion_enviada` crece sin tope (una fila por aviso): purgar lo viejo es una tarea de mantenimiento pendiente (hay un índice por `enviado_at`).
+
+Tests: `src/alertas.integration.test.ts` (matriz owner/staff/worker, verificación, una sola vez, confirmación), `src/panel.integration.test.ts` (asistencia, autocompletado, recordatorios, métricas, resumen) y `src/panel.migracion0019.integration.test.ts` (migra 0000→0018, siembra, aplica la 0019, compara el catálogo con una base nueva y verifica que
+`drizzle-kit generate` no encuentra cambios). Helpers de siembra en `src/test-harness.ts` (no se publica).
+
 ## Autenticación (Better Auth, T6)
 
 Better Auth (en `apps/web`) necesita leer `usuario` por email y gestionar sus
