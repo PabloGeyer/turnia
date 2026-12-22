@@ -96,3 +96,9 @@ export function inicioDelDia(fecha: FechaLocal, zona: string): number {
 export function fechaLocalDe(instante: number, zona: string): FechaLocal {
   return new Date(reloj(instante, zona)).toISOString().slice(0, 10);
 }
+
+/** Minutes elapsed since local midnight, as read on the wall clock (0–1439). */
+export function minutosDelDiaLocal(instante: number, zona: string): number {
+  const pared = reloj(instante, zona);
+  return Math.floor((((pared % DIA_MS) + DIA_MS) % DIA_MS) / 60_000);
+}
