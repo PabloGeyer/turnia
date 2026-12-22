@@ -274,8 +274,8 @@ export async function guardarAlertas(
 export interface OpcionesVerificacion {
   /**
    * Secreto del servidor del HMAC del código. Si no viene se lee de `ALERTAS_CODIGO_SECRET`. El MISMO valor en la web (confirma) y
-   * el worker (genera). En producción es obligatorio (mínimo 16 caracteres) y su falta es `secreto_faltante`; fuera de producción
-   * (`NODE_ENV !== "production"`) se usa un secreto fijo de desarrollo. Nunca llega a la base.
+   * el worker (genera). Es obligatorio (mínimo 16 caracteres) y su falta es `secreto_faltante`, salvo con `NODE_ENV` explícitamente `development` o
+   * `test`, donde se usa un secreto fijo de desarrollo. Nunca llega a la base.
    */
   secreto?: string;
 }
@@ -292,16 +292,17 @@ export function resolverSecretoCodigo(
 ): string {
   const dado = opciones?.secreto;
   const secreto = dado !== undefined && dado !== "" ? dado : env[CODIGO_SECRETO_ENV];
-  if (env.NODE_ENV === "production") {
-    if (secreto === undefined || secreto.length < SECRETO_LARGO_MINIMO) {
-      throw new AlertasError(
-        "secreto_faltante",
-        `${CODIGO_SECRETO_ENV} es obligatorio en producción (mínimo ${SECRETO_LARGO_MINIMO} caracteres).`,
-      );
-    }
-    return secreto;
+  // El secreto fijo de desarrollo solo rige con NODE_ENV explícitamente "development" o "test": sin definir, "staging", etc. fallan cerrado.
+  if (env.NODE_ENV === "development" || env.NODE_ENV === "test") {
+    return secreto !== undefined && secreto !== "" ? secreto : SECRETO_DESARROLLO;
   }
-  return secreto !== undefined && secreto !== "" ? secreto : SECRETO_DESARROLLO;
+  if (secreto === undefined || secreto.length < SECRETO_LARGO_MINIMO) {
+    throw new AlertasError(
+      "secreto_faltante",
+      `${CODIGO_SECRETO_ENV} es obligatorio (mínimo ${SECRETO_LARGO_MINIMO} caracteres) salvo con NODE_ENV=development o test.`,
+    );
+  }
+  return secreto;
 }
 
 /**
