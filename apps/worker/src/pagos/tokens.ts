@@ -16,6 +16,16 @@ export interface DepsPagos {
   clave: Uint8Array;
   ahora: () => Date;
   log: LogPagos;
+  /**
+   * Avisos por WhatsApp (Fase 5 · T5), si el módulo está activo: el link de la seña ya existe / la seña se acreditó. Un
+   * fallo acá NUNCA hace fallar el job de pagos (se loguea): el aviso es una consecuencia, no parte del cobro.
+   */
+  avisos?: AvisosDePagos;
+}
+
+export interface AvisosDePagos {
+  linkCreado(p: { negocioId: string; pagoId: string }): Promise<void>;
+  pagoConfirmado(p: { negocioId: string; turnoId: string }): Promise<void>;
 }
 
 /** Refresh the access token when it expires within this margin. */

@@ -1,4 +1,11 @@
 export {
+  type CatalogoBot,
+  leerCatalogoBot,
+  leerTurnoDelNegocio,
+  listarTurnosDeCliente,
+  type TurnoDeCliente,
+} from "./bot-motor.js";
+export {
   asegurarUsuarioBot,
   type BotUsuarioCodigo,
   BotUsuarioError,
@@ -6,6 +13,24 @@ export {
   emailDelBot,
   esEmailReservado,
 } from "./bot-usuario.js";
+export {
+  type ConversacionDeTurno,
+  type ConversacionParaBot,
+  type ConversacionPendiente,
+  conversacionDeTurno,
+  type EntrantePendiente,
+  guardarTranscripcion,
+  leerConversacionParaBot,
+  leerMensajePersona,
+  listarConversacionesPendientes,
+  listarEntrantesPendientes,
+  listarPersonasPendientes,
+  listarSalientesPendientes,
+  marcarMensajesAtendidos,
+  type PersonaPendiente,
+  registrarEstadoEntrega,
+  type SalientePendiente,
+} from "./bot-worker.js";
 export { createDb, getAuthDatabaseUrl, getDatabaseUrl } from "./client.js";
 export {
   actualizarNombreCliente,
@@ -37,6 +62,7 @@ export {
   versionDe,
 } from "./config.js";
 export {
+  CLAVE_ENVIO_MAX,
   type ConversacionCodigo,
   type ConversacionDetalle,
   ConversacionError,
@@ -49,6 +75,7 @@ export {
   hashWaMessageId,
   listarConversaciones,
   listarMensajesRecientes,
+  MENSAJE_CONTENIDO_MAX,
   type MensajeEntranteInput,
   type MensajeEntranteResultado,
   type MensajeSalienteResultado,
@@ -137,6 +164,10 @@ export {
 } from "./reservas.js";
 export * as schema from "./schema.js";
 export { assertUuid, withTenant, withUsuario } from "./tenant.js";
+export {
+  listarTurnosDelClienteParaPanel,
+  type TurnoDelClienteParaPanel,
+} from "./turnos-cliente.js";
 export {
   conectarWaCuenta,
   desconectarWaCuenta,

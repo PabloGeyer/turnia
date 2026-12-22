@@ -15,6 +15,7 @@
     "@turnia/core": "workspace:*",
     "@turnia/db": "workspace:*",
     "@turnia/pagos": "workspace:*",
+    "@turnia/whatsapp": "workspace:*",
     "better-auth": "catalog:",
     "bullmq": "catalog:",
     "ioredis": "catalog:",

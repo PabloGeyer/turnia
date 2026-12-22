@@ -281,6 +281,9 @@ importers:
       '@turnia/pagos':
         specifier: workspace:*
         version: link:../../packages/pagos
+      '@turnia/whatsapp':
+        specifier: workspace:*
+        version: link:../../packages/whatsapp
       better-auth:
         specifier: 'catalog:'
         version: 1.7.30(drizzle-kit@0.31.11)(drizzle-orm@0.45.4(@types/pg@8.23.1)(kysely@0.29.9)(pg@8.23.1))(next@16.5.1(@types/node@26.6.12)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(pg@8.23.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.2(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.15)))
@@ -330,6 +333,9 @@ importers:
 
   apps/worker:
     dependencies:
+      '@turnia/ai':
+        specifier: workspace:*
+        version: link:../../packages/ai
       '@turnia/core':
         specifier: workspace:*
         version: link:../../packages/core
@@ -339,6 +345,9 @@ importers:
       '@turnia/pagos':
         specifier: workspace:*
         version: link:../../packages/pagos
+      '@turnia/whatsapp':
+        specifier: workspace:*
+        version: link:../../packages/whatsapp
       bullmq:
         specifier: 'catalog:'
         version: 6.7.14(ioredis@6.1.1)(pg@8.23.1)

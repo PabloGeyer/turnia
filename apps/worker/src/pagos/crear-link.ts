@@ -27,6 +27,19 @@ export type ResultadoLink =
   | "mp_no_conectado";
 
 /**
+ * Fase 5 · T5: el link ya existe → el cliente de la reserva (si la hizo el bot por WhatsApp) lo recibe. Idempotente (el
+ * job de aviso y su mensaje usan claves por pago) y a prueba de fallos: no afecta al resultado de este job.
+ */
+async function avisarLink(deps: DepsLink, negocioId: string, pagoId: string): Promise<void> {
+  if (!deps.avisos) return;
+  try {
+    await deps.avisos.linkCreado({ negocioId, pagoId });
+  } catch {
+    deps.log("pago.aviso_link_no_encolado", { pagoId });
+  }
+}
+
+/**
  * Creates the payment link of a pending seña (S1, S5). Only the worker can read the tokens of
  * Mercado Pago, so this runs here and not in the web app that booked the turno. Idempotent: the pago
  * keeps one preference (the X-Idempotency-Key is stable per pago, and `registrarLinkDePago` sets it
@@ -40,7 +53,10 @@ export async function crearLinkSena(
   const datos = await leerPagoParaLink(deps.db, payload.pagoId);
   if (!datos || datos.negocioId !== payload.negocioId)
     throw new FalloPermanente("pago_desconocido");
-  if (datos.link) return "ya_tenia_link";
+  if (datos.link) {
+    await avisarLink(deps, datos.negocioId, datos.pagoId);
+    return "ya_tenia_link";
+  }
   const ahora = deps.ahora();
   if (
     datos.estado !== "pendiente" ||
@@ -94,13 +110,17 @@ export async function crearLinkSena(
         // WITHOUT a link is not "done": nothing would ever show a link, and the preference MP just
         // created would be orphaned. Treat it as an error so the pago says why (`link_error`).
         const actual = await leerPagoParaLink(deps.db, datos.pagoId);
-        if (actual?.link) return "ya_tenia_link";
+        if (actual?.link) {
+          await avisarLink(deps, datos.negocioId, datos.pagoId);
+          return "ya_tenia_link";
+        }
         throw new FalloPermanente("preferencia_huerfana");
       }
     }
     throw error;
   }
   deps.log("pago.link_creado", { pagoId: datos.pagoId });
+  await avisarLink(deps, datos.negocioId, datos.pagoId);
   return "creado";
 }
 

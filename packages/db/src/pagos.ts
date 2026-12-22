@@ -291,6 +291,8 @@ export interface PagoParaLink {
   estado: Pago["estado"];
   preferenciaId: string | null;
   link: string | null;
+  /** Código corto cuando no se pudo crear el link (p. ej. `mp_no_conectado`), o null. */
+  linkError: string | null;
   turnoEstado: Turno["estado"];
   venceAt: Date | null;
   negocioNombre: string;
@@ -310,6 +312,7 @@ export async function leerPagoParaLink(db: Db, pagoId: string): Promise<PagoPara
         estado: schema.pago.estado,
         preferenciaId: schema.pago.preferenciaId,
         link: schema.pago.linkPago,
+        linkError: schema.pago.linkError,
         turnoEstado: schema.turno.estado,
         venceAt: schema.turno.venceAt,
         negocioNombre: schema.negocio.nombre,

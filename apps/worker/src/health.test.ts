@@ -57,3 +57,48 @@ describe("GET /health", () => {
     expect((await fetch(`${base}/health`, { method: "POST" })).status).toBe(404);
   });
 });
+
+describe("rutas de WhatsApp", () => {
+  async function conWhatsapp() {
+    const visto: string[] = [];
+    const server = createHealthServer({
+      checkRedis: async () => {},
+      whatsapp: {
+        verificar: async (_req, res) => {
+          visto.push("verificar");
+          res.writeHead(200).end("v");
+        },
+        recibir: async (_req, res) => {
+          visto.push("recibir");
+          res.writeHead(200).end("r");
+        },
+      },
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    close = () => new Promise((resolve) => server.close(() => resolve()));
+    const { port } = server.address() as AddressInfo;
+    return { base: `http://127.0.0.1:${port}`, visto };
+  }
+
+  it("GET va al handshake y POST a las entregas; otro método o ruta → 404", async () => {
+    const { base, visto } = await conWhatsapp();
+    expect(await (await fetch(`${base}/webhooks/whatsapp?hub.mode=subscribe`)).text()).toBe("v");
+    expect(
+      await (await fetch(`${base}/webhooks/whatsapp`, { method: "POST", body: "{}" })).text(),
+    ).toBe("r");
+    expect((await fetch(`${base}/webhooks/whatsapp`, { method: "PUT", body: "{}" })).status).toBe(
+      404,
+    );
+    expect((await fetch(`${base}/webhooks/whatsapp/otra`)).status).toBe(404);
+    expect(visto).toEqual(["verificar", "recibir"]);
+    expect((await fetch(`${base}/health`)).status).toBe(200);
+  });
+
+  it("sin handlers de WhatsApp la ruta no existe", async () => {
+    const base = await start(async () => {});
+    expect((await fetch(`${base}/webhooks/whatsapp`)).status).toBe(404);
+    expect((await fetch(`${base}/webhooks/whatsapp`, { method: "POST", body: "{}" })).status).toBe(
+      404,
+    );
+  });
+});

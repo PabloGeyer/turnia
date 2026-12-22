@@ -120,6 +120,20 @@
       "when": 1797938758638,
       "tag": "0016_mensaje_ventana_guard",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1797940578714,
+      "tag": "0017_mensaje_envio_atendido",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1797944650319,
+      "tag": "0018_mensaje_aviso_sistema",
+      "breakpoints": true
     }
   ]
 }
