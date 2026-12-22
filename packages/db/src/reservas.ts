@@ -484,6 +484,11 @@ export interface NuevaReserva {
   profesionalId: string | "cualquiera";
   inicio: Date;
   cliente: { nombre: string; telefono: string };
+  /**
+   * Fase 5: el cliente del negocio (tabla `cliente`) al que pertenece el turno. Opcional: los turnos cargados a mano
+   * sin cliente siguen funcionando. Debe existir en el negocio activo y no estar borrado (`cliente_invalido`).
+   */
+  clienteId?: string;
   ahora: Date;
 }
 
@@ -524,6 +529,25 @@ export async function reservarEnTx(
   const inicio = validarInstante(input.inicio, "inicio");
   const ahora = validarInstante(input.ahora, "ahora");
   const cliente = validarCliente(input.cliente);
+  if (input.clienteId !== undefined) {
+    assertUuid(input.clienteId, "clienteId");
+    const [vivo] = await tx
+      .select({ id: schema.cliente.id })
+      .from(schema.cliente)
+      .where(
+        and(
+          eq(schema.cliente.id, input.clienteId),
+          eq(schema.cliente.negocioId, ctx.negocioId),
+          isNull(schema.cliente.borradoAt),
+        ),
+      );
+    if (!vivo) {
+      throw new ReservaError(
+        "cliente_invalido",
+        "El cliente no existe en este negocio o fue eliminado",
+      );
+    }
+  }
 
   // Serialize with every other booking that could take the same professional(s)
   // BEFORE reading availability (see bloquearProfesionales).
@@ -620,6 +644,7 @@ export async function reservarEnTx(
           servicioId: input.servicioId,
           clienteNombre: cliente.nombre,
           clienteTelefono: cliente.telefono,
+          clienteId: input.clienteId ?? null,
           inicio,
           fin,
           ocupadoHasta,
@@ -892,6 +917,7 @@ export async function reprogramarTurno(
         profesionalId: input.profesionalId ?? actual.profesionalId,
         inicio: nuevoInicio,
         cliente: { nombre: actual.clienteNombre, telefono: actual.clienteTelefono },
+        ...(actual.clienteId === null ? {} : { clienteId: actual.clienteId }),
         ahora,
       },
       { precio: actual.precio, senaMonto: actual.senaMonto },

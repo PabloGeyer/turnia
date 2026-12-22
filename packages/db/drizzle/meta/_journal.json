@@ -99,6 +99,13 @@
       "when": 1797891416874,
       "tag": "0013_pagos_link_webhooks",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1797903287660,
+      "tag": "0014_clientes_conversaciones",
+      "breakpoints": true
     }
   ]
 }
