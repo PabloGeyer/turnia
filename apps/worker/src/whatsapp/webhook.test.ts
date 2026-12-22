@@ -149,6 +149,22 @@ describe("GET /webhooks/whatsapp (handshake de Meta)", () => {
     expect(await r.text()).not.toContain("123");
   });
 
+  it.each([
+    ["más corto que el real", VERIFY.slice(0, -1)],
+    ["más largo que el real", `${VERIFY}x`],
+    ["vacío", ""],
+    ["un solo carácter", "v"],
+    ["el real con espacios", ` ${VERIFY} `],
+  ])("token %s → 403 (la comparación no lanza ni deja pasar)", async (_n, token) => {
+    const a = await armar();
+    const r = await verificar(
+      a.base,
+      `hub.mode=subscribe&hub.verify_token=${encodeURIComponent(token)}&hub.challenge=999`,
+    );
+    expect(r.status).toBe(403);
+    expect(await r.text()).not.toContain("999");
+  });
+
   it("sin WA_VERIFY_TOKEN configurado falla cerrado (403), también con token vacío", async () => {
     const a = await armar({ verifyToken: undefined });
     expect(
@@ -197,6 +213,24 @@ describe("POST /webhooks/whatsapp: firma y forma", () => {
     const r = await post(a.base, cuerpo);
     expect(r.status).toBe(413);
     expect(a.registrados).toEqual([]);
+  });
+
+  it("un cuerpo de maxBytes+1 → 413 ANTES de registrar nada, aun con firma válida; maxBytes exactos sí se procesa", async () => {
+    const a = await armar({ maxBytes: 600 });
+    const base = JSON.stringify({ object: "whatsapp_business_account", entry: [], x: "" });
+    const justo = JSON.stringify({
+      object: "whatsapp_business_account",
+      entry: [],
+      x: "a".repeat(600 - base.length),
+    });
+    expect(Buffer.byteLength(justo)).toBe(600);
+    expect((await post(a.base, justo)).status).toBe(200);
+    const demasiado = justo.replace('"x":"', '"x":"a');
+    expect(Buffer.byteLength(demasiado)).toBe(601);
+    const r = await post(a.base, demasiado);
+    expect(r.status).toBe(413);
+    expect(a.registrados).toEqual([]);
+    expect(a.encolados).toEqual([]);
   });
 
   it("firmado pero JSON inválido o sobre ajeno → 400", async () => {

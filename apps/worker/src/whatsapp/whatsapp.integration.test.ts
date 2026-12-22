@@ -1807,3 +1807,62 @@ describe("errores inesperados: nunca se guardan crudos (A6)", () => {
     }
   });
 });
+
+describe("jobs enviar-mensaje-persona falsificados no envían nada", () => {
+  const sinCandado = async <T>(_c: string, fn: () => Promise<T>) => fn();
+
+  async function personaPendiente(t: Tenant) {
+    const a = await entrante(t);
+    const ctx = { usuarioId: t.owner, negocioId: t.negocioId };
+    await tomarConversacion(appDb, ctx, { conversacionId: a.conversacionId, ahora: reloj });
+    const { mensajeId } = await responderComoPersona(appDb, ctx, {
+      conversacionId: a.conversacionId,
+      contenido: "mensaje legítimo",
+      ahora: reloj,
+    });
+    return { a, mensajeId };
+  }
+
+  it("de otro negocio, mensaje del bot, mensaje del cliente, id inventado o ya enviado: no se manda nada", async () => {
+    const t = await crearTenant();
+    const otro = await crearTenant();
+    const { a, mensajeId } = await personaPendiente(t);
+    // Un mensaje del bot pendiente y el entrante del cliente de ese negocio.
+    guion = ["respuesta del bot"];
+    wa.fallarCon("red", ["enviarTexto"]);
+    const b = await entrante(t, { telefono: TEL_B });
+    await expect(atender(b.payload)).rejects.toThrow();
+    wa.fallarCon(null);
+    const [bot] = await q("select id from mensaje where conversacion_id = $1 and autor = 'bot'", [
+      b.conversacionId,
+    ]);
+    const forjados = [
+      { negocioId: otro.negocioId, mensajeId },
+      { negocioId: t.negocioId, mensajeId: bot?.id as string },
+      { negocioId: t.negocioId, mensajeId: a.mensajeId },
+      { negocioId: t.negocioId, mensajeId: randomUUID() },
+    ];
+    for (const f of forjados) {
+      await expect(enviarMensajePersona(deps, f, sinCandado)).rejects.toThrow(
+        "mensaje_desconocido",
+      );
+    }
+    expect(wa.outbox).toEqual([]);
+    // Ya enviado (o cancelado): tampoco se repite.
+    expect(
+      await enviarMensajePersona(deps, { negocioId: t.negocioId, mensajeId }, sinCandado),
+    ).toBe("enviado");
+    expect(
+      await enviarMensajePersona(deps, { negocioId: t.negocioId, mensajeId }, sinCandado),
+    ).toBe("ya_enviado");
+    expect(textosEnviados()).toEqual(["mensaje legítimo"]);
+    // Payloads con forma inválida los rechaza la cola sin tocar nada.
+    await sistema.queue.add(
+      "enviar-mensaje-persona",
+      { negocioId: "x", mensajeId: "y", texto: "hola" },
+      { attempts: 1 },
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    expect(textosEnviados()).toHaveLength(1);
+  });
+});
