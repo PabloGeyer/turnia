@@ -99,6 +99,27 @@
       "when": 1797891416874,
       "tag": "0013_pagos_link_webhooks",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1797903287660,
+      "tag": "0014_clientes_conversaciones",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1797937555622,
+      "tag": "0015_config_info_bot",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1797938758638,
+      "tag": "0016_mensaje_ventana_guard",
+      "breakpoints": true
     }
   ]
 }

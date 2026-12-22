@@ -2,6 +2,7 @@
 export const AI_PACKAGE = "@turnia/ai";
 
 export * from "./asistente.js";
+export * from "./bot/index.js";
 export * from "./falsos.js";
 export * from "./llm-deepseek.js";
 export * from "./prompt.js";

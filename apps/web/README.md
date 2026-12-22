@@ -166,6 +166,7 @@ Implementada con [Better Auth](https://www.better-auth.com) sobre la tabla
   el email de verificación en silencio (`emailVerification.sendOnSignIn`).
 - Recuperación de contraseña por email.
 - Sesiones por cookies `httpOnly` (`Secure` en producción, `SameSite=Lax` por defecto de Better Auth).
+- Cuentas de servicio: ningún flujo (login, registro, link mágico, recuperar/verificar, vincular OAuth) alcanza al usuario Bot de un negocio (`bot+<id>@turnia.invalid`; en realidad todo `@turnia.invalid`, ver `esEmailReservado` en `@turnia/db`). No sale correo, las respuestas son las mismas que para un email desconocido y `databaseHooks` impiden crear sesiones o cuentas para él.
 - Google OAuth (T6b): deshabilitado hasta tener credenciales reales.
 - Código por WhatsApp (T6c): fuera de alcance, Fase 5.
 

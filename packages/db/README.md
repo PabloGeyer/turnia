@@ -448,6 +448,125 @@ worker los vuelve a encolar. **El único camino que guarda `preferencia_id` y `l
 no puede escribirlos ni con UPDATE ni con INSERT (grants por columna + trigger), así que ningún miembro puede plantar un link ajeno.
 Los `INSERT` de `reservarConSena` usan SQL con columnas explícitas (un `insert` de drizzle nombra todas las columnas y chocaría con el grant).
 
+## Clientes y conversaciones (Fase 5 · T2)
+
+Clientes por negocio, conversaciones de WhatsApp, mensajes y la cuenta de WhatsApp del negocio (migración
+`0014_clientes_conversaciones.sql`; repositorio en `src/clientes.ts`, `src/conversaciones.ts` y `src/wa-cuenta.ts`, exportado desde
+`@turnia/db`). Sin Meta todavía: la base y estas funciones no hablan con WhatsApp; quien las llama (worker, web) ya verificó la firma
+del webhook y descifra/cifra el token. Todas las tablas tienen RLS `ENABLE` + `FORCE`. Como la 0014 es nueva, no se editó ninguna
+migración anterior: `turno_validar()` se reemplazó con `CREATE OR REPLACE` y las columnas nuevas son `NULL`.
+
+**Esquema.**
+
+| Tabla | Contenido |
+|---|---|
+| `cliente` | `negocio_id`, `telefono` (E.164, `UNIQUE (negocio_id, telefono)`; `NULL` solo si está borrado), `nombre?` (1–100), `creado_at`, `ultimo_contacto_at`, `borrado_at`. CHECK `cliente_borrado_check`: `borrado_at` ⇔ `telefono` nulo, y un borrado no tiene nombre. `UNIQUE (id, negocio_id)` es el blanco de las FK compuestas. |
+| `turno.cliente_id` | Nullable (turnos anteriores y cargas a mano sin cliente), FK compuesta `(cliente_id, negocio_id)`: nunca apunta al cliente de otro negocio. **Inmutable** (`turno_inmutable`) y no se puede reservar a nombre de un cliente borrado (`turno_cliente_borrado`). La migración **no** vincula los turnos viejos (los teléfonos de `turno` son texto libre sin normalizar): quedan en `NULL`. |
+| `conversacion` | 1:1 por `(negocio_id, cliente_id)`. `estado` `bot`/`humano`, `derivada_at`, `derivada_motivo` (código `[a-z0-9_]{1,100}`: nunca texto del cliente), `tomada_por` (FK compuesta a `membresia`, `ON DELETE SET NULL (tomada_por)`), `ultimo_mensaje_cliente_at` (abre la ventana de 24 h). CHECK: en `bot` no hay derivación ni dueño; en `humano` hay `derivada_at` y motivo. |
+| `mensaje` | `conversacion_id` + `negocio_id` (FK compuesta), `orden` (identity, orden total), `direccion` `entrante`/`saliente`, `autor` `cliente`/`bot`/`persona`, `tipo` `texto`/`audio`/`imagen`/`otro` (solo entrantes) o `plantilla`/`link_sena` (solo salientes), `contenido` (1–4096, `NULL` si es un audio sin transcribir o si se borró al cliente), `usuario_id` (solo `persona`; FK a `membresia`, `SET NULL`), `wa_message_id` (1–256; **obligatorio en entrantes**, `UNIQUE (negocio_id, wa_message_id)` = idempotencia), `estado_envio` (solo salientes: `pendiente` → `enviado`/`entregado`/`leido`/`fallido`/`cancelado`), `creado_at`. Se usan `text` + CHECK y no enums: agregar un valor a un enum dentro del migrador de Drizzle choca con 55P04 (ver Pagos). |
+| `wa_cuenta` | 1:1 con `negocio`: `phone_number_id` (**único global**: un número pertenece a un solo negocio), `waba_id`, `display_phone`, `access_token_cifrado`, `conectado_at`. |
+
+**Permisos** (grants por columna; todo `INSERT` del código usa SQL con columnas explícitas porque un `insert` de Drizzle nombra todas):
+
+| Tabla | `turnia_app` (miembros del negocio activo) | `turnia_worker` (sin tenant) |
+|---|---|---|
+| `cliente` | `SELECT`; `INSERT (negocio_id, telefono, nombre, creado_at, ultimo_contacto_at)`; `UPDATE (nombre, telefono, borrado_at)` con política: el `WITH CHECK` exige `es_owner` si `borrado_at` deja de ser `NULL` (**solo el owner borra**; el staff recibe `42501`). Sin `DELETE`. El trigger `cliente_validar` deja `telefono` solo en `NULL` y vuelve final al borrado. | `SELECT`; `INSERT` (mismas columnas); `UPDATE (nombre, ultimo_contacto_at)`. No cambia el teléfono ni borra, no toca borrados. |
+| `conversacion` | `SELECT`; `UPDATE (estado, derivada_at, derivada_motivo, tomada_por)` (`tomada_por` solo uno mismo). No crea ni borra. | `SELECT`; `INSERT (negocio_id, cliente_id, creado_at, ultimo_mensaje_cliente_at)`; `UPDATE (estado, derivada_at, derivada_motivo, ultimo_mensaje_cliente_at)`. **No puede pasar `humano → bot`** (`conversacion_devolver_solo_persona`: el trigger exige que quien devuelve sea miembro de `turnia_app`) ni asignar `tomada_por`. |
+| `mensaje` | `SELECT`; `INSERT` **solo** `saliente` + `autor = 'persona'` + `usuario_id` = quien llama + `pendiente`, con la conversación en `humano` (política + trigger); `UPDATE (contenido, wa_message_id)` solo owners y solo para borrar a un cliente. Sin `DELETE`. | `SELECT`; `INSERT` solo autor `cliente` o `bot` (nunca `persona`); `UPDATE (contenido, wa_message_id, estado_envio)` acotado por el trigger `mensaje_validar`: `contenido` solo pasa de `NULL` a texto (transcribir un audio) y `wa_message_id` se fija una vez. |
+| `wa_cuenta` | Solo **owners** (`SELECT/INSERT/UPDATE/DELETE`); el staff ve 0 filas y recibe `42501` al escribir. | `SELECT (negocio_id, phone_number_id, waba_id, access_token_cifrado)`; sin `display_phone` ni `conectado_at`, sin escribir. |
+| `turno` | igual que antes | + `SELECT (cliente_id)` (un uuid: saber qué turnos tiene un cliente); sigue sin `cliente_nombre` ni `cliente_telefono`. |
+
+`wa_conexion_estado()` / `estadoConexionWa(db, ctx)`: `SECURITY DEFINER` (plpgsql, `row_security = off`, `search_path = pg_catalog, public, pg_temp`,
+`REVOKE ALL ... FROM PUBLIC`, `EXECUTE` solo `turnia_app`) que devuelve `{ conectado, conectado_at, display_phone }` a cualquier miembro, sin el token ni los ids.
+Es lo que ve el staff. El worker no la ejecuta.
+
+**Tokens de WhatsApp (S4).** Se guardan cifrados (AES-256-GCM en la app): la base no ve el texto plano ni valida el formato (solo `1..4096` caracteres).
+Decisión de clave: recomendamos una clave **propia** (`WHATSAPP_TOKENS_KEY`) y no reusar `PAGOS_TOKENS_KEY`, atando el cifrado al `negocio_id` (AAD): con
+claves separadas, filtrar una no expone la otra integración. Es solo código de la app (T3/T5/T6); la base no depende de ello. Un `phone_number_id`
+ya conectado a otro negocio devuelve `numero_en_uso` (el owner descubre que ese id está tomado, y nada más).
+
+**Borrar un cliente (S9, Ley 25.326): `borrarCliente(db, ctx, { clienteId, ahora })`.** Solo un **owner** del negocio (el borrado es irreversible y es una decisión
+legal del responsable del tratamiento; el staff lee y edita nombres pero recibe `solo_owner`). Anonimiza, no borra la fila, en una transacción:
+
+| Se BORRA | Se CONSERVA (y por qué) |
+|---|---|
+| `cliente.telefono` y `cliente.nombre` → `NULL` (+ `borrado_at`) | La fila de `cliente`: los turnos la referencian; sin datos personales. |
+| `turno.cliente_nombre` → `'Cliente eliminado'` y `turno.cliente_telefono` → `'eliminado'` en **todos** sus turnos (marcas fijas, irreversibles) | Los turnos: horario, servicio, profesional, precio, seña y estado (agenda y contabilidad). Los futuros **no se cancelan**: se informan en `turnosFuturosActivos`. |
+| `mensaje.contenido` → `NULL` en toda su conversación (cualquier autor) y `mensaje.wa_message_id` → `sha256:<hex>` (el `wamid` de Meta codifica el número) | Las filas de `mensaje` (dirección, autor, tipo, instante, estado de envío) y la de `conversacion` (se oculta de la bandeja). El hash conserva la idempotencia: una reentrega tardía del mismo mensaje de Meta se reconoce como duplicado y no resucita al cliente. |
+| | Los `pago` **intactos**: solo guardan importes, estados e ids de Mercado Pago, sin datos personales, y los necesita la contabilidad y los reembolsos. Siguen apuntando a su turno. |
+
+Es idempotente (`yaBorrado: true`). El mismo número que vuelva a escribir entra como un cliente **nuevo** (otra fila, sin historial). Los guards: el trigger `turno_validar`
+solo deja cambiar `cliente_nombre`/`cliente_telefono` a las marcas fijas **y** si el cliente ya está borrado (primero se marca el cliente, después los turnos), y
+`mensaje_validar` solo deja vaciar `contenido` en ese caso. **Lo que la base no cubre**: copias fuera de ella (audios descargados, logs, transcripciones en el proveedor de IA)
+y el `derivada_motivo` (un código, nunca texto del cliente). Quien integre T5 debe borrar esas copias.
+
+**Mensajes entrantes (`registrarMensajeEntrante`, worker).** En una transacción: (1) reentrega → si ya existe un mensaje con ese `wa_message_id` (o su hash), devuelve
+`duplicado: true`, `debeResponderBot: false` sin escribir; (2) `INSERT ... ON CONFLICT (negocio_id, telefono) DO UPDATE` del cliente y
+`INSERT ... ON CONFLICT (negocio_id, cliente_id) DO UPDATE` de la conversación (dos mensajes simultáneos de un número nuevo dejan **un** cliente y **una** conversación;
+la ventana usa `greatest`: nunca retrocede); (3) `INSERT ... ON CONFLICT (negocio_id, wa_message_id) DO NOTHING` del mensaje (si una entrega simultánea ganó, esta es la
+duplicada). `debeResponderBot` es `false` si la conversación está en `humano`: el mensaje se guarda igual.
+Un duplicado que pierde la carrera (pasó el paso 1 mientras la entrega original aún no había hecho commit) **deshace toda su transacción** —incluidos los upserts del cliente y
+la conversación—: una reentrega con un `ahora` posterior no mueve `ultimo_contacto_at` ni `ultimo_mensaje_cliente_at`. Test determinista con el original sin commit.
+
+**Carrera derivar/tomar ↔ respuesta del bot.** Quien cambia el estado (`derivarConversacion`, `tomarConversacion`, `devolverAlBot`) toma la fila de la conversación
+`FOR UPDATE`; quien escribe como bot o persona la toma `FOR SHARE` y verifica el estado bajo ese lock (`registrarMensajeSaliente`, `responderComoPersona`, **y** el trigger
+`mensaje_validar`, así que vale también para SQL directo: `mensaje_bot_pausado`, `mensaje_persona_requiere_humano`). Resultado: o la respuesta quedó registrada **antes** (el
+cambio de estado esperó a su commit y queda ordenado después) o el cambio ya hizo commit y la respuesta se rechaza (`{ enviar: false, motivo: 'humano' }`); nunca las dos.
+Protocolo del worker: **enviar por WhatsApp solo si `registrarMensajeSaliente` devolvió `enviar: true`**, y recién ahí `marcarEstadoEnvio`. Límite: entre ese commit y la llamada HTTP a Meta
+puede pasar tiempo (no se puede sostener un lock de base durante un request); una derivación en esa ventana llega después de un mensaje que ya era legítimo. Tests: orden determinista
+en las dos direcciones y 20 repeticiones en paralelo de cada carrera.
+
+**Transiciones** (errores `ConversacionError` con `codigo` estable): `derivarConversacion` (worker) `bot → humano` con motivo; repetirla es idempotente (`cambio: false`, no pisa el motivo).
+`tomarConversacion` (miembro): desde `bot` (motivo `tomada_manual`) o derivada sin dueño; otro dueño → `ya_tomada`; el mismo dueño, idempotente. `devolverAlBot` (miembro) limpia derivación y dueño;
+ya en `bot` → `ya_en_bot`. `responderComoPersona` (cualquier miembro, con la conversación en `humano`) → `no_esta_en_humano` / `fuera_de_ventana`.
+
+**Ventana de 24 h.** `registrarMensajeSaliente` y `responderComoPersona` rechazan texto libre (`texto`, `link_sena`) si `ahora - ultimo_mensaje_cliente_at >= 24 h` (justo a las 24 h ya está cerrada) o si el cliente nunca
+escribió; solo `plantilla` pasa. `VENTANA_MENSAJES_MS` **es** `VENTANA_SERVICIO_MS` de `@turnia/core` y la decisión sale de su `ventanaAbierta` (con su tolerancia de 5 min a relojes
+adelantados); `validarTelefonoE164` pasa primero por `normalizarTelefonoAR` de core (el `wa_id` sin «+», `011 15…` y `+54 9…` dan el mismo cliente) y solo
+acepta otros países si ya vienen en E.164 (lo que exige `cliente_telefono_check`). `src/core-sync.integration.test.ts` lo fija. `ahora` lo aporta quien llama.
+**La base también lo hace cumplir (migración `0016_mensaje_ventana_guard.sql`):** `mensaje_validar` rechaza (`mensaje_fuera_de_ventana`, `23514`) un `INSERT` saliente de `texto` o `link_sena` —del bot o de una persona, desde el worker o la app, con SQL directo o no— si `creado_at - ultimo_mensaje_cliente_at` no está en `[-5 min, 24 h)`; las plantillas pasan siempre. La referencia es `creado_at` (por defecto `now()`; las funciones lo fijan con `ahora`): el guard ataja olvidos y bugs, no a un worker que mienta sobre la hora. Va como migración nueva y no editando 0014: el esquema de Drizzle no cambia y quien ya corrió 0014/0015 solo aplica 0016.
+
+**Bandeja (panel).** `listarConversaciones(db, ctx, { estado?, limite? })` (más reciente primero, con cliente y último mensaje, sin clientes borrados) y `obtenerConversacion(db, ctx, id, { limiteMensajes? })`
+(últimos N mensajes en orden). El worker lee el historial con `listarMensajesRecientes`.
+
+**Preguntas abiertas para T5.** (1) Resuelta: el bot usa el usuario de servicio del negocio (ver "Identidad del bot"). (2) El historial completo de mensajes (`contenido`) lo lee el worker con el mismo
+rol que ya ve tokens: es el modelo aceptado (ver "Worker comprometido" en Pagos).
+
+**Riesgos aceptados.** El worker comprometido puede escribir mensajes del bot, derivar conversaciones y leer el token cifrado de WhatsApp (sin la clave no lo descifra); no puede devolver el control al bot ni
+escribir como persona ni cambiar teléfonos. Un owner puede borrar a cualquier cliente de su negocio (es su facultad). El staff puede leer el historial completo de cada conversación del negocio.
+
+Tests: `src/clientes.integration.test.ts`, `src/conversaciones.integration.test.ts`, `src/wa-cuenta.integration.test.ts` y `src/clientes.migracion0014.integration.test.ts` (migra 0000→0013, siembra,
+aplica la 0014, compara el catálogo con una base nueva y verifica que `drizzle-kit generate` no encuentra cambios). Setup compartido en `src/test-harness.ts` (no se publica).
+
+### Identidad del bot (integración Fase 5, migración `0015_config_info_bot.sql`)
+
+El motor corre como `turnia_app` bajo `withTenant` y exige un `usuarioId` miembro. El bot usa un **usuario de servicio "Bot" por negocio**:
+`usuario` con email `bot+<negocioId>@turnia.invalid` (dominio que nunca recibe correo) y nombre `Bot`, más `membresia` con rol **`staff`**. Hereda todos los
+guards del staff: no aplica configuración (`solo_owner`), no borra clientes, no ve otro negocio. `asegurarUsuarioBot(db, negocioId)` (worker) devuelve su
+`usuarioId`, creándolo si falta; es idempotente, también en paralelo.
+
+- **No puede iniciar sesión:** no tiene fila en `account` (ni password ni proveedor) ni sesiones, y el email nunca está verificado; Better Auth no tiene con qué
+  autenticarlo (credenciales y magic link/reset necesitan correo, que `.invalid` no recibe). Los tests lo comprueban a nivel de base; un test de
+  sign-in real con Better Auth pertenece a `apps/web` (este paquete no depende de él).
+- **El worker no crea usuarios ni membresías arbitrarios:** la única vía es `public.asegurar_usuario_bot(p_negocio_id uuid)`, `SECURITY DEFINER`
+  (`search_path = pg_catalog, public, pg_temp`, `row_security = off`), `REVOKE ALL FROM PUBLIC`, `EXECUTE` solo `turnia_worker`. No recibe email ni rol: solo
+  puede crear/devolver el Bot de un negocio que existe, siempre `staff`. El worker sigue sin grants sobre `usuario` ni `membresia`.
+- **Nadie lo promueve ni lo reparte:** el trigger `membresia_bot_acotada` (DEFINER) rechaza que un usuario con email de Bot tenga otro rol que `staff` o
+  pertenezca a otro negocio (`23514`), también para owners y SQL directo. El trigger `usuario_email_reservado` impide que los roles de la app
+  (`turnia_auth`, `turnia_app`, `turnia_worker`) registren o renombren un usuario con un email reservado (nadie puede "ocupar" el Bot de un negocio antes de que
+  exista); si aun así existiera con cuenta o sesión, la función no lo adopta (`usuario_bot_invalido`).
+- **`membresia_conserva_owner` no cambia:** el Bot es `staff`, no cuenta como owner; un owner puede sacarlo del negocio y se recrea al pedirlo de nuevo.
+- **Listas de personas:** hoy no hay listado de miembros en el producto. Un miembro sí ve la fila de `membresia` del Bot (es staff) pero no su `usuario`
+  (RLS: solo la propia fila); quien arme un listado de equipo debe excluir los emails que cumplen `^bot\+<uuid>@turnia\.invalid$` (`emailDelBot`).
+- **Riesgo aceptado:** un worker comprometido puede actuar como el Bot de cualquier negocio (reservar/cancelar turnos como staff); es el mismo alcance que ya tenía
+  con pagos y mensajes. La atribución de `usuario_id` en `mensaje` y `conversacion` sigue siendo solo de personas (el bot escribe como `autor = 'bot'`).
+
+- **Para T5 (worker): autorización por turno.** El Bot es staff y el motor lo deja operar sobre **cualquier** turno del negocio. La `EjecutorTools` del worker **debe comprobar
+  `turno.cliente_id` contra el cliente de la conversación** antes de cancelar o reprogramar (con o sin `turnoId`) y responder `turno_no_encontrado` si no coincide; ni la base ni el modelo
+  lo impiden («cancelá el turno de Juan»).
+
+Tests: `src/bot-usuario.integration.test.ts`.
+
 ## Configuración (Fase 3 · T2)
 
 `src/config.ts` (exportado desde `@turnia/db`) lee y aplica la configuración completa del negocio con la
@@ -499,6 +618,15 @@ ambos al calcular la disponibilidad. La migración levanta `FORCE ROW LEVEL SECU
 **Bloqueos.** Se guardan como instantes en la zona del negocio: `"AAAA-MM-DD"` es el día completo (desde las
 00:00 hasta las 00:00 del día siguiente) y `"AAAA-MM-DDTHH:MM"` un tramo con hora. Identidad: profesional +
 desde + hasta (el motivo se actualiza). Los bloqueos que la propuesta no incluye se borran.
+
+**Info del negocio (Fase 5 · S8, migración 0015).** `ConfigNegocio.info` (dirección, cómo llegar, medios de pago, datos útiles) se guarda en
+`config_turnos.info` (`jsonb`, `NULL` = sin cargar). Se eligió una columna jsonb y no tablas normalizadas porque la info es un documento chico que se
+reemplaza entero, la forma exacta ya la valida `InfoNegocioSchema` de `@turnia/core` (una sola fuente de verdad, sin duplicar sus reglas en CHECKs) y
+entra en la misma fila, transacción y hash de versión que el resto de `config_turnos`. La base solo exige `CHECK config_turnos_info_check` (objeto
+JSON de hasta 64 KB). Forma canónica: medios de pago en el orden de la lista cerrada, `datosUtiles` por pregunta; una info vacía equivale a ausente (`leerConfig`
+no la devuelve y la versión es la misma que sin info). `aplicarConfig` la valida con el esquema de core (`propuesta_invalida` con mensajes en español, sin
+escribir nada), solo para owners; una propuesta sin `info` borra la guardada. Una info corrupta en la base (editada a mano) da `error_base`.
+Tests: `src/config-info.integration.test.ts` (incluye el upgrade 0014 → 0015 con datos).
 
 Un `leerConfig`/`aplicarConfig` con un `usuarioId` o `negocioId` que no es UUID devuelve `sin_acceso`.
 

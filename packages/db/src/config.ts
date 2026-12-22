@@ -8,6 +8,9 @@ import {
   type DiaClave,
   diffConfig,
   type HorariosConfig,
+  type InfoNegocioConfig,
+  InfoNegocioSchema,
+  MEDIOS_DE_PAGO,
 } from "@turnia/core";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
@@ -114,6 +117,33 @@ function canonBloqueo(b: BloqueoCanon): BloqueoCanon {
 
 const claveBloqueo = (b: BloqueoCanon): string => `${b.profesional ?? ""}|${b.desde}|${b.hasta}`;
 
+/**
+ * Canonical info: `undefined` when nothing is loaded (an empty info equals an absent one, like `infoDe`);
+ * otherwise payment methods in the order of the closed list and datos útiles sorted by pregunta.
+ */
+function canonInfo(info: InfoNegocioConfig | undefined): InfoNegocioConfig | undefined {
+  if (info === undefined) return undefined;
+  const medios = MEDIOS_DE_PAGO.filter((m) => info.mediosDePago.includes(m));
+  const datos = [...info.datosUtiles]
+    .map((d) => ({ pregunta: d.pregunta, respuesta: d.respuesta }))
+    .sort((a, b) => cmp(a.pregunta, b.pregunta));
+  if (
+    info.direccion === undefined &&
+    info.comoLlegar === undefined &&
+    medios.length === 0 &&
+    datos.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    ...(info.direccion !== undefined ? { direccion: info.direccion } : {}),
+    ...(info.comoLlegar !== undefined ? { comoLlegar: info.comoLlegar } : {}),
+    mediosDePago: medios,
+    ...(info.otroMedioDePago !== undefined ? { otroMedioDePago: info.otroMedioDePago } : {}),
+    datosUtiles: datos,
+  };
+}
+
 type SenaForma = { tipo: string; valor?: number | undefined };
 const sinUndefined = (s: SenaForma) => ({
   tipo: s.tipo,
@@ -130,6 +160,7 @@ export function canonicalizarConfig(c: ConfigNegocio): ConfigNegocio {
   for (const b of c.bloqueos.map(canonBloqueo)) {
     if (!bloqueos.has(claveBloqueo(b))) bloqueos.set(claveBloqueo(b), b);
   }
+  const info = canonInfo(c.info);
   return {
     zonaHoraria: c.zonaHoraria,
     anticipacion: { minMinutos: c.anticipacion.minMinutos, maxDias: c.anticipacion.maxDias },
@@ -161,6 +192,7 @@ export function canonicalizarConfig(c: ConfigNegocio): ConfigNegocio {
       })),
     horarios: canonHorarios(c.horarios),
     bloqueos: [...bloqueos.values()].sort((a, b) => cmp(claveBloqueo(a), claveBloqueo(b))),
+    ...(info !== undefined ? { info } : {}),
   };
 }
 
@@ -217,6 +249,14 @@ async function leerBloqueos(tx: Db, negocioId: string, zona: string): Promise<Bl
     where negocio_id = ${negocioId}
     order by inicio, fin, id`);
   return res.rows as unknown as BloqueoFila[];
+}
+
+/** The stored info, validated with core's schema; a row edited by hand into an invalid shape is an `error_base`. */
+function infoGuardada(raw: unknown): { info?: InfoNegocioConfig } {
+  if (raw === null || raw === undefined) return {};
+  const r = InfoNegocioSchema.safeParse(raw);
+  if (!r.success) throw new ConfigError("error_base", MSG_ERROR_BASE);
+  return { info: r.data };
 }
 
 async function leerEnTx(tx: Db, negocioId: string): Promise<ConfigNegocio> {
@@ -298,6 +338,7 @@ async function leerEnTx(tx: Db, negocioId: string): Promise<ConfigNegocio> {
         : {}),
       motivo: b.motivo,
     })),
+    ...infoGuardada(cfg?.info),
   };
   return canonicalizarConfig(config);
 }
@@ -444,6 +485,7 @@ async function escribir(
     senaTipo: deseado.sena.tipo,
     senaValor: deseado.sena.valor ?? null,
     senaReembolsableHastaHoras: deseado.sena.reembolsableHastaHoras,
+    info: deseado.info ?? null,
   };
   await tx
     .insert(schema.configTurnos)

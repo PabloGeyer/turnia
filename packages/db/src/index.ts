@@ -1,4 +1,29 @@
+export {
+  asegurarUsuarioBot,
+  type BotUsuarioCodigo,
+  BotUsuarioError,
+  DOMINIO_EMAIL_RESERVADO,
+  emailDelBot,
+  esEmailReservado,
+} from "./bot-usuario.js";
 export { createDb, getAuthDatabaseUrl, getDatabaseUrl } from "./client.js";
+export {
+  actualizarNombreCliente,
+  borrarCliente,
+  CLIENTE_ELIMINADO_NOMBRE,
+  CLIENTE_ELIMINADO_TELEFONO,
+  CLIENTE_NOMBRE_MAX,
+  type Cliente,
+  type ClienteBorrado,
+  type ClienteCodigo,
+  ClienteError,
+  type EntradaCliente,
+  leerCliente,
+  listarClientes,
+  obtenerOCrearCliente,
+  obtenerOCrearClienteDelNegocio,
+  validarTelefonoE164,
+} from "./clientes.js";
 export {
   aplicarConfig,
   type ConfigAplicada,
@@ -11,6 +36,33 @@ export {
   type PropuestaConfig,
   versionDe,
 } from "./config.js";
+export {
+  type ConversacionCodigo,
+  type ConversacionDetalle,
+  ConversacionError,
+  type ConversacionEstado,
+  type ConversacionResumen,
+  derivarConversacion,
+  devolverAlBot,
+  type EstadoConversacion,
+  type EstadoEnvio,
+  hashWaMessageId,
+  listarConversaciones,
+  listarMensajesRecientes,
+  type MensajeEntranteInput,
+  type MensajeEntranteResultado,
+  type MensajeSalienteResultado,
+  type MensajeVista,
+  marcarEstadoEnvio,
+  obtenerConversacion,
+  registrarMensajeEntrante,
+  registrarMensajeSaliente,
+  responderComoPersona,
+  type TipoEntrante,
+  type TipoSaliente,
+  tomarConversacion,
+  VENTANA_MENSAJES_MS,
+} from "./conversaciones.js";
 export {
   type CuentaNueva,
   type CuentaVisible,
@@ -85,3 +137,17 @@ export {
 } from "./reservas.js";
 export * as schema from "./schema.js";
 export { assertUuid, withTenant, withUsuario } from "./tenant.js";
+export {
+  conectarWaCuenta,
+  desconectarWaCuenta,
+  type EstadoConexionWa,
+  estadoConexionWa,
+  leerWaCuenta,
+  leerWaCuentaParaEnvio,
+  negocioPorPhoneNumberId,
+  type WaCuentaCodigo,
+  WaCuentaError,
+  type WaCuentaNueva,
+  type WaCuentaParaEnvio,
+  type WaCuentaVisible,
+} from "./wa-cuenta.js";

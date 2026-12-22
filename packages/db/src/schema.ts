@@ -1,11 +1,13 @@
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   boolean,
   check,
   date,
   foreignKey,
   index,
   integer,
+  jsonb,
   pgEnum,
   pgTable,
   primaryKey,
@@ -147,11 +149,18 @@ export const configTurnos = pgTable(
     senaReembolsableHastaHoras: integer("sena_reembolsable_hasta_horas").notNull().default(24),
     // Fase 4 (S6): minutos que un turno `pendiente_sena` conserva el horario antes de liberarse.
     senaPlazoPagoMinutos: integer("sena_plazo_pago_minutos").notNull().default(30),
+    // Fase 5 (S8): info del negocio para el bot (`InfoNegocioConfig` de core). NULL = sin cargar (infoVacia).
+    // La forma la valida el esquema de core en la app; la base solo exige un objeto acotado.
+    info: jsonb("info"),
   },
   (table) => [
     check("config_turnos_anticipacion_min_check", sql`${table.anticipacionMinMinutos} >= 0`),
     check("config_turnos_anticipacion_max_check", sql`${table.anticipacionMaxDias} >= 0`),
     check("config_turnos_reembolso_check", sql`${table.senaReembolsableHastaHoras} >= 0`),
+    check(
+      "config_turnos_info_check",
+      sql`${table.info} IS NULL OR (jsonb_typeof(${table.info}) = 'object' AND octet_length(${table.info}::text) <= 65536)`,
+    ),
     check("config_turnos_sena_plazo_check", sql`${table.senaPlazoPagoMinutos} BETWEEN 5 AND 1440`),
     check(
       "config_turnos_sena_check",
@@ -321,6 +330,49 @@ export const feriado = pgTable(
   ],
 );
 
+// ---------------------------------------------------------------------------
+// Fase 5: clientes del negocio, conversaciones de WhatsApp y mensajes. Ver
+// drizzle/0014_clientes_conversaciones.sql para RLS, grants, triggers y funciones.
+// El cliente se identifica por su número E.164 dentro de cada negocio; "borrar" anonimiza
+// (telefono/nombre NULL + borrado_at) y conserva la fila para que turnos y pagos sigan consistentes.
+// ---------------------------------------------------------------------------
+
+export const cliente = pgTable(
+  "cliente",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    negocioId: uuid("negocio_id")
+      .notNull()
+      .references(() => negocio.id, { onDelete: "cascade" }),
+    // E.164 ("+5491155550000"); NULL solo cuando el cliente fue borrado.
+    telefono: text("telefono"),
+    nombre: text("nombre"),
+    creadoAt: timestamp("creado_at", { withTimezone: true }).notNull().default(sql`now()`),
+    ultimoContactoAt: timestamp("ultimo_contacto_at", { withTimezone: true })
+      .notNull()
+      .default(sql`now()`),
+    // Borrado a pedido (Ley 25.326): telefono y nombre pasan a NULL, la fila queda.
+    borradoAt: timestamp("borrado_at", { withTimezone: true }),
+  },
+  (table) => [
+    // Target of the composite FKs (turno, conversacion) that pin rows to the same negocio.
+    unique("cliente_id_negocio_unique").on(table.id, table.negocioId),
+    // NULLs are distinct: any number of borrados coexist, and a borrado number can come back as a new cliente.
+    unique("cliente_negocio_telefono_unique").on(table.negocioId, table.telefono),
+    index("cliente_negocio_contacto_idx").on(table.negocioId, table.ultimoContactoAt),
+    check(
+      "cliente_telefono_check",
+      sql`${table.telefono} IS NULL OR ${table.telefono} ~ '^[+][1-9][0-9]{7,14}$'`,
+    ),
+    check("cliente_nombre_check", sql`length(${table.nombre}) BETWEEN 1 AND 100`),
+    check(
+      "cliente_borrado_check",
+      sql`(${table.borradoAt} IS NULL) = (${table.telefono} IS NOT NULL)
+        AND (${table.borradoAt} IS NULL OR ${table.nombre} IS NULL)`,
+    ),
+  ],
+);
+
 export const turno = pgTable(
   "turno",
   {
@@ -345,8 +397,16 @@ export const turno = pgTable(
     canceladoAt: timestamp("cancelado_at", { withTimezone: true }),
     // Fase 4 (S6): solo mientras `estado = 'pendiente_sena'`; pasado este instante el turno se cancela solo.
     venceAt: timestamp("vence_at", { withTimezone: true }),
+    // Fase 5: cliente del negocio (NULL en turnos anteriores o cargados a mano sin cliente). Inmutable.
+    clienteId: uuid("cliente_id"),
   },
   (table) => [
+    foreignKey({
+      name: "turno_cliente_fk",
+      columns: [table.clienteId, table.negocioId],
+      foreignColumns: [cliente.id, cliente.negocioId],
+    }),
+    index("turno_cliente_idx").on(table.clienteId),
     // Target of the composite FK from `pago`.
     unique("turno_id_negocio_unique").on(table.id, table.negocioId),
     index("turno_pendiente_vence_idx")
@@ -550,5 +610,126 @@ export const webhookEvento = pgTable(
     check("webhook_evento_proveedor_check", sql`${table.proveedor} = 'mercadopago'`),
     check("webhook_evento_evento_id_check", sql`length(${table.eventoId}) BETWEEN 1 AND 128`),
     check("webhook_evento_resultado_check", sql`length(${table.resultado}) <= 100`),
+  ],
+);
+
+export const conversacion = pgTable(
+  "conversacion",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    negocioId: uuid("negocio_id")
+      .notNull()
+      .references(() => negocio.id, { onDelete: "cascade" }),
+    clienteId: uuid("cliente_id").notNull(),
+    // 'bot': contesta el bot. 'humano': el bot está pausado y contesta una persona desde el panel.
+    estado: text("estado").notNull().default("bot"),
+    derivadaAt: timestamp("derivada_at", { withTimezone: true }),
+    // Código corto (a-z, 0-9, _), nunca texto del cliente.
+    derivadaMotivo: text("derivada_motivo"),
+    // Quien tomó la conversación (miembro del negocio). La FK a membresia (ON DELETE SET NULL) vive en la 0014.
+    tomadaPor: uuid("tomada_por"),
+    // Último mensaje ENTRANTE del cliente: abre la ventana de 24 h para texto libre.
+    ultimoMensajeClienteAt: timestamp("ultimo_mensaje_cliente_at", { withTimezone: true }),
+    creadoAt: timestamp("creado_at", { withTimezone: true }).notNull().default(sql`now()`),
+  },
+  (table) => [
+    unique("conversacion_id_negocio_unique").on(table.id, table.negocioId),
+    unique("conversacion_negocio_cliente_unique").on(table.negocioId, table.clienteId),
+    foreignKey({
+      name: "conversacion_cliente_fk",
+      columns: [table.clienteId, table.negocioId],
+      foreignColumns: [cliente.id, cliente.negocioId],
+    }).onDelete("cascade"),
+    index("conversacion_negocio_estado_idx").on(table.negocioId, table.estado),
+    check("conversacion_estado_check", sql`${table.estado} IN ('bot', 'humano')`),
+    check(
+      "conversacion_derivacion_check",
+      sql`(${table.estado} = 'bot' AND ${table.derivadaAt} IS NULL AND ${table.derivadaMotivo} IS NULL AND ${table.tomadaPor} IS NULL)
+        OR (${table.estado} = 'humano' AND ${table.derivadaAt} IS NOT NULL AND ${table.derivadaMotivo} IS NOT NULL)`,
+    ),
+    check("conversacion_motivo_check", sql`${table.derivadaMotivo} ~ '^[a-z0-9_]{1,100}$'`),
+  ],
+);
+
+export const mensaje = pgTable(
+  "mensaje",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    // Orden total dentro de la base (los instantes pueden empatar).
+    orden: bigint("orden", { mode: "number" }).generatedAlwaysAsIdentity(),
+    conversacionId: uuid("conversacion_id").notNull(),
+    negocioId: uuid("negocio_id")
+      .notNull()
+      .references(() => negocio.id, { onDelete: "cascade" }),
+    direccion: text("direccion").notNull(),
+    autor: text("autor").notNull(),
+    tipo: text("tipo").notNull(),
+    // Texto (o transcripción del audio); NULL si todavía no hay o si se borró al cliente.
+    contenido: text("contenido"),
+    // Autor persona (miembro del negocio). La FK a membresia (ON DELETE SET NULL) vive en la 0014.
+    usuarioId: uuid("usuario_id"),
+    // Id de Meta (wamid.…): idempotencia de entrantes y de estados de envío. Único por negocio.
+    waMessageId: text("wa_message_id"),
+    // Solo salientes: pendiente | enviado | entregado | leido | fallido | cancelado.
+    estadoEnvio: text("estado_envio"),
+    creadoAt: timestamp("creado_at", { withTimezone: true }).notNull().default(sql`now()`),
+  },
+  (table) => [
+    unique("mensaje_negocio_wa_message_unique").on(table.negocioId, table.waMessageId),
+    foreignKey({
+      name: "mensaje_conversacion_fk",
+      columns: [table.conversacionId, table.negocioId],
+      foreignColumns: [conversacion.id, conversacion.negocioId],
+    }).onDelete("cascade"),
+    index("mensaje_conversacion_orden_idx").on(table.conversacionId, table.orden),
+    check("mensaje_direccion_check", sql`${table.direccion} IN ('entrante', 'saliente')`),
+    check("mensaje_autor_check", sql`${table.autor} IN ('cliente', 'bot', 'persona')`),
+    check(
+      "mensaje_tipo_check",
+      sql`${table.tipo} IN ('texto', 'audio', 'imagen', 'otro', 'plantilla', 'link_sena')`,
+    ),
+    check(
+      "mensaje_coherencia_check",
+      sql`(${table.direccion} = 'entrante') = (${table.autor} = 'cliente')
+        AND (${table.tipo} NOT IN ('audio', 'imagen', 'otro') OR ${table.direccion} = 'entrante')
+        AND (${table.tipo} NOT IN ('plantilla', 'link_sena') OR ${table.direccion} = 'saliente')
+        AND (${table.autor} = 'persona' OR ${table.usuarioId} IS NULL)`,
+    ),
+    check("mensaje_contenido_check", sql`length(${table.contenido}) BETWEEN 1 AND 4096`),
+    check(
+      "mensaje_wa_message_id_check",
+      sql`length(${table.waMessageId}) BETWEEN 1 AND 256
+        AND (${table.direccion} <> 'entrante' OR ${table.waMessageId} IS NOT NULL)`,
+    ),
+    check(
+      "mensaje_estado_envio_check",
+      sql`(${table.direccion} = 'entrante') = (${table.estadoEnvio} IS NULL)
+        AND (${table.estadoEnvio} IS NULL OR ${table.estadoEnvio} IN ('pendiente', 'enviado', 'entregado', 'leido', 'fallido', 'cancelado'))`,
+    ),
+  ],
+);
+
+/** 1:1 con negocio. El token va cifrado (la base nunca lo ve en claro). Solo owners y el worker. */
+export const waCuenta = pgTable(
+  "wa_cuenta",
+  {
+    negocioId: uuid("negocio_id")
+      .primaryKey()
+      .references(() => negocio.id, { onDelete: "cascade" }),
+    // Un número de WhatsApp pertenece a un solo negocio (único global).
+    phoneNumberId: text("phone_number_id").notNull(),
+    wabaId: text("waba_id").notNull(),
+    // Número visible para el staff ("+54 9 11 …").
+    displayPhone: text("display_phone").notNull(),
+    // Texto cifrado opaco (nunca el token en claro).
+    accessTokenCifrado: text("access_token_cifrado").notNull(),
+    conectadoAt: timestamp("conectado_at", { withTimezone: true }).notNull().default(sql`now()`),
+  },
+  (table) => [
+    unique("wa_cuenta_phone_number_id_unique").on(table.phoneNumberId),
+    check("wa_cuenta_phone_number_id_check", sql`${table.phoneNumberId} ~ '^[0-9]{1,32}$'`),
+    check("wa_cuenta_waba_id_check", sql`${table.wabaId} ~ '^[0-9]{1,32}$'`),
+    check("wa_cuenta_display_phone_check", sql`length(${table.displayPhone}) BETWEEN 1 AND 32`),
+    check("wa_cuenta_token_check", sql`length(${table.accessTokenCifrado}) BETWEEN 1 AND 4096`),
   ],
 );

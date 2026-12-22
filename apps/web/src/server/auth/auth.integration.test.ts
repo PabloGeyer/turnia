@@ -1,7 +1,7 @@
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import path from "node:path";
 import { MemoryEmailSender } from "@turnia/core";
-import { createDb, getDatabaseUrl } from "@turnia/db";
+import { createDb, emailDelBot, getDatabaseUrl } from "@turnia/db";
 import { tolerateForcedTermination } from "@turnia/db/testing";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
@@ -553,5 +553,258 @@ describe("Blocker 2 (S9): rate limit por IP real, no por header spoofeable", () 
     // Client A is now over its own limit.
     const clientAOverLimit = await attempt("198.51.100.10");
     expect(clientAOverLimit.status).toBe(429);
+  });
+});
+
+describe("Bot del negocio: ningún flujo de auth lo alcanza (cuenta de servicio, S4)", () => {
+  /** Crea el usuario Bot como lo haría la migración (el superusuario esquiva el trigger de email reservado). */
+  async function crearBot(): Promise<{ id: string; email: string }> {
+    const email = emailDelBot(randomUUID());
+    const { rows } = await adminDbPool.query<{ id: string }>(
+      "insert into usuario (email, nombre, email_verified) values ($1, 'Bot', true) returning id",
+      [email],
+    );
+    return { id: rows[0]?.id ?? "", email };
+  }
+  const sesiones = async (usuarioId: string) =>
+    Number(
+      (
+        await adminDbPool.query("select count(*)::int as n from session where user_id = $1", [
+          usuarioId,
+        ])
+      ).rows[0]?.n,
+    );
+  const verificaciones = async () =>
+    Number((await adminDbPool.query("select count(*)::int as n from verification")).rows[0]?.n);
+  const cuentas = async (usuarioId: string) =>
+    Number(
+      (
+        await adminDbPool.query("select count(*)::int as n from account where user_id = $1", [
+          usuarioId,
+        ])
+      ).rows[0]?.n,
+    );
+  const variantes = (email: string) => [
+    email,
+    email.toUpperCase(),
+    ` ${email} `.trim().replace("bot+", "Bot+").replace("turnia.invalid", "Turnia.Invalid"),
+  ];
+
+  it("link mágico: no manda mail, no deja token y responde igual que para un email desconocido", async () => {
+    const bot = await crearBot();
+    const desconocido = await handleRequest(authHighRateLimit, "/sign-in/magic-link", {
+      email: `nadie-${randomUUID()}@turnia.test`,
+    });
+    for (const email of variantes(bot.email)) {
+      emailSender.clear();
+      const antes = await verificaciones();
+      const r = await handleRequest(authHighRateLimit, "/sign-in/magic-link", { email });
+      expect(r.status).toBe(desconocido.status);
+      expect(await r.json()).toEqual(await desconocido.clone().json());
+      expect(emailSender.sent).toHaveLength(0);
+      expect(await verificaciones()).toBe(antes);
+    }
+    expect(await sesiones(bot.id)).toBe(0);
+  });
+
+  it("magicLinkVerify con un token válido para el Bot no crea sesión (defensa en profundidad)", async () => {
+    const bot = await crearBot();
+    const token = `forjado-${randomUUID()}`;
+    await adminDbPool.query(
+      "insert into verification (identifier, value, expires_at) values ($1, $2, now() + interval '5 minutes')",
+      [
+        `magic-link:${token}`,
+        JSON.stringify({ type: "magic-link", email: bot.email, name: "Bot" }),
+      ],
+    );
+    const res = await auth.handler(
+      new Request(
+        `http://localhost:3000/api/auth/magic-link/verify?token=${token}&callbackURL=${encodeURIComponent("http://localhost:3000/")}`,
+        { headers: { origin: "http://localhost:3000" } },
+      ),
+    );
+    // El token se encontró y se consumió (no es INVALID_TOKEN), pero no hay sesión ni cookie.
+    expect(res.headers.get("location") ?? "").not.toMatch(/INVALID_TOKEN/);
+    expect(res.headers.get("set-cookie") ?? "").not.toMatch(/session_token/);
+    expect(await sesiones(bot.id)).toBe(0);
+  });
+
+  it("recuperar contraseña: no manda mail, no deja token y responde igual que para un desconocido", async () => {
+    const bot = await crearBot();
+    const desconocido = await handleRequest(authHighRateLimit, "/request-password-reset", {
+      email: `nadie-${randomUUID()}@turnia.test`,
+    });
+    for (const email of variantes(bot.email)) {
+      emailSender.clear();
+      const antes = await verificaciones();
+      const r = await handleRequest(authHighRateLimit, "/request-password-reset", { email });
+      expect(r.status).toBe(desconocido.status);
+      expect(await r.json()).toEqual(await desconocido.clone().json());
+      expect(emailSender.sent).toHaveLength(0);
+      expect(await verificaciones()).toBe(antes);
+    }
+    const viaApi = await auth.api.requestPasswordReset({ body: { email: bot.email } });
+    expect(viaApi).toEqual(await desconocido.clone().json());
+    expect(emailSender.sent).toHaveLength(0);
+  });
+
+  it("reenviar la verificación no manda mail al Bot", async () => {
+    const bot = await crearBot();
+    emailSender.clear();
+    const r = await handleRequest(authHighRateLimit, "/send-verification-email", {
+      email: bot.email,
+    });
+    expect(r.status).toBe(200);
+    expect(emailSender.sent).toHaveLength(0);
+  });
+
+  it("sign-in con el email del Bot falla igual que uno desconocido, aun con una cuenta con contraseña", async () => {
+    const bot = await crearBot();
+    const password = "test-password-aaaaaaaaaa";
+    const ctx = await authHighRateLimit.$context;
+    await adminDbPool.query(
+      "insert into account (account_id, provider_id, user_id, password) values ($1, 'credential', $2, $3)",
+      [bot.id, bot.id, await ctx.password.hash(password)],
+    );
+    const desconocido = await signInThroughHandler(`nadie-${randomUUID()}@turnia.test`, password);
+    for (const email of variantes(bot.email)) {
+      const r = await signInThroughHandler(email, password);
+      expect(r.status).toBe(desconocido.status);
+      expect(await r.json()).toEqual(await desconocido.clone().json());
+      expect(r.headers.get("set-cookie")).toBeNull();
+    }
+    expect(await sesiones(bot.id)).toBe(0);
+    // y aunque algo la creara por otro camino, la base de sesiones del Bot no se llena
+    await expect(ctx.internalAdapter.createSession(bot.id)).rejects.toThrow();
+    expect(await sesiones(bot.id)).toBe(0);
+  });
+
+  it("registrarse con un email reservado responde igual que con uno existente y no crea nada", async () => {
+    const bot = await crearBot();
+    const existente = `ya-existe-${randomUUID()}@turnia.test`;
+    await signUp(existente);
+    const antesUsuarios = await usuarioCount();
+    const nuevoLibre = `${randomUUID()}@turnia.invalid`; // nunca registrado: igual está reservado
+    emailSender.clear();
+    const ref = await handleRequest(authHighRateLimit, "/sign-up/email", {
+      email: existente,
+      password: "test-password-aaaaaaaaaa",
+      name: "Ana",
+    });
+    for (const email of [...variantes(bot.email), nuevoLibre]) {
+      const r = await handleRequest(authHighRateLimit, "/sign-up/email", {
+        email,
+        password: "test-password-aaaaaaaaaa",
+        name: "Ana",
+      });
+      expect(r.status).toBe(ref.status);
+      expect(Object.keys(await r.json()).sort()).toEqual(
+        Object.keys(await ref.clone().json()).sort(),
+      );
+    }
+    expect(await usuarioCount()).toBe(antesUsuarios);
+    expect(emailSender.sent.filter((m) => /invalid/i.test(m.to))).toHaveLength(0);
+    expect(await cuentas(bot.id)).toBe(0);
+  });
+
+  it("ningún correo sale a una dirección reservada aunque un flujo llegue al sender", async () => {
+    // Link mágico para un dominio reservado que no existe como usuario: tampoco se manda ni se guarda.
+    emailSender.clear();
+    const antes = await verificaciones();
+    await auth.api.signInMagicLink({
+      body: { email: `${randomUUID()}@turnia.invalid` },
+      headers: new Headers(),
+    });
+    expect(emailSender.sent).toHaveLength(0);
+    expect(await verificaciones()).toBe(antes);
+  });
+
+  it("vincular OAuth o cambiar el email hacia el Bot es rechazado", async () => {
+    const bot = await crearBot();
+    const ctx = await auth.$context;
+    await expect(
+      ctx.internalAdapter.linkAccount({
+        accountId: "g-123",
+        providerId: "google",
+        userId: bot.id,
+      }),
+    ).rejects.toThrow();
+    expect(await cuentas(bot.id)).toBe(0);
+    const normal = `cambio-${randomUUID()}@turnia.test`;
+    const { user } = await signUp(normal);
+    await expect(
+      ctx.internalAdapter.updateUser(user.id, { email: emailDelBot(randomUUID()) }),
+    ).rejects.toThrow();
+  });
+
+  it("ninguna actualización del usuario Bot pasa (emailVerified, nombre, imagen), ni por id ni por email", async () => {
+    const bot = await crearBot();
+    const ctx = await auth.$context;
+    for (const cambio of [{ emailVerified: false }, { name: "Otro" }, { image: "x" }]) {
+      await expect(
+        ctx.internalAdapter.updateUser(bot.id, cambio),
+        JSON.stringify(cambio),
+      ).rejects.toThrow();
+    }
+    await expect(
+      ctx.internalAdapter.updateUserByEmail(bot.email, { name: "Otro" }),
+    ).rejects.toThrow();
+    const { rows } = await adminDbPool.query(
+      "select nombre, email_verified from usuario where id = $1",
+      [bot.id],
+    );
+    expect(rows[0]).toEqual({ nombre: "Bot", email_verified: true });
+  });
+
+  it("un usuario normal sigue pudiendo actualizarse", async () => {
+    const { user } = await signUp(`upd-${randomUUID()}@turnia.test`);
+    const ctx = await auth.$context;
+    await ctx.internalAdapter.updateUser(user.id, { name: "Nuevo" });
+    const { rows } = await adminDbPool.query("select nombre from usuario where id = $1", [user.id]);
+    expect(rows[0]?.nombre).toBe("Nuevo");
+  });
+
+  it("filas forjadas de magic link y de reset para el Bot: 403 y sin sesiones ni cuentas", async () => {
+    const bot = await crearBot();
+    const token = `forjado-${randomUUID()}`;
+    await adminDbPool.query(
+      "insert into verification (identifier, value, expires_at) values ($1, $2, now() + interval '5 minutes')",
+      [
+        `magic-link:${token}`,
+        JSON.stringify({ type: "magic-link", email: bot.email.toUpperCase(), name: "Bot" }),
+      ],
+    );
+    // sin callbackURL, la API devuelve el error en lugar de redirigir
+    const ml = await auth.handler(
+      new Request(`http://localhost:3000/api/auth/magic-link/verify?token=${token}`, {
+        headers: { origin: "http://localhost:3000" },
+      }),
+    );
+    expect(ml.status).toBe(403);
+    expect(ml.headers.get("set-cookie") ?? "").not.toMatch(/session_token/);
+
+    const resetToken = `reset-${randomUUID()}`;
+    await adminDbPool.query(
+      "insert into verification (identifier, value, expires_at) values ($1, $2, now() + interval '5 minutes')",
+      [`reset-password:${resetToken}`, bot.id],
+    );
+    const rs = await handleRequest(authHighRateLimit, "/reset-password", {
+      newPassword: "test-password-zzzzzzzzzz",
+      token: resetToken,
+    });
+    expect(rs.status).toBe(403);
+    expect(await sesiones(bot.id)).toBe(0);
+    expect(await cuentas(bot.id)).toBe(0);
+  });
+
+  it("los usuarios normales no se ven afectados", async () => {
+    const email = `normal-${randomUUID()}@turnia.test`;
+    await signUp(email);
+    emailSender.clear();
+    await auth.api.signInMagicLink({ body: { email }, headers: new Headers() });
+    expect(emailSender.findLatest(email)).toBeDefined();
+    emailSender.clear();
+    await auth.api.requestPasswordReset({ body: { email } });
+    expect(emailSender.findLatest(email)).toBeDefined();
   });
 });
