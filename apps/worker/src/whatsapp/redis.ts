@@ -25,15 +25,18 @@ export async function tomarCandado(
   const perdido = new AbortController();
   const timer = setInterval(
     () => {
+      // Si no se puede renovar (la clave ya no es nuestra, o Redis falla) no se sabe si seguimos siendo los dueños:
+      // se da por perdido y el turno se corta antes de escribir o enviar nada más.
+      const perder = () => {
+        clearInterval(timer);
+        perdido.abort();
+      };
       redis
         .eval(EXTENDER, 1, clave, token, String(ttlMs))
         .then((n) => {
-          if (n === 0) {
-            clearInterval(timer);
-            perdido.abort();
-          }
+          if (n === 0) perder();
         })
-        .catch(() => {});
+        .catch(perder);
     },
     Math.max(50, Math.floor(ttlMs / 3)),
   );

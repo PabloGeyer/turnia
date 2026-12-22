@@ -448,6 +448,7 @@ describe("avisos del sistema (autor 'sistema'): salen aunque una persona tenga l
 
   it("con la conversación en humano: el chat del bot sigue bloqueado y el aviso del sistema se registra", async () => {
     const { e } = await enHumano();
+    const claveConfirmacion = `confirmacion-${randomUUID()}`;
     const base = { conversacionId: e.conversacionId, tipo: "texto" as const, ahora: new Date() };
     expect(
       await registrarMensajeSaliente(env.workerDb, {
@@ -459,12 +460,13 @@ describe("avisos del sistema (autor 'sistema'): salen aunque una persona tenga l
     const r = await registrarMensajeSaliente(env.workerDb, {
       ...base,
       contenido: "✅ Listo",
-      claveEnvio: "c2",
+      claveEnvio: claveConfirmacion,
       autor: "sistema",
     });
     expect(r.enviar).toBe(true);
     const [m] = await env.q(
-      "select autor, tipo, estado_envio from mensaje where clave_envio = 'c2'",
+      "select autor, tipo, estado_envio from mensaje where clave_envio = $1",
+      [claveConfirmacion],
     );
     expect(m).toEqual({ autor: "sistema", tipo: "texto", estado_envio: "pendiente" });
     // Idempotente por clave, como el del bot.
@@ -472,7 +474,7 @@ describe("avisos del sistema (autor 'sistema'): salen aunque una persona tenga l
       await registrarMensajeSaliente(env.workerDb, {
         ...base,
         contenido: "x",
-        claveEnvio: "c2",
+        claveEnvio: claveConfirmacion,
         autor: "sistema",
       }),
     ).toMatchObject({ enviar: true, reanudado: true });
@@ -487,17 +489,33 @@ describe("avisos del sistema (autor 'sistema'): salen aunque una persona tenga l
       ahora: new Date(),
       autor: "sistema" as const,
     };
-    expect(await registrarMensajeSaliente(env.workerDb, { ...base, tipo: "link_sena" })).toEqual({
+    expect(
+      await registrarMensajeSaliente(env.workerDb, {
+        ...base,
+        tipo: "link_sena",
+        claveEnvio: `link-${randomUUID()}`,
+      }),
+    ).toEqual({
       enviar: false,
       motivo: "fuera_de_ventana",
     });
     expect(
-      (await registrarMensajeSaliente(env.workerDb, { ...base, tipo: "plantilla" })).enviar,
+      (
+        await registrarMensajeSaliente(env.workerDb, {
+          ...base,
+          tipo: "plantilla",
+          claveEnvio: `confirmacion-${randomUUID()}`,
+        })
+      ).enviar,
     ).toBe(true);
     const ctx = { usuarioId: t.owner, negocioId: t.negocioId };
     await borrarCliente(env.appDb, ctx, { clienteId: e.clienteId, ahora: new Date() });
     expect(
-      await registrarMensajeSaliente(env.workerDb, { ...base, tipo: "plantilla", claveEnvio: "z" }),
+      await registrarMensajeSaliente(env.workerDb, {
+        ...base,
+        tipo: "plantilla",
+        claveEnvio: `link-${randomUUID()}`,
+      }),
     ).toEqual({
       enviar: false,
       motivo: "cliente_borrado",
@@ -506,21 +524,21 @@ describe("avisos del sistema (autor 'sistema'): salen aunque una persona tenga l
 
   it("la base (trigger y RLS) lo hace cumplir: el worker no puede insertar chat de 'bot' en humano ni el panel escribir como 'sistema'", async () => {
     const { t, e } = await enHumano();
-    const insertar = (autor: string, tipo = "texto") =>
+    const insertar = (autor: string, clave: string | null = null, tipo = "texto") =>
       env.asWorker(
-        `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio)
-         values ($1, $2, 'saliente', $3, $4, 'x', 'pendiente')`,
-        [e.conversacionId, t.negocioId, autor, tipo],
+        `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio, clave_envio)
+         values ($1, $2, 'saliente', $3, $4, 'x', 'pendiente', $5)`,
+        [e.conversacionId, t.negocioId, autor, tipo, clave],
       );
     await expect(insertar("bot")).rejects.toMatchObject({ constraint: "mensaje_bot_pausado" });
-    await expect(insertar("sistema")).resolves.toBeDefined();
+    await expect(insertar("sistema", `link-${randomUUID()}`)).resolves.toBeDefined();
     await expect(insertar("persona")).rejects.toBeDefined();
     const comoPanel = env.asApp(t.negocioId, t.owner);
     await expect(
       comoPanel(
-        `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio)
-         values ($1, $2, 'saliente', 'sistema', 'texto', 'x', 'pendiente')`,
-        [e.conversacionId, t.negocioId],
+        `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio, clave_envio)
+         values ($1, $2, 'saliente', 'sistema', 'texto', 'x', 'pendiente', $3)`,
+        [e.conversacionId, t.negocioId, `link-${randomUUID()}`],
       ),
     ).rejects.toBeDefined();
     await expect(
@@ -528,5 +546,52 @@ describe("avisos del sistema (autor 'sistema'): salen aunque una persona tenga l
         e.conversacionId,
       ]),
     ).rejects.toMatchObject({ constraint: "mensaje_inmutable" });
+  });
+
+  it("`sistema` solo con clave link-<uuid> o confirmacion-<uuid>: con texto arbitrario en una conversación en humano la base lo rechaza", async () => {
+    const { t, e } = await enHumano();
+    const insertar = (clave: string | null, tipo = "texto") =>
+      env.asWorker(
+        `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio, clave_envio)
+         values ($1, $2, 'saliente', 'sistema', $3, 'cualquier texto', 'pendiente', $4)`,
+        [e.conversacionId, t.negocioId, tipo, clave],
+      );
+    const u = randomUUID();
+    for (const mala of [
+      "k2",
+      null,
+      "resp-" + u,
+      "aviso-" + u,
+      "link-k2",
+      `link-${u}x`,
+      `xlink-${u}`,
+      `LINK-${u}`,
+      `confirmacion-${u.slice(1)}`,
+    ]) {
+      await expect(insertar(mala), String(mala)).rejects.toMatchObject({
+        constraint: "mensaje_sistema_clave",
+      });
+    }
+    // Por el repositorio (el camino real) también.
+    await expect(
+      registrarMensajeSaliente(env.workerDb, {
+        conversacionId: e.conversacionId,
+        tipo: "texto",
+        contenido: "mensaje libre",
+        ahora: new Date(),
+        claveEnvio: "k2",
+        autor: "sistema",
+      }),
+    ).rejects.toBeDefined();
+    expect(
+      await env.q("select 1 from mensaje where conversacion_id = $1 and autor = 'sistema'", [
+        e.conversacionId,
+      ]),
+    ).toHaveLength(0);
+    for (const buena of [`link-${randomUUID()}`, `confirmacion-${randomUUID()}`]) {
+      await expect(insertar(buena)).resolves.toBeDefined();
+    }
+    await expect(insertar(`link-${randomUUID()}`, "plantilla")).resolves.toBeDefined();
+    await expect(insertar(`link-${randomUUID()}`, "link_sena")).resolves.toBeDefined();
   });
 });

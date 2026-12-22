@@ -34,6 +34,32 @@ describe("candado por clave", () => {
   });
 });
 
+describe("renovación del candado", () => {
+  it("si Redis falla al renovar, el candado se da por perdido (la señal se aborta) en vez de seguir escribiendo", async () => {
+    const clave = `test:lock:${randomUUID()}`;
+    let falla = false;
+    const fragil = new Proxy(redis, {
+      get(t, k) {
+        if (k === "eval") {
+          return (...a: unknown[]) =>
+            falla
+              ? Promise.reject(new Error("ECONNRESET"))
+              : (t.eval as (...x: unknown[]) => Promise<unknown>)(...a);
+        }
+        const v = (t as unknown as Record<string | symbol, unknown>)[k];
+        return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(t) : v;
+      },
+    });
+    const c = await tomarCandado(fragil, clave, 150);
+    expect(c).not.toBeNull();
+    expect(c?.signal.aborted).toBe(false);
+    falla = true;
+    await new Promise((r) => setTimeout(r, 300));
+    expect(c?.signal.aborted).toBe(true);
+    await redis.del(clave);
+  });
+});
+
 describe("límite por ventana", () => {
   it("deja pasar hasta el máximo y corta lo que sigue", async () => {
     const clave = `test:lim:${randomUUID()}`;

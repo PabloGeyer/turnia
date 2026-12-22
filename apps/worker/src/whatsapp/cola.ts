@@ -63,7 +63,8 @@ export interface SistemaWhatsapp {
   close(opciones?: { limpiar?: boolean }): Promise<void>;
 }
 
-const CODIGO_SEGURO = /^[a-z0-9_]{1,60}$/;
+// Empieza con una letra: un mensaje que es solo dígitos (un teléfono) no es un código.
+const CODIGO_SEGURO = /^[a-z][a-z0-9_]{0,59}$/;
 
 /** El mensaje del error si ya es un código corto propio; si no, `error_interno`. Nunca texto del proveedor ni de la base. */
 export function codigoSeguro(error: unknown): string {

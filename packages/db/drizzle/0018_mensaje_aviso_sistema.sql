@@ -23,6 +23,16 @@ BEGIN
         RAISE EXCEPTION 'mensaje saliente must start pendiente'
           USING ERRCODE = 'check_violation', CONSTRAINT = 'mensaje_estado_inicial';
       END IF;
+      -- Un aviso del 'sistema' sale aunque una persona tenga la conversacion: por eso solo puede ser uno de los dos avisos
+      -- que existen (link de la sena o confirmacion del pago), identificados por su clave de idempotencia. Cualquier otro
+      -- texto 'del sistema' (clave ausente o distinta) se rechaza: no es una via para saltear la pausa del bot.
+      IF NEW.autor = 'sistema' AND (
+           NEW.clave_envio IS NULL
+           OR NEW.clave_envio !~ '^(link|confirmacion)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+         ) THEN
+        RAISE EXCEPTION 'sistema messages are only the sena link and the payment confirmation'
+          USING ERRCODE = 'check_violation', CONSTRAINT = 'mensaje_sistema_clave';
+      END IF;
       IF NEW.autor IN ('bot', 'persona', 'sistema') THEN
         SELECT cv.estado, cv.ultimo_mensaje_cliente_at, c.borrado_at INTO v
         FROM public.conversacion cv

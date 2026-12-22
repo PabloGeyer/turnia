@@ -1866,3 +1866,38 @@ describe("jobs enviar-mensaje-persona falsificados no envían nada", () => {
     expect(textosEnviados()).toHaveLength(1);
   });
 });
+
+describe("el código seguro empieza con una letra", () => {
+  it("un mensaje que es solo un teléfono NO pasa por «código»: queda como error_interno", async () => {
+    const t = await crearTenant();
+    const roto = {
+      ...deps,
+      db: {
+        execute: async () => {
+          throw new Error("5491155550001");
+        },
+      } as never,
+    };
+    const otro = crearSistemaWhatsapp({
+      conexion,
+      nombreCola: `wa-test-${randomUUID()}`,
+      deps: roto,
+      reintentos: { intentos: 2, esperaMs: 20 },
+      barridoMs: 60_000,
+    });
+    try {
+      const a = await entrante(t);
+      await otro.encolarAtender(a.payload);
+      const fallido = await esperar(async () => {
+        const jobs = await otro.queue.getJobs(["failed"]);
+        return jobs.find((j) => j.attemptsMade >= 2) ?? false;
+      });
+      expect(fallido.failedReason).toBe("error_interno");
+      expect(JSON.stringify(fallido.stacktrace ?? [])).not.toContain("5491155550001");
+      expect(fallido.failedReason).not.toContain("5491155550001");
+      expect(textoLogs()).not.toContain("5491155550001");
+    } finally {
+      await otro.close({ limpiar: true });
+    }
+  });
+});
