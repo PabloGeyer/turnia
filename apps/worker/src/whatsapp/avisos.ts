@@ -82,6 +82,7 @@ export async function enviarLinkSena(
     const e = await enviarMensajeBot(deps, {
       conv,
       tipo: "link_sena",
+      autor: "sistema",
       texto: mensajeLinkSena({ monto: pago.monto, link }),
       claveEnvio: `link-${pago.pagoId}`,
       plantilla: {
@@ -119,6 +120,7 @@ export async function enviarConfirmacion(
     const e = await enviarMensajeBot(deps, {
       conv,
       tipo: "texto",
+      autor: "sistema",
       texto: `✅ Listo, ${cuando}. ¡Te esperamos!`,
       claveEnvio: `confirmacion-${payload.turnoId}`,
       plantilla: {

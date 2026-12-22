@@ -9,6 +9,7 @@ const hora = new Intl.DateTimeFormat("es-AR", {
 const AUTOR: Record<MensajeVista["autor"], string> = {
   cliente: "Cliente",
   bot: "Bot",
+  sistema: "Aviso automático",
   persona: "Vos o tu equipo",
 };
 

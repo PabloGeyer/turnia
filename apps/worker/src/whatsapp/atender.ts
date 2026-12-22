@@ -360,6 +360,7 @@ export async function atenderConversacion(
     const enviado = await enviarMensajeBot(deps, {
       conv: convActual,
       tipo: "link_sena",
+      autor: "sistema",
       texto: resultado.linkSena.mensaje,
       claveEnvio: `link-${reservaDelLink.pagoId}`,
       plantilla: {

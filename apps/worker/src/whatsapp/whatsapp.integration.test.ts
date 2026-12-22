@@ -16,8 +16,10 @@ import {
   confirmarPago,
   derivarConversacion,
   getDatabaseUrl,
+  leerConversacionParaBot,
   marcarMensajesAtendidos,
   negocioPorPhoneNumberId,
+  obtenerConversacion,
   registrarEstadoEntrega,
   registrarLinkDePago,
   registrarMensajeEntrante,
@@ -1114,7 +1116,7 @@ describe("seña acreditada → «✅ Listo» (S2)", () => {
     await new Promise((r) => setTimeout(r, 150));
     expect(textosEnviados()).toHaveLength(1);
     expect((await salientes(a.conversacionId))[0]).toMatchObject({
-      autor: "bot",
+      autor: "sistema",
       tipo: "texto",
       estado_envio: "enviado",
     });
@@ -1186,7 +1188,7 @@ describe("seña acreditada → «✅ Listo» (S2)", () => {
     expect(wa.outbox).toEqual([]);
   });
 
-  it("con una persona a cargo de la conversación el bot no manda la confirmación", async () => {
+  it("con una persona a cargo, la confirmación igual sale (aviso del sistema) y se ve en la bandeja", async () => {
     const t = await crearTenant();
     const { a, turno } = await reservarYPagar(t);
     await confirmarPago(workerDb, {
@@ -1196,19 +1198,105 @@ describe("seña acreditada → «✅ Listo» (S2)", () => {
       monto: 3000,
       ahora: min(AHORA, 5),
     });
-    await derivarConversacion(workerDb, {
-      conversacionId: a.conversacionId,
-      motivo: "x",
-      ahora: reloj,
-    });
+    const ctx = { usuarioId: t.owner, negocioId: t.negocioId };
+    await tomarConversacion(appDb, ctx, { conversacionId: a.conversacionId, ahora: reloj });
     expect(
       await enviarConfirmacion(
         deps,
         { negocioId: t.negocioId, turnoId: turno.id },
         async (_c, fn) => fn(),
       ),
-    ).toBe("omitido");
+    ).toBe("enviado");
+    expect(textosEnviados()).toEqual(["✅ Listo, viernes 15:30. ¡Te esperamos!"]);
+    expect((await salientes(a.conversacionId))[0]).toMatchObject({
+      autor: "sistema",
+      tipo: "texto",
+      estado_envio: "enviado",
+      clave_envio: `confirmacion-${turno.id}`,
+    });
+    // La bandeja (panel) lo ve.
+    const detalle = await obtenerConversacion(appDb, ctx, a.conversacionId, { limiteMensajes: 50 });
+    expect(detalle?.mensajes.map((m) => m.autor)).toContain("sistema");
+    // Y es idempotente.
+    expect(
+      await enviarConfirmacion(
+        deps,
+        { negocioId: t.negocioId, turnoId: turno.id },
+        async (_c, fn) => fn(),
+      ),
+    ).toBe("ya_enviado");
+    expect(textosEnviados()).toHaveLength(1);
+  });
+
+  it("con una persona a cargo, el link de la seña igual sale; el chat del bot sigue bloqueado", async () => {
+    const t = await crearTenant();
+    const { a, pago } = await reservarYPagar(t);
+    await registrarLinkDePago(workerDb, {
+      pagoId: pago.id,
+      preferenciaId: "pref-h",
+      link: LINK_MP,
+      ahora: reloj,
+    });
+    await derivarConversacion(workerDb, {
+      conversacionId: a.conversacionId,
+      motivo: "x",
+      ahora: reloj,
+    });
+    expect(
+      await enviarLinkSena(deps, { negocioId: t.negocioId, pagoId: pago.id }, async (_c, fn) =>
+        fn(),
+      ),
+    ).toBe("enviado");
+    expect(textosEnviados()).toEqual([`Para confirmarlo, aboná la seña de $3.000 acá: ${LINK_MP}`]);
+    expect((await salientes(a.conversacionId))[0]).toMatchObject({
+      autor: "sistema",
+      tipo: "link_sena",
+      clave_envio: `link-${pago.id}`,
+    });
+    // El bot NO contesta el chat mientras la persona tiene la conversación.
+    const b = await entrante(t, { contenido: "gracias" });
+    expect(await atender(b.payload)).toBe("humano");
+    expect(llm.solicitudes).toHaveLength(0);
+    expect(textosEnviados()).toHaveLength(1);
+    const conv = (await leerConversacionParaBot(workerDb, a.conversacionId)) as NonNullable<
+      Awaited<ReturnType<typeof leerConversacionParaBot>>
+    >;
+    expect(
+      await enviarMensajeBot(deps, {
+        conv,
+        tipo: "texto",
+        texto: "chat del bot",
+        claveEnvio: "chat-1",
+      }),
+    ).toEqual({ estado: "omitido", motivo: "humano" });
+    expect(textosEnviados()).toHaveLength(1);
+  });
+
+  it("fuera de la ventana y con una persona a cargo: el aviso del sistema usa la plantilla (o nada)", async () => {
+    const t = await crearTenant();
+    const { a, turno } = await reservarYPagar(t, new Date(reloj.getTime() - 25 * 3_600_000));
+    await confirmarPago(workerDb, {
+      negocioId: t.negocioId,
+      turnoId: turno.id,
+      mpPaymentId: "mp-3",
+      monto: 3000,
+      ahora: min(AHORA, 5),
+    });
+    await derivarConversacion(workerDb, {
+      conversacionId: a.conversacionId,
+      motivo: "x",
+      ahora: reloj,
+    });
+    const job = { negocioId: t.negocioId, turnoId: turno.id };
+    expect(await enviarConfirmacion(deps, job, async (_c, fn) => fn())).toBe("omitido");
     expect(wa.outbox).toEqual([]);
+    deps = { ...deps, plantillas: { idioma: "es_AR", turnoConfirmado: "turno_confirmado" } };
+    expect(await enviarConfirmacion(deps, job, async (_c, fn) => fn())).toBe("enviado");
+    expect(wa.outbox[0]).toMatchObject({ tipo: "plantilla", nombre: "turno_confirmado" });
+    expect((await salientes(a.conversacionId))[0]).toMatchObject({
+      autor: "sistema",
+      tipo: "plantilla",
+    });
   });
 });
 

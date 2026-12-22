@@ -27,6 +27,11 @@ export interface EnvioBot {
   claveEnvio: string;
   /** Qué plantilla usar si la ventana de 24 h está cerrada. */
   plantilla?: PlantillaEnvio;
+  /**
+   * `bot` (por defecto): chat del bot, se calla si una persona tiene la conversación. `sistema`: aviso (link de la seña,
+   * confirmación del pago) que sale igual con una persona a cargo; misma ventana de 24 h y plantilla fuera de ella.
+   */
+  autor?: "bot" | "sistema";
   /** Entrantes que esta respuesta atiende: se marcan en la misma transacción que la guarda. */
   atendidos?: string[];
   /** Se llama entre guardar y enviar (p. ej. derivar a una persona: la respuesta ya quedó guardada). */
@@ -186,6 +191,7 @@ export async function enviarMensajeBot(
       contenido: envio.texto,
       ahora: deps.ahora(),
       claveEnvio: envio.claveEnvio,
+      ...(envio.autor ? { autor: envio.autor } : {}),
       ...(envio.atendidos ? { atendidos: envio.atendidos } : {}),
     });
     return r;
