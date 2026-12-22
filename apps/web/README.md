@@ -222,6 +222,11 @@ persona"). La conversación muestra los últimos 100 mensajes **como texto plano
   (`mensaje.persona_no_encolado`, solo el id): T5 debería barrer los `persona` + `pendiente` sin job. Las constantes viven acá porque
   `@turnia/core` está fuera de esta superficie: al fijar el contrato, moverlas a core.
 
+### Límites aceptados (A7, A8)
+
+- **A7.** El registro del `state` de Embedded Signup vive en memoria del proceso web (`estado-signup.ts`): con varias instancias, la devolución de Meta puede caer en otra y el alta falla (se vuelve a intentar). Moverlo a Redis si se escala.
+- **A8.** Contestar desde la bandeja valida sesión, negocio, `humano` y la ventana de 24 h **al guardar**; el worker envía lo guardado sin revalidar la ventana (la hace cumplir el trigger de la base al insertar y Meta al enviar).
+
 ### Clientes `/panel/clientes` (S9)
 
 Lista (con búsqueda por nombre o teléfono) y ficha con los turnos del cliente (servicio, profesional, precio, estado; los

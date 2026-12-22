@@ -30,6 +30,34 @@ describe("BurbujaMensaje", () => {
     expect(html).not.toContain("dangerouslySetInnerHTML");
   });
 
+  it("`<script>`, links markdown con `javascript:` y el carácter de derecha a izquierda (U+202E) salen solo como texto escapado", () => {
+    const rlo = String.fromCharCode(0x202e);
+    const html = renderToStaticMarkup(
+      <BurbujaMensaje
+        mensaje={{
+          ...base,
+          contenido: `<script>alert(1)</script> [x](javascript:alert(1)) ${rlo}gpj.exe`,
+        }}
+      />,
+    );
+    expect(html).not.toContain("<script");
+    expect(html).not.toMatch(/<a[\s>]/);
+    expect(html).not.toMatch(/href=/);
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("[x](javascript:alert(1))");
+    // El texto llega entero (sin interpretarse) dentro de un solo párrafo.
+    expect(html).toContain(`${rlo}gpj.exe`);
+  });
+
+  it("un aviso del sistema se rotula como automático", () => {
+    const html = renderToStaticMarkup(
+      <BurbujaMensaje
+        mensaje={{ ...base, autor: "sistema", direccion: "saliente", contenido: "✅ Listo" }}
+      />,
+    );
+    expect(html).toContain("Aviso automático");
+  });
+
   it("conserva los saltos de línea sin HTML y rotula el autor y el tipo", () => {
     const html = renderToStaticMarkup(
       <BurbujaMensaje mensaje={{ ...base, contenido: "línea 1\nlínea 2" }} />,

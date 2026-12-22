@@ -137,6 +137,41 @@ describe("bandeja: tomar, contestar y devolver", () => {
     expect((await estadoDe(convB)).tomada_por).toBeNull();
   });
 
+  it("con el id de una conversación de OTRO negocio (siendo dueño del propio) las tres acciones dan conversacion_no_encontrada y no escriben ni encolan nada", async () => {
+    const cuenta = async () =>
+      (await base.admin.query("select count(*)::int as n from mensaje")).rows[0].n as number;
+    const antes = await cuenta();
+    const estadoAntes = await estadoDe(convC);
+    const encolados: unknown[] = [];
+    for (const [usuario, negocio, ajena] of [
+      [base.owner, base.negocio, convC],
+      [base.otro, base.negocio2, convA],
+      [base.otro, base.negocio2, convB],
+    ] as const) {
+      const c = ctx(usuario, negocio);
+      expect(await tomarPanel(base.db, c, ajena, AHORA)).toMatchObject({
+        ok: false,
+        codigo: "conversacion_no_encontrada",
+      });
+      expect(await devolverAlBotPanel(base.db, c, ajena)).toMatchObject({
+        ok: false,
+        codigo: "conversacion_no_encontrada",
+      });
+      expect(
+        await responderPanel(
+          base.db,
+          c,
+          { conversacionId: ajena, contenido: "hola" },
+          { ahora: AHORA, encolar: async (p) => void encolados.push(p) },
+        ),
+      ).toMatchObject({ ok: false, codigo: "conversacion_no_encontrada" });
+      expect(await obtenerConversacionPanel(base.db, c, ajena)).toBeNull();
+    }
+    expect(encolados).toEqual([]);
+    expect(await cuenta()).toBe(antes);
+    expect(await estadoDe(convC)).toEqual(estadoAntes);
+  });
+
   it("el staff toma (el bot se pausa) y otra persona recibe 'ya tomada'", async () => {
     expect(await tomarPanel(base.db, ctx(base.staff, base.negocio), convA, AHORA)).toEqual({
       ok: true,
