@@ -75,6 +75,7 @@ export {
   hashWaMessageId,
   listarConversaciones,
   listarMensajesRecientes,
+  MENSAJE_CONTENIDO_MAX,
   type MensajeEntranteInput,
   type MensajeEntranteResultado,
   type MensajeSalienteResultado,
@@ -163,6 +164,10 @@ export {
 } from "./reservas.js";
 export * as schema from "./schema.js";
 export { assertUuid, withTenant, withUsuario } from "./tenant.js";
+export {
+  listarTurnosDelClienteParaPanel,
+  type TurnoDelClienteParaPanel,
+} from "./turnos-cliente.js";
 export {
   conectarWaCuenta,
   desconectarWaCuenta,
