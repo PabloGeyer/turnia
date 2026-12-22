@@ -2260,16 +2260,15 @@ describe("pago: transiciones de la base ≡ TRANSICIONES_PAGO de @turnia/core", 
 // ---------------------------------------------------------------------------
 
 describe("turnia_worker: mínimo privilegio", () => {
-  it("no lee datos personales del turno (cliente_*), ni precio, ni con select *; las columnas que necesita sí", async () => {
+  it("no lee el teléfono del turno (cliente_telefono; el nombre sí, Fase 6), ni precio, ni con select *; las columnas que necesita sí", async () => {
     const t = await crearTenant();
     const { turno } = await conSena(t);
     for (const consulta of [
       sql`select cliente_telefono from turno where id = ${turno.id}`,
-      sql`select cliente_nombre from turno where id = ${turno.id}`,
       sql`select * from turno where id = ${turno.id}`,
       sql`select precio from turno where id = ${turno.id}`,
       sql`select id from turno where cliente_telefono = ${CLIENTE.telefono}`,
-      sql`update turno set estado = estado where cliente_nombre is not null`,
+      sql`update turno set estado = estado where cliente_telefono is not null`,
     ]) {
       expect(await sqlstate(workerDb.execute(consulta))).toBe("42501");
     }
