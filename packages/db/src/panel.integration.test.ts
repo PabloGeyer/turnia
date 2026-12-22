@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { ingresosDelMes } from "@turnia/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   guardarAlertas,
@@ -727,6 +728,71 @@ describe("leerDatosMetricas (S2, S10)", () => {
       expect(primero[c2.clienteId]).toBe(d(11).toISOString());
       expect(primero[cOtro.clienteId]).toBeUndefined();
     }
+  });
+
+  it("devuelve los pagos de los turnos del rango aunque se hayan aprobado antes (la seña retenida de un ausente cuenta en sus ingresos)", async () => {
+    const t = await env.crearTenant();
+    const otro = await env.crearTenant();
+    const agenda = await sembrarAgenda(env, t);
+    const agendaOtro = await sembrarAgenda(env, otro);
+    const c = await sembrarCliente(env, t);
+    const cOtro = await sembrarCliente(env, otro);
+    const inicio = new Date("2030-04-01T13:00:00Z");
+    const aprobada = new Date("2030-03-20T12:00:00Z");
+    const pagar = async (
+      ag: Agenda,
+      cli: string,
+      ini: Date,
+      monto: number,
+      estadoTurno: string,
+      aprobadaAt = aprobada,
+    ) => {
+      const turnoId = await sembrarTurno(env, ag, {
+        inicio: ini,
+        estado: "pendiente_sena",
+        clienteId: cli,
+        senaMonto: monto,
+      });
+      const [p] = await env.q(
+        "insert into pago (negocio_id, turno_id, monto) values ($1, $2, $3) returning id",
+        [ag.negocioId, turnoId, monto],
+      );
+      await env.q(
+        "update pago set estado = 'aprobado', mp_payment_id = $2, aprobado_at = $3 where id = $1",
+        [String(p?.id), `mp-${String(p?.id)}`, aprobadaAt],
+      );
+      await env.q("update turno set estado = 'reservado', vence_at = null where id = $1", [
+        turnoId,
+      ]);
+      await env.q("update turno set estado = $2 where id = $1", [turnoId, estadoTurno]);
+      return turnoId;
+    };
+    const ausente = await pagar(agenda, c.clienteId, inicio, 1200, "ausente");
+    // Pago de un turno de OTRO mes (aprobado dentro del rango): no es de este rango y no se devuelve.
+    await pagar(
+      agenda,
+      c.clienteId,
+      new Date("2030-06-10T13:00:00Z"),
+      700,
+      "ausente",
+      new Date("2030-04-10T12:00:00Z"),
+    );
+    await pagar(agendaOtro, cOtro.clienteId, inicio, 999, "ausente");
+
+    const r = await leerDatosMetricas(env.appDb, owner(t), { desde, hasta });
+    expect(r.pagos.map((p) => [p.turnoId, p.monto])).toEqual([[ausente, 1200]]);
+    const ing = ingresosDelMes({
+      turnos: r.turnos.map((x) => ({ ...x, clienteId: x.clienteId ?? "" })),
+      pagos: r.pagos.map((p) => ({
+        turnoId: p.turnoId,
+        monto: p.monto,
+        estado: p.estado as "aprobado",
+      })),
+      mes: "2030-04",
+      zonaHoraria: "UTC",
+    });
+    expect(ing.actual).toBe(1200);
+    expect(ing.senasRetenidas).toBe(1200);
   });
 
   it("otro negocio, o un usuario que no es miembro, no ve nada de este", async () => {

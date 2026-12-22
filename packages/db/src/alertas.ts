@@ -12,15 +12,18 @@ type Db = NodePgDatabase<typeof schema>;
  * Fase 6 · T2: alertas por WhatsApp al celular del dueño (S3, S6, S7), registro de lo ya enviado (una sola vez) y la
  * confirmación del recordatorio (S8). Ver drizzle/0019_panel_alertas.sql para RLS, grants y funciones.
  *
- * Verificación del celular (S6): `pedirVerificacionCelular` (owner, `turnia_app`) genera un código de 6 dígitos, guarda
- * solo su HMAC-SHA256 y lo DEVUELVE a quien llama (la web), que lo encola para que el worker lo mande por el WhatsApp del
- * negocio; el worker nunca lee el hash. `confirmarCelular` compara hashes dentro de la base (sin cortocircuito), cuenta los
- * intentos (máximo 5) y usa el reloj de la base para el vencimiento (10 min).
+ * Verificación del celular (S6): la web SOLO pide (`pedirVerificacionCelular`, owner: pedido + 60 s de espera + 5 por 24 h; no hay
+ * código) y encola un job con ids (`@turnia/core`: `PayloadVerificacionCelular`). El worker (`generarVerificacionCelular`) genera
+ * el código con un CSPRNG, guarda solo su HMAC-SHA256 (secreto del servidor `ALERTAS_CODIGO_SECRET`, que no llega a la base) y lo
+ * manda por el WhatsApp del negocio. `confirmarCelular` (owner) recibe el código, lo hashea con el mismo secreto y la base compara
+ * sin cortocircuito, cuenta los intentos (máximo 5) y usa su reloj para el vencimiento (10 min). El owner nunca elige ni lee el hash.
  */
 
 export const VERIFICACION_TTL_MS = 10 * 60_000;
 export const VERIFICACION_INTENTOS_MAXIMO = 5;
 export const VERIFICACION_ESPERA_MS = 60_000;
+/** Pedidos de verificación por negocio en una ventana de 24 h. */
+export const VERIFICACION_PEDIDOS_DIARIOS_MAXIMO = 5;
 /** Zona del negocio cuando todavía no tiene `config_turnos` (el default de la columna). */
 export const ZONA_HORARIA_POR_DEFECTO = "America/Argentina/Buenos_Aires";
 
@@ -34,6 +37,10 @@ export type AlertasCodigo =
   | "ya_verificado"
   /** Se pidió un código hace menos de 60 s. */
   | "demasiado_pronto"
+  /** Ya se pidieron 5 códigos en las últimas 24 h. */
+  | "limite_diario"
+  /** Falta (o es demasiado corto) `ALERTAS_CODIGO_SECRET` en producción. */
+  | "secreto_faltante"
   | "sin_codigo"
   | "codigo_expirado"
   | "codigo_incorrecto"
@@ -266,32 +273,56 @@ export async function guardarAlertas(
 
 export interface OpcionesVerificacion {
   /**
-   * Secreto del servidor (HMAC): con él, quien lea la base no puede adivinar el código de 6 dígitos desde el hash.
-   * Tiene que ser el mismo al pedir y al confirmar. Sin secreto el hash igual está atado al negocio y al celular.
+   * Secreto del servidor del HMAC del código. Si no viene se lee de `ALERTAS_CODIGO_SECRET`. El MISMO valor en la web (confirma) y
+   * el worker (genera). En producción es obligatorio (mínimo 16 caracteres) y su falta es `secreto_faltante`; fuera de producción
+   * (`NODE_ENV !== "production"`) se usa un secreto fijo de desarrollo. Nunca llega a la base.
    */
   secreto?: string;
 }
 
-export interface VerificacionPedida {
-  /** El código de 6 dígitos: va al celular, nunca se guarda ni se loguea. Quien llama lo encola para el worker. */
-  codigo: string;
-  /** Destino del mensaje (E.164). */
-  celular: string;
-  expiraAt: Date;
-  pedidoAt: Date;
-  /** Clave de idempotencia para `reclamarNotificacion` con tipo `verificacion` (un envío por pedido). */
-  claveEnvio: string;
+/** Variable de entorno con el secreto del HMAC del código de verificación. */
+export const CODIGO_SECRETO_ENV = "ALERTAS_CODIGO_SECRET";
+const SECRETO_DESARROLLO = "turnia-dev-alertas-codigo-secret-no-usar-en-produccion";
+const SECRETO_LARGO_MINIMO = 16;
+
+/** Resuelve el secreto del HMAC; en producción falla cerrado (sin secreto o demasiado corto) en vez de usar un valor por defecto. */
+export function resolverSecretoCodigo(
+  opciones?: OpcionesVerificacion,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const dado = opciones?.secreto;
+  const secreto = dado !== undefined && dado !== "" ? dado : env[CODIGO_SECRETO_ENV];
+  if (env.NODE_ENV === "production") {
+    if (secreto === undefined || secreto.length < SECRETO_LARGO_MINIMO) {
+      throw new AlertasError(
+        "secreto_faltante",
+        `${CODIGO_SECRETO_ENV} es obligatorio en producción (mínimo ${SECRETO_LARGO_MINIMO} caracteres).`,
+      );
+    }
+    return secreto;
+  }
+  return secreto !== undefined && secreto !== "" ? secreto : SECRETO_DESARROLLO;
 }
 
-function hashDeCodigo(
+/**
+ * HMAC-SHA256 hex del código, atado al negocio y al celular. Lo calculan la web (al confirmar) y el worker (al generar); la base
+ * solo guarda y compara el hash.
+ */
+export function hashDeCodigoVerificacion(
   negocioId: string,
   celular: string,
   codigo: string,
   opciones?: OpcionesVerificacion,
 ): string {
-  return createHmac("sha256", opciones?.secreto ?? "")
+  return createHmac("sha256", resolverSecretoCodigo(opciones))
     .update(`${negocioId}:${celular}:${codigo}`)
     .digest("hex");
+}
+
+export interface VerificacionPedida {
+  /** Id del pedido: va en el job (`@turnia/core`, `PayloadVerificacionCelular`). El código NO existe todavía. */
+  pedidoId: string;
+  pedidoAt: Date;
 }
 
 /** Bloquea la fila del negocio (si es del owner) y devuelve su celular; `undefined` si no hay fila visible. */
@@ -310,45 +341,39 @@ async function celularBloqueado(tx: Db, ctx: TenantContext): Promise<string | nu
 }
 
 /**
- * Owner: genera el código de 6 dígitos para el celular cargado y guarda solo su hash (vence a los 10 minutos con el reloj de la
- * base; un pedido cada 60 s). Devuelve el código y el destino para que la web los encole al worker.
+ * Owner: pide verificar el celular cargado. SOLO registra el pedido (la base aplica 60 s entre pedidos y un máximo de
+ * `VERIFICACION_PEDIDOS_DIARIOS_MAXIMO` por 24 h, con su reloj); no hay código todavía ni el owner lo elige. Un pedido nuevo
+ * invalida el código anterior. Devuelve el id del pedido para encolar `enviar-codigo-verificacion-celular` (ids solamente); el
+ * worker genera y manda el código (`generarVerificacionCelular`).
  */
 export async function pedirVerificacionCelular(
   db: Db,
   ctx: TenantContext,
   opciones?: OpcionesVerificacion,
 ): Promise<VerificacionPedida> {
-  const codigo = String(randomInt(0, 1_000_000)).padStart(6, "0");
+  resolverSecretoCodigo(opciones); // falla cerrado antes de gastar un pedido del tope diario
   try {
     const r = await withTenant(db, ctx, async (tx) => {
       const celular = await celularBloqueado(tx, ctx);
-      if (celular === undefined || celular === null) return { resultado: "sin_celular" as const };
-      const hash = hashDeCodigo(ctx.negocioId, celular, codigo, opciones);
+      if (celular === undefined || celular === null) return { resultado: "sin_celular" };
       const f = await tx.execute<{
         resultado: string;
-        celular: string | null;
-        expira_at: Date | string | null;
+        pedido_id: string | null;
         pedido_at: Date | string | null;
-      }>(sql`select * from public.alertas_pedir_verificacion(${hash})`);
+      }>(sql`select * from public.alertas_pedir_verificacion()`);
       const fila = f.rows[0];
       if (!fila) throw new Error("alertas_pedir_verificacion no devolvió resultado");
       return {
         resultado: fila.resultado,
-        celular: fila.celular,
-        expiraAt: aFecha(fila.expira_at),
+        pedidoId: fila.pedido_id,
         pedidoAt: aFecha(fila.pedido_at),
       };
     });
     switch (r.resultado) {
       case "ok": {
-        const { celular, expiraAt, pedidoAt } = r as {
-          celular: string | null;
-          expiraAt: Date | null;
-          pedidoAt: Date | null;
-        };
-        if (celular === null || expiraAt === null || pedidoAt === null)
-          throw new Error("respuesta incompleta");
-        return { codigo, celular, expiraAt, pedidoAt, claveEnvio: pedidoAt.toISOString() };
+        const { pedidoId, pedidoAt } = r as { pedidoId: string | null; pedidoAt: Date | null };
+        if (pedidoId === null || pedidoAt === null) throw new Error("respuesta incompleta");
+        return { pedidoId, pedidoAt };
       }
       case "sin_celular":
         throw new AlertasError("sin_celular", "Primero cargá tu celular.");
@@ -359,9 +384,75 @@ export async function pedirVerificacionCelular(
           "demasiado_pronto",
           "Ya te mandamos un código hace un momento. Esperá un minuto para pedir otro.",
         );
+      case "limite_diario":
+        throw new AlertasError(
+          "limite_diario",
+          "Pediste muchos códigos hoy. Probá de nuevo mañana.",
+        );
       default:
         throw new Error(`resultado inesperado: ${r.resultado}`);
     }
+  } catch (error) {
+    throw traducir(error);
+  }
+}
+
+export type VerificacionGenerada =
+  | {
+      resultado: "ok";
+      /** Código de 6 dígitos (CSPRNG): va por WhatsApp al celular; no se guarda ni se loguea. */
+      codigo: string;
+      /** Destino del mensaje (E.164). */
+      celular: string;
+      expiraAt: Date;
+      /** Clave para `reclamarNotificacion` con tipo `verificacion` (un envío por pedido). */
+      claveEnvio: string;
+    }
+  /** El pedido ya no rige: hay otro más nuevo, cambió el celular, ya se verificó o pasaron 10 minutos. No se manda nada. */
+  | { resultado: "no_vigente" }
+  /** Ya se generó el código de este pedido (reintento del job): no se genera otro. */
+  | { resultado: "ya_generado" };
+
+/**
+ * Worker (`turnia_worker`): genera el código de 6 dígitos con un CSPRNG para el pedido `pedidoId`, guarda solo su HMAC-SHA256
+ * (la base no ve el código ni el secreto) y lo devuelve junto al celular para que el job lo mande por el WhatsApp del negocio. Una
+ * sola vez por pedido y solo si sigue vigente. El job debe llamar `reclamarNotificacion({ tipo: "verificacion", clave:
+ * claveEnvio })` y enviar solo si `nuevo`. Sin secreto en producción lanza `secreto_faltante` sin tocar la base.
+ */
+export async function generarVerificacionCelular(
+  db: Db,
+  input: { negocioId: string; pedidoId: string },
+  opciones?: OpcionesVerificacion,
+): Promise<VerificacionGenerada> {
+  assertUuid(input?.negocioId, "negocioId");
+  assertUuid(input.pedidoId, "pedidoId");
+  resolverSecretoCodigo(opciones);
+  try {
+    const actual = await leerAlertasDelNegocio(db, input.negocioId);
+    if (!actual || actual.celular === null || actual.celularVerificado) {
+      return { resultado: "no_vigente" };
+    }
+    const codigo = String(randomInt(0, 1_000_000)).padStart(6, "0");
+    const hash = hashDeCodigoVerificacion(input.negocioId, actual.celular, codigo, opciones);
+    const r = await db.execute<{ resultado: string; expira_at: Date | string | null }>(
+      sql`select * from public.alertas_generar_verificacion(${input.negocioId}::uuid, ${input.pedidoId}::uuid, ${actual.celular}, ${hash})`,
+    );
+    const fila = r.rows[0];
+    if (!fila) throw new Error("alertas_generar_verificacion no devolvió resultado");
+    if (fila.resultado === "no_vigente" || fila.resultado === "ya_generado") {
+      return { resultado: fila.resultado };
+    }
+    const expiraAt = aFecha(fila.expira_at);
+    if (fila.resultado !== "ok" || expiraAt === null) {
+      throw new Error(`resultado inesperado: ${fila.resultado}`);
+    }
+    return {
+      resultado: "ok",
+      codigo,
+      celular: actual.celular,
+      expiraAt,
+      claveEnvio: input.pedidoId,
+    };
   } catch (error) {
     throw traducir(error);
   }
@@ -380,10 +471,11 @@ export async function confirmarCelular(
   if (typeof codigo !== "string" || !/^[0-9]{6}$/.test(codigo)) {
     throw datosInvalidos("El código tiene 6 dígitos");
   }
+  resolverSecretoCodigo(opciones); // falla cerrado antes de gastar un intento
   try {
     const r = await withTenant(db, ctx, async (tx) => {
       const celular = await celularBloqueado(tx, ctx);
-      const hash = hashDeCodigo(ctx.negocioId, celular ?? "", codigo, opciones);
+      const hash = hashDeCodigoVerificacion(ctx.negocioId, celular ?? "", codigo, opciones);
       const f = await tx.execute<{ resultado: string; intentos_restantes: number }>(
         sql`select * from public.alertas_confirmar_verificacion(${hash})`,
       );
@@ -612,11 +704,13 @@ export type ResultadoConfirmacionRecordatorio =
   | { resultado: "confirmado" }
   | { resultado: "ya_confirmado" }
   | { resultado: "turno_no_reservado" }
+  /** `ahora >= inicio`: ya no tiene sentido confirmar la asistencia (lo marca el negocio con "¿Vino?"). */
+  | { resultado: "turno_ya_empezo" }
   | { resultado: "turno_no_encontrado" };
 
 /**
  * Worker: el cliente tocó "Confirmo" en el recordatorio. Exige el `clienteId` de la conversación (el turno tiene que ser suyo: el
- * botón trae el id del turno, que no es una credencial) y que el turno siga `reservado`. Idempotente. No cambia el estado del turno
+ * botón trae el id del turno, que no es una credencial) y que el turno siga `reservado` y no haya empezado (`ahora < inicio`, si no `turno_ya_empezo`). Idempotente. No cambia el estado del turno
  * (no existe un estado "confirmado": la confirmación es un dato aparte que ve el panel). Cancelar es `cancelarTurno` con
  * `quienCancela: "cliente"` como el Bot.
  */
@@ -630,13 +724,20 @@ export async function registrarConfirmacionRecordatorio(
   try {
     return await db.transaction(async (tx) => {
       // Primero el turno (el mismo orden de locks que cancelar/vencer): no se confirma un turno que se está cancelando.
-      const t = await tx.execute<{ negocio_id: string; estado: string; cliente_id: string | null }>(
-        sql`select negocio_id, estado, cliente_id from turno where id = ${input.turnoId} for update`,
+      const t = await tx.execute<{
+        negocio_id: string;
+        estado: string;
+        cliente_id: string | null;
+        inicio: Date | string;
+      }>(
+        sql`select negocio_id, estado, cliente_id, inicio from turno where id = ${input.turnoId} for update`,
       );
       const turno = t.rows[0];
       if (!turno || turno.cliente_id !== input.clienteId)
         return { resultado: "turno_no_encontrado" };
       if (turno.estado !== "reservado") return { resultado: "turno_no_reservado" };
+      if (ahora.getTime() >= (aFecha(turno.inicio) as Date).getTime())
+        return { resultado: "turno_ya_empezo" };
       const r = await tx.execute(sql`
         insert into confirmacion_turno (turno_id, negocio_id, confirmado_at)
         values (${input.turnoId}, ${turno.negocio_id}, ${ahora})

@@ -1,9 +1,11 @@
 import { createHmac, randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   AlertasError,
   confirmarCelular,
+  generarVerificacionCelular,
   guardarAlertas,
+  hashDeCodigoVerificacion,
   leerAlertas,
   leerAlertasDelNegocio,
   listarNegociosParaResumenes,
@@ -11,7 +13,9 @@ import {
   pedirVerificacionCelular,
   reclamarNotificacion,
   registrarConfirmacionRecordatorio,
+  resolverSecretoCodigo,
   VERIFICACION_INTENTOS_MAXIMO,
+  VERIFICACION_PEDIDOS_DIARIOS_MAXIMO,
   ZONA_HORARIA_POR_DEFECTO,
 } from "./alertas.js";
 import {
@@ -39,7 +43,8 @@ afterAll(async () => {
 const owner = (t: Tenant) => ({ usuarioId: t.owner, negocioId: t.negocioId });
 const staff = (t: Tenant) => ({ usuarioId: t.staff, negocioId: t.negocioId });
 const CELULAR = "+5491155550000";
-const codigoDe = async (p: Promise<{ codigo: string }>) => (await p).codigo;
+/** El "WhatsApp" del negocio: lo que el worker mandaría al celular del dueño. */
+const enviados: { celular: string; codigo: string; claveEnvio: string }[] = [];
 const codigoMalo = (bueno: string) => (bueno === "000000" ? "000001" : "000000");
 
 async function codigoDeError(p: Promise<unknown>): Promise<string | undefined> {
@@ -51,11 +56,38 @@ async function codigoDeError(p: Promise<unknown>): Promise<string | undefined> {
   return undefined;
 }
 
-/** Deja al negocio con celular cargado y un código pedido; devuelve el código. */
+/**
+ * Flujo completo de S6 con un sender falso: el owner pide (la web), el worker genera el código, reclama el envío y lo manda al
+ * celular (aquí `enviados`). Devuelve el código que recibió el celular.
+ */
+async function pedirYEntregar(t: Tenant, opciones?: { secreto?: string }): Promise<string> {
+  const pedido = await pedirVerificacionCelular(env.appDb, owner(t), opciones);
+  const gen = await generarVerificacionCelular(
+    env.workerDb,
+    { negocioId: t.negocioId, pedidoId: pedido.pedidoId },
+    opciones,
+  );
+  if (gen.resultado !== "ok") throw new Error(`no se generó el código: ${gen.resultado}`);
+  const { nuevo } = await reclamarNotificacion(env.workerDb, {
+    negocioId: t.negocioId,
+    tipo: "verificacion",
+    clave: gen.claveEnvio,
+    ahora: new Date(),
+  });
+  if (!nuevo) throw new Error("envío ya reclamado");
+  enviados.push({ celular: gen.celular, codigo: gen.codigo, claveEnvio: gen.claveEnvio });
+  return gen.codigo;
+}
+
+/** Deja al negocio con celular cargado y un código entregado; devuelve el código. */
 async function conCodigo(t: Tenant, celular = CELULAR): Promise<string> {
   await guardarAlertas(env.appDb, owner(t), { celular });
-  return codigoDe(pedirVerificacionCelular(env.appDb, owner(t)));
+  return pedirYEntregar(t);
 }
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe("preferencias de alertas (S3, S7)", () => {
   it("sin fila devuelve los valores por defecto, igual para owner y staff; el staff no ve el celular", async () => {
@@ -267,17 +299,15 @@ describe("preferencias de alertas (S3, S7)", () => {
     const t = await env.crearTenant();
     const hash = "a".repeat(64);
     expect(await sqlstate(env.asWorker("select * from alertas_preferencias()"))).toBe("42501");
-    expect(
-      await sqlstate(env.asWorker("select * from alertas_pedir_verificacion($1)", [hash])),
-    ).toBe("42501");
+    expect(await sqlstate(env.asWorker("select * from alertas_pedir_verificacion()"))).toBe(
+      "42501",
+    );
     expect(
       await sqlstate(env.asWorker("select * from alertas_confirmar_verificacion($1)", [hash])),
     ).toBe("42501");
     expect(await sqlstate(env.asWorker("select comparar_constante('a', 'a')"))).toBe("42501");
     const staffRaw = env.asApp(t.negocioId, t.staff);
-    expect(await sqlstate(staffRaw("select * from alertas_pedir_verificacion($1)", [hash]))).toBe(
-      "42501",
-    );
+    expect(await sqlstate(staffRaw("select * from alertas_pedir_verificacion()"))).toBe("42501");
     expect(
       await sqlstate(staffRaw("select * from alertas_confirmar_verificacion($1)", [hash])),
     ).toBe("42501");
@@ -294,9 +324,9 @@ describe("preferencias de alertas (S3, S7)", () => {
     const f = await env.q(`
       select p.proname, p.prosecdef, p.proconfig::text as config, has_function_privilege('public', p.oid, 'execute') as publico
       from pg_proc p where p.pronamespace = 'public'::regnamespace
-        and p.proname in ('alertas_preferencias', 'alertas_pedir_verificacion', 'alertas_confirmar_verificacion', 'comparar_constante')
+        and p.proname in ('alertas_preferencias', 'alertas_pedir_verificacion', 'alertas_generar_verificacion', 'alertas_confirmar_verificacion', 'comparar_constante')
       order by 1`);
-    expect(f).toHaveLength(4);
+    expect(f).toHaveLength(5);
     for (const fn of f) {
       expect(fn.publico).toBe(false);
       expect(String(fn.config)).toContain("search_path=pg_catalog, public, pg_temp");
@@ -309,28 +339,266 @@ describe("preferencias de alertas (S3, S7)", () => {
 });
 
 describe("verificación del celular del dueño (S6)", () => {
-  it("pedir devuelve un código de 6 dígitos; la base guarda solo el hash HMAC y vence a los 10 minutos", async () => {
+  it("pedir solo registra el pedido (sin código ni hash); el worker genera el código y la base guarda solo su HMAC con vencimiento de 10 minutos", async () => {
     const t = await env.crearTenant();
     await guardarAlertas(env.appDb, owner(t), { celular: CELULAR });
-    const r = await pedirVerificacionCelular(env.appDb, owner(t), { secreto: "pimienta" });
-    expect(r.codigo).toMatch(/^\d{6}$/);
-    expect(r.celular).toBe(CELULAR);
+    const pedido = await pedirVerificacionCelular(env.appDb, owner(t));
+    expect(Object.keys(pedido).sort()).toEqual(["pedidoAt", "pedidoId"]);
+    expect(pedido.pedidoId).toMatch(/^[0-9a-f-]{36}$/);
+    // todavía no hay código: ni hash ni vencimiento, y nada que confirmar
+    expect(
+      await env.q(
+        "select codigo_hash, codigo_expira_at, codigo_pedido_id from alertas_negocio where negocio_id = $1",
+        [t.negocioId],
+      ),
+    ).toEqual([{ codigo_hash: null, codigo_expira_at: null, codigo_pedido_id: pedido.pedidoId }]);
+    expect(await codigoDeError(confirmarCelular(env.appDb, owner(t), "123456"))).toBe("sin_codigo");
+
+    const gen = await generarVerificacionCelular(
+      env.workerDb,
+      { negocioId: t.negocioId, pedidoId: pedido.pedidoId },
+      { secreto: "pimienta-pimienta-1" },
+    );
+    if (gen.resultado !== "ok") throw new Error("debía generar");
+    expect(gen.codigo).toMatch(/^\d{6}$/);
+    expect(gen.celular).toBe(CELULAR);
+    expect(gen.claveEnvio).toBe(pedido.pedidoId);
     const [fila] = await env.q(
-      "select codigo_hash, codigo_intentos, extract(epoch from (codigo_expira_at - codigo_pedido_at)) as ttl, a::text as todo from alertas_negocio a where negocio_id = $1",
+      "select codigo_hash, codigo_intentos, extract(epoch from (codigo_expira_at - now())) as ttl, a::text as todo from alertas_negocio a where negocio_id = $1",
       [t.negocioId],
     );
     expect(fila?.codigo_hash).toBe(
-      createHmac("sha256", "pimienta")
-        .update(`${t.negocioId}:${CELULAR}:${r.codigo}`)
+      createHmac("sha256", "pimienta-pimienta-1")
+        .update(`${t.negocioId}:${CELULAR}:${gen.codigo}`)
         .digest("hex"),
     );
-    expect(String(fila?.todo)).not.toContain(r.codigo);
+    expect(String(fila?.todo)).not.toContain(gen.codigo);
     expect(fila?.codigo_intentos).toBe(0);
-    expect(Number(fila?.ttl)).toBe(600);
-    expect(r.expiraAt.getTime() - r.pedidoAt.getTime()).toBe(600_000);
-    expect(r.claveEnvio).toBe(r.pedidoAt.toISOString());
+    expect(Number(fila?.ttl)).toBeGreaterThan(590);
+    expect(Number(fila?.ttl)).toBeLessThanOrEqual(600);
+    expect(gen.expiraAt.getTime()).toBeGreaterThan(Date.now() + 590_000);
     // el estado visible no filtra nada del código
-    expect(JSON.stringify(await leerAlertas(env.appDb, owner(t)))).not.toContain(r.codigo);
+    expect(JSON.stringify(await leerAlertas(env.appDb, owner(t)))).not.toContain(gen.codigo);
+    expect(JSON.stringify(await leerAlertasDelNegocio(env.workerDb, t.negocioId))).not.toContain(
+      gen.codigo,
+    );
+  });
+
+  it("flujo completo con un sender falso: el código llega al celular, el owner lo confirma con el secreto del servidor y queda verificado", async () => {
+    const t = await env.crearTenant();
+    await guardarAlertas(env.appDb, owner(t), { celular: CELULAR });
+    const antes = enviados.length;
+    const codigo = await pedirYEntregar(t, { secreto: "secreto-del-servidor-1" });
+    expect(enviados).toHaveLength(antes + 1);
+    expect(enviados[antes]).toMatchObject({ celular: CELULAR, codigo });
+    // otro secreto (otro servidor / el owner adivinando): no verifica
+    expect(
+      await codigoDeError(
+        confirmarCelular(env.appDb, owner(t), codigo, { secreto: "otro-secreto-xxxxxxx" }),
+      ),
+    ).toBe("codigo_incorrecto");
+    await expect(
+      confirmarCelular(env.appDb, owner(t), codigo, { secreto: "secreto-del-servidor-1" }),
+    ).resolves.toMatchObject({ celularVerificadoAt: expect.any(Date) });
+    expect((await leerAlertas(env.appDb, owner(t))).celularVerificado).toBe(true);
+    // el envío quedó reclamado una sola vez por pedido
+    expect(
+      await notificacionEnviada(env.workerDb, {
+        negocioId: t.negocioId,
+        tipo: "verificacion",
+        clave: enviados[antes]?.claveEnvio ?? "",
+      }),
+    ).toBe(true);
+  });
+
+  it("el owner no puede elegir ni leer el hash: sin grants sobre las columnas, pedir() no recibe argumentos y confirmar(h) sin hash guardado no verifica", async () => {
+    const t = await env.crearTenant();
+    await guardarAlertas(env.appDb, owner(t), { celular: CELULAR });
+    const raw = env.asApp(t.negocioId, t.owner);
+    const hashElegido = createHmac("sha256", "").update("x").digest("hex");
+    // no puede escribir las columnas del código ni la verificación
+    expect(
+      await sqlstate(
+        raw(
+          "update alertas_negocio set codigo_hash = $1, codigo_expira_at = now() + interval '1 hour'",
+          [hashElegido],
+        ),
+      ),
+    ).toBe("42501");
+    for (const sentencia of [
+      "update alertas_negocio set celular_verificado_at = now()",
+      "update alertas_negocio set codigo_pedido_id = gen_random_uuid()",
+      "update alertas_negocio set codigo_pedidos = 0",
+    ]) {
+      expect(await sqlstate(raw(sentencia))).toBe("42501");
+    }
+    // ni leerlas
+    for (const columna of [
+      "codigo_hash",
+      "codigo_expira_at",
+      "codigo_intentos",
+      "codigo_pedido_id",
+      "codigo_pedidos",
+      "codigo_pedidos_desde",
+    ]) {
+      expect(await sqlstate(raw(`select ${columna} from alertas_negocio`))).toBe("42501");
+    }
+    expect(await sqlstate(raw("select a.* from alertas_negocio a"))).toBe("42501");
+    // pedir con un hash elegido por el owner ya no existe
+    expect(await sqlstate(raw("select * from alertas_pedir_verificacion($1)", [hashElegido]))).toBe(
+      "42883",
+    );
+    // pedir() (sin argumentos) registra el pedido pero no guarda ningún hash: confirmar(h) no verifica nada
+    const [pedido] = await raw("select * from alertas_pedir_verificacion()");
+    expect(pedido?.resultado).toBe("ok");
+    const [conf] = await raw("select * from alertas_confirmar_verificacion($1)", [hashElegido]);
+    expect(conf?.resultado).toBe("sin_codigo");
+    expect(
+      await env.q("select celular_verificado_at from alertas_negocio where negocio_id = $1", [
+        t.negocioId,
+      ]),
+    ).toEqual([{ celular_verificado_at: null }]);
+  });
+
+  it("generar es solo del worker: el owner y el staff reciben 42501; el worker no puede leer el hash ni escribir la tabla, y guarda el hash una sola vez por pedido", async () => {
+    const t = await env.crearTenant();
+    await guardarAlertas(env.appDb, owner(t), { celular: CELULAR });
+    const pedido = await pedirVerificacionCelular(env.appDb, owner(t));
+    const args = [t.negocioId, pedido.pedidoId, CELULAR, "a".repeat(64)];
+    const sentencia = "select * from alertas_generar_verificacion($1::uuid, $2::uuid, $3, $4)";
+    expect(await sqlstate(env.asApp(t.negocioId, t.owner)(sentencia, args))).toBe("42501");
+    expect(await sqlstate(env.asApp(t.negocioId, t.staff)(sentencia, args))).toBe("42501");
+    expect(await sqlstate(env.asWorker("select codigo_hash from alertas_negocio"))).toBe("42501");
+    expect(
+      await sqlstate(env.asWorker("update alertas_negocio set codigo_hash = $1", ["a".repeat(64)])),
+    ).toBe("42501");
+    // hash con formato inválido: rechazado
+    expect(
+      await sqlstate(env.asWorker(sentencia, [t.negocioId, pedido.pedidoId, CELULAR, "xyz"])),
+    ).toBe("23514");
+    const [r1] = await env.asWorker(sentencia, args);
+    expect(r1?.resultado).toBe("ok");
+    const [r2] = await env.asWorker(sentencia, args);
+    expect(r2?.resultado).toBe("ya_generado");
+  });
+
+  it("generar solo vale para el pedido vigente: otro pedido, celular cambiado o pedido de más de 10 minutos son no_vigente; un reintento no genera otro código", async () => {
+    const t = await env.crearTenant();
+    await guardarAlertas(env.appDb, owner(t), { celular: CELULAR });
+    const generar = (pedidoId: string) =>
+      generarVerificacionCelular(env.workerDb, { negocioId: t.negocioId, pedidoId });
+    const pasarEspera = (intervalo = "61 seconds") =>
+      env.q(
+        `update alertas_negocio set codigo_pedido_at = now() - interval '${intervalo}' where negocio_id = $1`,
+        [t.negocioId],
+      );
+    expect(await generar(randomUUID())).toEqual({ resultado: "no_vigente" });
+    const viejo = await pedirVerificacionCelular(env.appDb, owner(t));
+    await pasarEspera();
+    const nuevo = await pedirVerificacionCelular(env.appDb, owner(t));
+    expect(await generar(viejo.pedidoId)).toEqual({ resultado: "no_vigente" });
+    // un pedido de hace más de 10 minutos ya no rige
+    await pasarEspera("11 minutes");
+    expect(await generar(nuevo.pedidoId)).toEqual({ resultado: "no_vigente" });
+    await pasarEspera();
+    const tercero = await pedirVerificacionCelular(env.appDb, owner(t));
+    // cambiar el celular antes de que el worker genere: el pedido deja de regir
+    await guardarAlertas(env.appDb, owner(t), { celular: "+5491166660000" });
+    expect(await generar(tercero.pedidoId)).toEqual({ resultado: "no_vigente" });
+    expect(
+      await env.q("select codigo_hash from alertas_negocio where negocio_id = $1", [t.negocioId]),
+    ).toEqual([{ codigo_hash: null }]);
+    await pasarEspera();
+    const cuarto = await pedirVerificacionCelular(env.appDb, owner(t));
+    expect((await generar(cuarto.pedidoId)).resultado).toBe("ok");
+    expect(await generar(cuarto.pedidoId)).toEqual({ resultado: "ya_generado" });
+  });
+
+  it("tope diario: 5 pedidos por negocio en 24 h; cambiar el celular no lo reinicia; pasadas 24 h se libera", async () => {
+    const t = await env.crearTenant();
+    await guardarAlertas(env.appDb, owner(t), { celular: CELULAR });
+    const pasarEspera = () =>
+      env.q(
+        "update alertas_negocio set codigo_pedido_at = now() - interval '61 seconds' where negocio_id = $1",
+        [t.negocioId],
+      );
+    for (let i = 0; i < VERIFICACION_PEDIDOS_DIARIOS_MAXIMO; i++) {
+      await pasarEspera();
+      await pedirVerificacionCelular(env.appDb, owner(t));
+    }
+    await pasarEspera();
+    expect(await codigoDeError(pedirVerificacionCelular(env.appDb, owner(t)))).toBe(
+      "limite_diario",
+    );
+    // cambiar de número no esquiva el tope
+    await guardarAlertas(env.appDb, owner(t), { celular: "+5491166660000" });
+    await pasarEspera();
+    expect(await codigoDeError(pedirVerificacionCelular(env.appDb, owner(t)))).toBe(
+      "limite_diario",
+    );
+    expect(
+      await env.q("select codigo_pedidos as n from alertas_negocio where negocio_id = $1", [
+        t.negocioId,
+      ]),
+    ).toEqual([{ n: 5 }]);
+    // otro negocio tiene su propio tope
+    const otro = await env.crearTenant();
+    await guardarAlertas(env.appDb, owner(otro), { celular: CELULAR });
+    await expect(pedirVerificacionCelular(env.appDb, owner(otro))).resolves.toBeDefined();
+    // 24 h después (reloj de la base) vuelve a pedir
+    await env.q(
+      "update alertas_negocio set codigo_pedidos_desde = now() - interval '24 hours 1 second' where negocio_id = $1",
+      [t.negocioId],
+    );
+    await expect(pedirVerificacionCelular(env.appDb, owner(t))).resolves.toBeDefined();
+    expect(
+      await env.q("select codigo_pedidos as n from alertas_negocio where negocio_id = $1", [
+        t.negocioId,
+      ]),
+    ).toEqual([{ n: 1 }]);
+  });
+
+  it("el secreto es obligatorio en producción (falla cerrado, sin tocar la base) y en desarrollo usa uno fijo", async () => {
+    const t = await env.crearTenant();
+    await guardarAlertas(env.appDb, owner(t), { celular: CELULAR });
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("ALERTAS_CODIGO_SECRET", "");
+    expect(() => resolverSecretoCodigo()).toThrow(AlertasError);
+    expect(() => resolverSecretoCodigo({ secreto: "corto" })).toThrow(/obligatorio/);
+    expect(() => hashDeCodigoVerificacion(t.negocioId, CELULAR, "123456")).toThrow(/obligatorio/);
+    expect(await codigoDeError(pedirVerificacionCelular(env.appDb, owner(t)))).toBe(
+      "secreto_faltante",
+    );
+    expect(await codigoDeError(confirmarCelular(env.appDb, owner(t), "123456"))).toBe(
+      "secreto_faltante",
+    );
+    expect(
+      await codigoDeError(
+        generarVerificacionCelular(env.workerDb, {
+          negocioId: t.negocioId,
+          pedidoId: randomUUID(),
+        }),
+      ),
+    ).toBe("secreto_faltante");
+    // no gastó el tope diario ni dejó un pedido
+    expect(
+      await env.q(
+        "select codigo_pedidos as n, codigo_pedido_id from alertas_negocio where negocio_id = $1",
+        [t.negocioId],
+      ),
+    ).toEqual([{ n: 0, codigo_pedido_id: null }]);
+    // con el secreto de la variable de entorno sí
+    vi.stubEnv("ALERTAS_CODIGO_SECRET", "x".repeat(32));
+    expect(resolverSecretoCodigo()).toBe("x".repeat(32));
+    await expect(pedirVerificacionCelular(env.appDb, owner(t))).resolves.toBeDefined();
+    // fuera de producción hay un secreto de desarrollo fijo (y la variable manda si existe)
+    vi.stubEnv("NODE_ENV", "test");
+    vi.stubEnv("ALERTAS_CODIGO_SECRET", "");
+    const dev = resolverSecretoCodigo();
+    expect(dev.length).toBeGreaterThan(16);
+    expect(resolverSecretoCodigo()).toBe(dev);
+    vi.stubEnv("ALERTAS_CODIGO_SECRET", "otro-secreto-de-prueba");
+    expect(resolverSecretoCodigo()).toBe("otro-secreto-de-prueba");
   });
 
   it("solo el owner pide; sin celular, sin tocar; ya verificado; y no se pide dos veces seguidas (60 s)", async () => {
@@ -341,7 +609,7 @@ describe("verificación del celular del dueño (S6)", () => {
     expect(await codigoDeError(pedirVerificacionCelular(env.appDb, staff(t)))).toBe("solo_owner");
     await guardarAlertas(env.appDb, owner(t), { celular: CELULAR });
     expect(await codigoDeError(pedirVerificacionCelular(env.appDb, staff(t)))).toBe("solo_owner");
-    const c = await codigoDe(pedirVerificacionCelular(env.appDb, owner(t)));
+    const c = await pedirYEntregar(t);
     expect(await codigoDeError(pedirVerificacionCelular(env.appDb, owner(t)))).toBe(
       "demasiado_pronto",
     );
@@ -422,7 +690,7 @@ describe("verificación del celular del dueño (S6)", () => {
       "update alertas_negocio set codigo_pedido_at = now() - interval '61 seconds' where negocio_id = $1",
       [t.negocioId],
     );
-    const nuevo = await codigoDe(pedirVerificacionCelular(env.appDb, owner(t)));
+    const nuevo = await pedirYEntregar(t);
     expect(
       await env.q("select codigo_intentos as n from alertas_negocio where negocio_id = $1", [
         t.negocioId,
@@ -478,7 +746,7 @@ describe("verificación del celular del dueño (S6)", () => {
     await env.q("update alertas_negocio set codigo_pedido_at = null where negocio_id = $1", [
       t.negocioId,
     ]);
-    const viejo = await codigoDe(pedirVerificacionCelular(env.appDb, owner(t)));
+    const viejo = await pedirYEntregar(t);
     await guardarAlertas(env.appDb, owner(t), { celular: "+5491177770000" });
     expect(
       await env.q(
@@ -500,7 +768,7 @@ describe("verificación del celular del dueño (S6)", () => {
   it("el hash está atado al negocio, al celular y al secreto: un código de otro negocio o con otro secreto no verifica", async () => {
     const t = await env.crearTenant();
     await guardarAlertas(env.appDb, owner(t), { celular: CELULAR });
-    const c = await codigoDe(pedirVerificacionCelular(env.appDb, owner(t), { secreto: "uno" }));
+    const c = await pedirYEntregar(t, { secreto: "uno" });
     expect(await codigoDeError(confirmarCelular(env.appDb, owner(t), c, { secreto: "otro" }))).toBe(
       "codigo_incorrecto",
     );
@@ -810,6 +1078,36 @@ describe("confirmación del recordatorio (S8)", () => {
     ).toEqual([{ n: 0 }]);
   });
 
+  it("no confirma un turno que ya empezó (ahora >= inicio); no deja fila", async () => {
+    const t = await env.crearTenant();
+    const agenda = await sembrarAgenda(env, t);
+    const c = await sembrarCliente(env, t);
+    const inicio = new Date("2030-03-05T13:00:00Z");
+    const turnoId = await sembrarTurno(env, agenda, { inicio, clienteId: c.clienteId });
+    for (const ahoraTarde of [inicio, new Date(inicio.getTime() + 60_000)]) {
+      expect(
+        await registrarConfirmacionRecordatorio(env.workerDb, {
+          turnoId,
+          clienteId: c.clienteId,
+          ahora: ahoraTarde,
+        }),
+      ).toEqual({ resultado: "turno_ya_empezo" });
+    }
+    expect(
+      await env.q("select count(*)::int as n from confirmacion_turno where turno_id = $1", [
+        turnoId,
+      ]),
+    ).toEqual([{ n: 0 }]);
+    // un instante antes del inicio todavía confirma
+    expect(
+      await registrarConfirmacionRecordatorio(env.workerDb, {
+        turnoId,
+        clienteId: c.clienteId,
+        ahora: new Date(inicio.getTime() - 1),
+      }),
+    ).toEqual({ resultado: "confirmado" });
+  });
+
   it("la base lo exige: insertar la confirmación de un turno no reservado es 23514; la app no inserta; otro negocio no ve", async () => {
     const t = await env.crearTenant();
     const otro = await env.crearTenant();
@@ -894,11 +1192,7 @@ describe("lecturas del worker para los jobs", () => {
       celular: "+5491188880001",
       resumenDiario: false,
     });
-    await confirmarCelular(
-      env.appDb,
-      owner(sinResumen),
-      await codigoDe(pedirVerificacionCelular(env.appDb, owner(sinResumen))),
-    );
+    await confirmarCelular(env.appDb, owner(sinResumen), await pedirYEntregar(sinResumen));
     for (let i = 0; i < 3; i++) {
       const t = await env.crearTenant();
       await guardarAlertas(env.appDb, owner(t), {
@@ -906,11 +1200,7 @@ describe("lecturas del worker para los jobs", () => {
         resumenSemanal: i === 2,
         resumenDiario: i !== 2 || false,
       });
-      await confirmarCelular(
-        env.appDb,
-        owner(t),
-        await codigoDe(pedirVerificacionCelular(env.appDb, owner(t))),
-      );
+      await confirmarCelular(env.appDb, owner(t), await pedirYEntregar(t));
       verificados.push(t.negocioId);
     }
     const todos: string[] = [];

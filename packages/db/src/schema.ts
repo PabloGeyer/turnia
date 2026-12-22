@@ -764,8 +764,9 @@ export const waCuenta = pgTable(
 /**
  * 1:1 con negocio. Preferencias de alertas + celular del dueño (E.164) y su verificación. Solo owners
  * leen/escriben la tabla; el staff ve las preferencias por `alertas_preferencias()`. El código de verificación
- * (hash, vencimiento, intentos) lo escriben solo las funciones `alertas_pedir_verificacion` y
- * `alertas_confirmar_verificacion`: ningún rol de la app tiene grant sobre esas columnas.
+ * (hash, vencimiento, intentos, pedido) lo escriben solo las funciones `alertas_pedir_verificacion` (owner: registra el pedido),
+ * `alertas_generar_verificacion` (worker: guarda el hash del código que generó) y `alertas_confirmar_verificacion` (owner):
+ * ningún rol tiene grant sobre esas columnas.
  */
 export const alertasNegocio = pgTable(
   "alertas_negocio",
@@ -792,6 +793,11 @@ export const alertasNegocio = pgTable(
     codigoExpiraAt: timestamp("codigo_expira_at", { withTimezone: true }),
     codigoIntentos: smallint("codigo_intentos").notNull().default(0),
     codigoPedidoAt: timestamp("codigo_pedido_at", { withTimezone: true }),
+    // Pedido de verificación en curso (lo crea el owner; el worker genera el código para ESE pedido, una sola vez).
+    codigoPedidoId: uuid("codigo_pedido_id"),
+    // Tope diario de pedidos: ventana fija de 24 h desde el primer pedido, máximo 5 (cada pedido cuesta un mensaje).
+    codigoPedidos: smallint("codigo_pedidos").notNull().default(0),
+    codigoPedidosDesde: timestamp("codigo_pedidos_desde", { withTimezone: true }),
     actualizadoAt: timestamp("actualizado_at", { withTimezone: true })
       .notNull()
       .default(sql`now()`),
@@ -815,6 +821,7 @@ export const alertasNegocio = pgTable(
         AND (${table.codigoHash} IS NULL OR ${table.codigoHash} ~ '^[0-9a-f]{64}$')
         AND ${table.codigoIntentos} BETWEEN 0 AND 5`,
     ),
+    check("alertas_pedidos_check", sql`${table.codigoPedidos} BETWEEN 0 AND 5`),
   ],
 );
 

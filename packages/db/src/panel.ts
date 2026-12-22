@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, gte, inArray, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, lt, lte, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { aFecha } from "./clientes.js";
 import {
@@ -346,7 +346,7 @@ export interface PagoParaMetricas {
 export interface DatosMetricas {
   /** Turnos que empiezan en `[desde, hasta)`, por inicio. */
   turnos: TurnoParaMetricas[];
-  /** Pagos aprobados (y sus reembolsos) cuya aprobación o reembolso cae en `[desde, hasta)`. */
+  /** Pagos (aprobados o ya reembolsados) de esos turnos, aunque se hayan aprobado o reembolsado fuera del rango. */
   pagos: PagoParaMetricas[];
   /** Horario del negocio y de cada profesional (`desde`/`hasta` en hora local, `HH:MM:SS`). */
   franjas: { profesionalId: string | null; diaSemana: number; desde: string; hasta: string }[];
@@ -418,9 +418,19 @@ export async function leerDatosMetricas(
         .where(
           and(
             eq(schema.pago.negocioId, negocioId),
-            or(
-              and(gte(schema.pago.aprobadoAt, desde), lt(schema.pago.aprobadoAt, hasta)),
-              and(gte(schema.pago.reembolsadoAt, desde), lt(schema.pago.reembolsadoAt, hasta)),
+            // Por los turnos del rango, no por la fecha del pago: la seña de un ausente/cancelado se aprobó antes de `desde`.
+            inArray(
+              schema.pago.turnoId,
+              tx
+                .select({ id: schema.turno.id })
+                .from(schema.turno)
+                .where(
+                  and(
+                    eq(schema.turno.negocioId, negocioId),
+                    gte(schema.turno.inicio, desde),
+                    lt(schema.turno.inicio, hasta),
+                  ),
+                ),
             ),
           ),
         )

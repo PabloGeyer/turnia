@@ -15,6 +15,9 @@ CREATE TABLE "alertas_negocio" (
 	"codigo_expira_at" timestamp with time zone,
 	"codigo_intentos" smallint DEFAULT 0 NOT NULL,
 	"codigo_pedido_at" timestamp with time zone,
+	"codigo_pedido_id" uuid,
+	"codigo_pedidos" smallint DEFAULT 0 NOT NULL,
+	"codigo_pedidos_desde" timestamp with time zone,
 	"actualizado_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "alertas_resumen_diario_hora_check" CHECK ("alertas_negocio"."resumen_diario_hora" BETWEEN 0 AND 23),
 	CONSTRAINT "alertas_resumen_semanal_dia_check" CHECK ("alertas_negocio"."resumen_semanal_dia" BETWEEN 0 AND 6),
@@ -24,7 +27,8 @@ CREATE TABLE "alertas_negocio" (
 	CONSTRAINT "alertas_verificado_check" CHECK ("alertas_negocio"."celular_verificado_at" IS NULL OR "alertas_negocio"."celular_dueno" IS NOT NULL),
 	CONSTRAINT "alertas_codigo_check" CHECK (("alertas_negocio"."codigo_hash" IS NULL) = ("alertas_negocio"."codigo_expira_at" IS NULL)
         AND ("alertas_negocio"."codigo_hash" IS NULL OR "alertas_negocio"."codigo_hash" ~ '^[0-9a-f]{64}$')
-        AND "alertas_negocio"."codigo_intentos" BETWEEN 0 AND 5)
+        AND "alertas_negocio"."codigo_intentos" BETWEEN 0 AND 5),
+	CONSTRAINT "alertas_pedidos_check" CHECK ("alertas_negocio"."codigo_pedidos" BETWEEN 0 AND 5)
 );
 --> statement-breakpoint
 CREATE TABLE "confirmacion_turno" (
@@ -70,7 +74,8 @@ ALTER TABLE confirmacion_turno FORCE ROW LEVEL SECURITY;
 
 -- alertas_negocio · turnia_app: SOLO owners del negocio activo, y sin tocar nunca el codigo de verificacion
 -- (hash, vencimiento, intentos, pedido): esas columnas no tienen grant, las escriben las funciones definer de abajo.
--- Si el owner leyera el hash podria adivinar offline los 6 digitos y "verificar" un celular que no tiene.
+-- Si el owner leyera el hash podria adivinar offline los 6 digitos y "verificar" un celular que no tiene, y si lo
+-- escribiera (o eligiera el hash al pedir) podria verificar cualquier celular sin recibir un codigo.
 GRANT SELECT (negocio_id, sena_recibida, turno_cancelado, resumen_diario, resumen_diario_hora, resumen_semanal,
               resumen_semanal_dia, resumen_semanal_hora, algo_anda_mal, recordatorio_hora, celular_dueno,
               celular_verificado_at, actualizado_at)
@@ -97,7 +102,8 @@ CREATE POLICY alertas_negocio_update ON alertas_negocio FOR UPDATE TO turnia_app
 --> statement-breakpoint
 
 -- alertas_negocio · turnia_worker: lee preferencias y celular para mandar las alertas; NUNCA el codigo de verificacion
--- (ni hash, ni vencimiento, ni intentos) y no escribe. El codigo viaja en el job que encola la web.
+-- (ni hash, ni vencimiento, ni intentos) y no escribe la tabla: el hash lo guarda solo `alertas_generar_verificacion`.
+-- El codigo en claro lo genera el worker (CSPRNG), va por WhatsApp al celular y no pasa por la base ni por la cola.
 GRANT SELECT (negocio_id, sena_recibida, turno_cancelado, resumen_diario, resumen_diario_hora, resumen_semanal,
               resumen_semanal_dia, resumen_semanal_hora, algo_anda_mal, recordatorio_hora, celular_dueno,
               celular_verificado_at, actualizado_at)
@@ -107,7 +113,8 @@ CREATE POLICY alertas_negocio_worker_select ON alertas_negocio FOR SELECT TO tur
 --> statement-breakpoint
 
 -- Cambiar el celular invalida la verificacion y el codigo en curso (un codigo enviado al numero viejo no verifica el nuevo).
--- `codigo_pedido_at` se conserva a proposito: cambiar de numero no reinicia el tiempo de espera entre pedidos.
+-- `codigo_pedido_at`, `codigo_pedidos` y `codigo_pedidos_desde` se conservan a proposito: cambiar de numero no reinicia ni la
+-- espera entre pedidos ni el tope diario (si no, un owner lo esquivaria cambiando el celular).
 CREATE FUNCTION public.alertas_negocio_validar()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -123,6 +130,7 @@ BEGIN
     NEW.codigo_hash := NULL;
     NEW.codigo_expira_at := NULL;
     NEW.codigo_intentos := 0;
+    NEW.codigo_pedido_id := NULL;
   END IF;
   RETURN NEW;
 END;
@@ -209,12 +217,12 @@ REVOKE ALL ON FUNCTION public.alertas_preferencias() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.alertas_preferencias() TO turnia_app;
 --> statement-breakpoint
 
--- Pide un codigo de verificacion para el celular cargado. Solo owners del negocio activo. Recibe el HASH (HMAC-SHA256 hex,
--- lo calcula la app: la base nunca ve el codigo en claro), fija el vencimiento a 10 minutos con el RELOJ DE LA BASE (no el de
--- quien llama: un owner con SQL propio no puede alargarlo) y exige 60 s entre pedidos (cada pedido cuesta un mensaje).
--- Devuelve un resultado en vez de lanzar: sin_celular | ya_verificado | demasiado_pronto | ok.
-CREATE FUNCTION public.alertas_pedir_verificacion(p_hash text)
-RETURNS TABLE (resultado text, celular text, expira_at timestamptz, pedido_at timestamptz)
+-- PEDIR (owner): registra un pedido de verificacion para el celular cargado y devuelve su id; NO recibe ni devuelve ningun codigo
+-- ni hash (el owner no elige lo que se guarda). Un pedido nuevo invalida el codigo anterior. Exige 60 s entre pedidos y un tope de
+-- 5 pedidos por negocio por ventana de 24 h (reloj de la BASE; cada pedido cuesta un mensaje de WhatsApp). Devuelve un resultado
+-- en vez de lanzar: sin_celular | ya_verificado | demasiado_pronto | limite_diario | ok. La web encola un job con ids solamente.
+CREATE FUNCTION public.alertas_pedir_verificacion()
+RETURNS TABLE (resultado text, pedido_id uuid, pedido_at timestamptz)
 LANGUAGE plpgsql
 VOLATILE
 SECURITY DEFINER
@@ -224,44 +232,105 @@ AS $$
 DECLARE
   v_negocio uuid := public.app_setting_uuid('app.negocio_id');
   v_ahora timestamptz := now();
-  v_expira timestamptz := now() + interval '10 minutes';
+  v_pedido uuid := gen_random_uuid();
+  v_desde timestamptz;
+  v_n integer;
   a public.alertas_negocio%ROWTYPE;
 BEGIN
   IF v_negocio IS NULL OR NOT public.es_owner(v_negocio) THEN
     RAISE EXCEPTION 'only an owner of the active negocio verifies the celular'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
+  SELECT * INTO a FROM public.alertas_negocio n WHERE n.negocio_id = v_negocio FOR UPDATE;
+  IF NOT FOUND OR a.celular_dueno IS NULL THEN
+    RETURN QUERY SELECT 'sin_celular'::text, NULL::uuid, NULL::timestamptz;
+    RETURN;
+  END IF;
+  IF a.celular_verificado_at IS NOT NULL THEN
+    RETURN QUERY SELECT 'ya_verificado'::text, NULL::uuid, NULL::timestamptz;
+    RETURN;
+  END IF;
+  IF a.codigo_pedido_at IS NOT NULL AND v_ahora < a.codigo_pedido_at + interval '60 seconds' THEN
+    RETURN QUERY SELECT 'demasiado_pronto'::text, NULL::uuid, a.codigo_pedido_at;
+    RETURN;
+  END IF;
+  IF a.codigo_pedidos_desde IS NULL OR v_ahora >= a.codigo_pedidos_desde + interval '24 hours' THEN
+    v_desde := v_ahora;
+    v_n := 1;
+  ELSIF a.codigo_pedidos >= 5 THEN
+    RETURN QUERY SELECT 'limite_diario'::text, NULL::uuid, a.codigo_pedidos_desde;
+    RETURN;
+  ELSE
+    v_desde := a.codigo_pedidos_desde;
+    v_n := a.codigo_pedidos + 1;
+  END IF;
+  UPDATE public.alertas_negocio n
+     SET codigo_hash = NULL, codigo_expira_at = NULL, codigo_intentos = 0,
+         codigo_pedido_at = v_ahora, codigo_pedido_id = v_pedido,
+         codigo_pedidos = v_n, codigo_pedidos_desde = v_desde, actualizado_at = v_ahora
+   WHERE n.negocio_id = v_negocio;
+  RETURN QUERY SELECT 'ok'::text, v_pedido, v_ahora;
+END;
+$$;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.alertas_pedir_verificacion() FROM PUBLIC;
+--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION public.alertas_pedir_verificacion() TO turnia_app;
+--> statement-breakpoint
+
+-- GENERAR (worker; SOLO turnia_worker): guarda el HMAC-SHA256 hex del codigo de 6 digitos que el worker genero (CSPRNG) para el
+-- pedido `p_pedido`, y fija el vencimiento a 10 minutos con el reloj de la base. La base nunca ve el codigo en claro ni el secreto
+-- del HMAC. Una sola vez por pedido (`ya_generado`), y solo si el pedido sigue vigente: es el actual, el celular no cambio ni se
+-- verifico, y tiene menos de 10 minutos. Resultado: ok | no_vigente | ya_generado.
+CREATE FUNCTION public.alertas_generar_verificacion(p_negocio uuid, p_pedido uuid, p_celular text, p_hash text)
+RETURNS TABLE (resultado text, expira_at timestamptz)
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+SET row_security = off
+AS $$
+DECLARE
+  v_ahora timestamptz := now();
+  v_expira timestamptz := now() + interval '10 minutes';
+  a public.alertas_negocio%ROWTYPE;
+BEGIN
+  IF p_negocio IS NULL OR p_pedido IS NULL OR p_celular IS NULL THEN
+    RAISE EXCEPTION 'negocio, pedido and celular are required'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'alertas_codigo_check';
+  END IF;
   IF p_hash IS NULL OR p_hash !~ '^[0-9a-f]{64}$' THEN
     RAISE EXCEPTION 'the verification code hash must be 64 lowercase hex characters'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'alertas_codigo_check';
   END IF;
-  SELECT * INTO a FROM public.alertas_negocio n WHERE n.negocio_id = v_negocio FOR UPDATE;
-  IF NOT FOUND OR a.celular_dueno IS NULL THEN
-    RETURN QUERY SELECT 'sin_celular'::text, NULL::text, NULL::timestamptz, NULL::timestamptz;
+  SELECT * INTO a FROM public.alertas_negocio n WHERE n.negocio_id = p_negocio FOR UPDATE;
+  IF NOT FOUND
+     OR a.codigo_pedido_id IS DISTINCT FROM p_pedido
+     OR a.celular_dueno IS DISTINCT FROM p_celular
+     OR a.celular_verificado_at IS NOT NULL
+     OR a.codigo_pedido_at IS NULL
+     OR v_ahora >= a.codigo_pedido_at + interval '10 minutes' THEN
+    RETURN QUERY SELECT 'no_vigente'::text, NULL::timestamptz;
     RETURN;
   END IF;
-  IF a.celular_verificado_at IS NOT NULL THEN
-    RETURN QUERY SELECT 'ya_verificado'::text, a.celular_dueno, NULL::timestamptz, NULL::timestamptz;
-    RETURN;
-  END IF;
-  IF a.codigo_pedido_at IS NOT NULL AND v_ahora < a.codigo_pedido_at + interval '60 seconds' THEN
-    RETURN QUERY SELECT 'demasiado_pronto'::text, a.celular_dueno, NULL::timestamptz, a.codigo_pedido_at;
+  IF a.codigo_hash IS NOT NULL THEN
+    RETURN QUERY SELECT 'ya_generado'::text, NULL::timestamptz;
     RETURN;
   END IF;
   UPDATE public.alertas_negocio n
-     SET codigo_hash = p_hash, codigo_expira_at = v_expira, codigo_intentos = 0,
-         codigo_pedido_at = v_ahora, actualizado_at = v_ahora
-   WHERE n.negocio_id = v_negocio;
-  RETURN QUERY SELECT 'ok'::text, a.celular_dueno, v_expira, v_ahora;
+     SET codigo_hash = p_hash, codigo_expira_at = v_expira, codigo_intentos = 0, actualizado_at = v_ahora
+   WHERE n.negocio_id = p_negocio;
+  RETURN QUERY SELECT 'ok'::text, v_expira;
 END;
 $$;
 --> statement-breakpoint
-REVOKE ALL ON FUNCTION public.alertas_pedir_verificacion(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.alertas_generar_verificacion(uuid, uuid, text, text) FROM PUBLIC;
 --> statement-breakpoint
-GRANT EXECUTE ON FUNCTION public.alertas_pedir_verificacion(text) TO turnia_app;
+GRANT EXECUTE ON FUNCTION public.alertas_generar_verificacion(uuid, uuid, text, text) TO turnia_worker;
 --> statement-breakpoint
 
--- Confirma el codigo. Solo owners. Bajo FOR UPDATE (los intentos en paralelo se serializan: no se pasa del tope), cada intento
+-- CONFIRMAR (owner): recibe el HASH del codigo (la web lo calcula con el mismo secreto del servidor; el owner no lo conoce, asi que
+-- con SQL propio no puede fabricar un hash valido). Solo owners. Bajo FOR UPDATE (los intentos en paralelo se serializan: no se pasa del tope), cada intento
 -- se cuenta ANTES de comparar y el resultado se DEVUELVE (si lanzara, el rollback desharia el conteo). Maximo 5 intentos por
 -- codigo; el reloj es el de la base. La comparacion es sin cortocircuito. Resultado: ok | sin_codigo | expirado |
 -- intentos_agotados | incorrecto.

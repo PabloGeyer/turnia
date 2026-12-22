@@ -218,6 +218,25 @@
           "primaryKey": false,
           "notNull": false
         },
+        "codigo_pedido_id": {
+          "name": "codigo_pedido_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "codigo_pedidos": {
+          "name": "codigo_pedidos",
+          "type": "smallint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "codigo_pedidos_desde": {
+          "name": "codigo_pedidos_desde",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "actualizado_at": {
           "name": "actualizado_at",
           "type": "timestamp with time zone",
@@ -269,6 +288,10 @@
         "alertas_codigo_check": {
           "name": "alertas_codigo_check",
           "value": "(\"alertas_negocio\".\"codigo_hash\" IS NULL) = (\"alertas_negocio\".\"codigo_expira_at\" IS NULL)\n        AND (\"alertas_negocio\".\"codigo_hash\" IS NULL OR \"alertas_negocio\".\"codigo_hash\" ~ '^[0-9a-f]{64}$')\n        AND \"alertas_negocio\".\"codigo_intentos\" BETWEEN 0 AND 5"
+        },
+        "alertas_pedidos_check": {
+          "name": "alertas_pedidos_check",
+          "value": "\"alertas_negocio\".\"codigo_pedidos\" BETWEEN 0 AND 5"
         }
       },
       "isRLSEnabled": false
