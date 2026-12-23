@@ -657,7 +657,7 @@ de la base a propósito (ver abajo). Todas las tablas nuevas tienen RLS `ENABLE`
 | `alertas_negocio` | **Solo owners** del negocio activo (política `es_owner`): `SELECT` de todo menos el código; `INSERT`/`UPDATE` de toggles, horas y `celular_dueno`. El staff ve 0 filas y recibe `42501` al escribir. **Nadie** tiene grant sobre `codigo_hash`, `codigo_expira_at`, `codigo_intentos`, `codigo_pedido_at`, `codigo_pedido_id`, `codigo_pedidos`, `codigo_pedidos_desde` ni `celular_verificado_at` (ni el owner: si leyera el hash adivinaría offline los 6 dígitos y "verificaría" un celular que no tiene). Sin `DELETE`. | `SELECT` de preferencias, `celular_dueno` y `celular_verificado_at`; **nunca** el código. No escribe. |
 | `notificacion_enviada` | `SELECT` (miembros, solo su negocio); sin escritura. | `SELECT` e `INSERT (negocio_id, tipo, clave, enviado_at)`; sin `UPDATE` ni `DELETE` (una clave reclamada no se reabre). |
 | `confirmacion_turno` | `SELECT` (miembros). | `SELECT` e `INSERT`; el trigger `confirmacion_turno_validar` exige un turno `reservado` de ese negocio (`confirmacion_turno_reservado`, `23514`). |
-| otras (nuevos grants del worker) | — | `config_turnos (negocio_id, zona_horaria)` (la hora local de cada negocio), `profesional (id, negocio_id, nombre)` y `turno (cliente_nombre)` (resumen del día). Sigue sin ver `precio`, `cliente_telefono`, `ocupado_hasta` ni `created_at` del turno. |
+| otras (nuevos grants del worker) | — | `config_turnos (negocio_id, zona_horaria)` (la hora local de cada negocio), `profesional (id, negocio_id, nombre)` y `turno (cliente_nombre)` (resumen del día). Sigue sin ver `precio`, `cliente_telefono` ni `ocupado_hasta` del turno (`created_at` desde la 0020, ver T4). |
 
 **Preferencias (S3, S7).** `leerAlertas(db, ctx)` → `{ preferencias, celular, celularVerificadoAt, celularVerificado }` para cualquier miembro: las
 preferencias salen de la función definer `alertas_preferencias()` (el staff las ve; sin fila devuelve los defaults) y el celular solo lo ve el owner (`null`
@@ -716,6 +716,18 @@ rango; `pagos` aprobados o reembolsados con su aprobación o reembolso en el ran
 
 Tests: `src/alertas.integration.test.ts` (matriz owner/staff/worker, verificación, una sola vez, confirmación), `src/panel.integration.test.ts` (asistencia, autocompletado, recordatorios, métricas, resumen) y `src/panel.migracion0019.integration.test.ts` (migra 0000→0018, siembra, aplica la 0019, compara el catálogo con una base nueva y verifica que
 `drizzle-kit generate` no encuentra cambios). Helpers de siembra en `src/test-harness.ts` (no se publica).
+
+
+## Panel y alertas, worker (Fase 6 · T4)
+
+Migración `0020_panel_worker.sql` (la 0019 ya está en main y no se tocó) y `src/panel-worker.ts` (exportado desde `@turnia/db`), para los jobs de `apps/worker`:
+
+- **Quién canceló.** `turno.cancelado_por` (`cliente` | `negocio` | `reprogramacion`) y `turno.cancelado_estado_previo` (`reservado` | `pendiente_sena`), ambas nulas o ambas con valor (CHECK `turno_cancelado_por_check`). Las escribe `cancelarTurno` (con su `quienCancela`) y `reprogramarTurno` (`reprogramacion`) en la misma transacción que el cambio de estado: cualquier origen (panel, bot, botón del recordatorio) queda registrado sin que el llamador avise. Los vencimientos por falta de pago (`vencerPendientes`) las dejan nulas. Grant al worker: `SELECT (created_at, cancelado_por, cancelado_estado_previo)` sobre `turno`.
+- **Lecturas del worker** (`turnia_worker`, sin tenant, ya filtradas a «se puede avisar»: alerta encendida, celular verificado y sin reclamar en `notificacion_enviada`): `listarCancelacionesParaAlertar` (turnos que estaban `reservado`, cancelados por cliente o negocio, con el estado de su pago para decir qué pasó con la seña), `listarSenasParaAlertar` (señas aprobadas de turnos `reservado`), `ultimoMensajeDeTelefono` (ventana de 24 h con el dueño: último mensaje del cliente con ese teléfono) y `asegurarConversacionDeCliente` (crea la conversación, sin mensajes, de un cliente cargado a mano para poder recordarle su turno).
+- **`turnosParaRecordar`** ahora devuelve `reservadoEn` (el más tardío entre `turno.created_at` y la aprobación de su seña: un turno reprogramado hereda la seña vieja pero nace ahora) y admite `despues: { inicio, turnoId }` para paginar.
+- **Avisos del sistema.** `mensaje_validar()` (autor `sistema`) acepta además las claves `recordatorio-<uuid>` (el recordatorio) y `recordatorio-resp-<uuid>` (la respuesta a sus botones): salen aunque una persona tenga la conversación, con la ventana de 24 h y el cliente borrado igual que el link de la seña.
+
+Tests: `src/panel-worker.integration.test.ts`.
 
 ## Autenticación (Better Auth, T6)
 
