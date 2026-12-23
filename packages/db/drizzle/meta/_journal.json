@@ -141,6 +141,13 @@
       "when": 1797964220130,
       "tag": "0019_panel_alertas",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1797984190450,
+      "tag": "0020_panel_worker",
+      "breakpoints": true
     }
   ]
 }

@@ -239,6 +239,8 @@ export async function sembrarTurno(
     clienteNombre?: string;
     precio?: number;
     senaMonto?: number;
+    /** `created_at` del turno (por defecto, ahora): inmutable después. */
+    creadoAt?: Date;
   },
 ): Promise<string> {
   const estado = opciones.estado ?? "reservado";
@@ -247,10 +249,10 @@ export async function sembrarTurno(
   const sena = opciones.senaMonto ?? (estado === "pendiente_sena" ? 1000 : 0);
   await env.q(
     `insert into turno (id, negocio_id, profesional_id, servicio_id, cliente_nombre, cliente_telefono, inicio, fin,
-                        ocupado_hasta, precio, sena_monto, estado, vence_at, cancelado_at, cliente_id)
+                        ocupado_hasta, precio, sena_monto, estado, vence_at, cancelado_at, cliente_id, created_at)
      values ($1, $2, $3, $4, $5, '+5491155550000', $6, $7, $7, $8, $9, $10::text::turno_estado,
              case when $10::text = 'pendiente_sena' then $6::timestamptz + interval '30 minutes' end,
-             case when $10::text = 'cancelado' then $6::timestamptz end, $11)`,
+             case when $10::text = 'cancelado' then $6::timestamptz end, $11, coalesce($12::timestamptz, now()))`,
     [
       id,
       agenda.negocioId,
@@ -263,6 +265,7 @@ export async function sembrarTurno(
       sena,
       estado,
       opciones.clienteId ?? null,
+      opciones.creadoAt ?? null,
     ],
   );
   return id;

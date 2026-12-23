@@ -399,8 +399,18 @@ export const turno = pgTable(
     venceAt: timestamp("vence_at", { withTimezone: true }),
     // Fase 5: cliente del negocio (NULL en turnos anteriores o cargados a mano sin cliente). Inmutable.
     clienteId: uuid("cliente_id"),
+    // Fase 6 (alertas): quién canceló (`cliente` | `negocio` | `reprogramacion`) y en qué estado estaba el turno (`reservado` |
+    // `pendiente_sena`). NULL en turnos no cancelados, anteriores a la fase o vencidos sin pago. Lo escribe `cancelarTurno`/`reprogramarTurno`.
+    canceladoPor: text("cancelado_por"),
+    canceladoEstadoPrevio: text("cancelado_estado_previo"),
   },
   (table) => [
+    check(
+      "turno_cancelado_por_check",
+      sql`(${table.canceladoPor} IS NULL) = (${table.canceladoEstadoPrevio} IS NULL)
+        AND (${table.canceladoPor} IS NULL OR (${table.canceladoPor} IN ('cliente', 'negocio', 'reprogramacion')
+          AND ${table.canceladoEstadoPrevio} IN ('reservado', 'pendiente_sena')))`,
+    ),
     foreignKey({
       name: "turno_cliente_fk",
       columns: [table.clienteId, table.negocioId],
