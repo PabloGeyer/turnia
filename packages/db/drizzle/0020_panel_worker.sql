@@ -127,3 +127,42 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+--> statement-breakpoint
+
+-- `cancelado_por` y `cancelado_estado_previo` dicen quién canceló y desde qué estado: solo pueden fijarse en el mismo UPDATE que pasa
+-- el turno a 'cancelado' (con `cancelado_estado_previo` igual al estado que tenia) y son inmutables despues (tampoco se
+-- agregan a un cancelado anterior a la fase ni se borran). Un INSERT solo puede traerlas si ya nace cancelado. Aplica a todos
+-- los roles: el CHECK `turno_cancelado_por_check` solo mira la forma, no el momento.
+CREATE FUNCTION public.turno_cancelado_por_validar()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.cancelado_por IS NOT NULL AND NEW.estado IS DISTINCT FROM 'cancelado' THEN
+      RAISE EXCEPTION 'turno %: cancelado_por only belongs to a cancelled turno', NEW.id
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'turno_cancelado_por_inmutable';
+    END IF;
+    RETURN NEW;
+  END IF;
+  IF NEW.cancelado_por IS DISTINCT FROM OLD.cancelado_por
+     OR NEW.cancelado_estado_previo IS DISTINCT FROM OLD.cancelado_estado_previo THEN
+    IF NOT (
+      OLD.estado IS DISTINCT FROM 'cancelado'
+      AND NEW.estado = 'cancelado'
+      AND OLD.cancelado_por IS NULL
+      AND OLD.cancelado_estado_previo IS NULL
+      AND NEW.cancelado_estado_previo IS NOT DISTINCT FROM OLD.estado::text
+    ) THEN
+      RAISE EXCEPTION 'turno %: cancelado_por is set only when cancelling and never changes afterwards', OLD.id
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'turno_cancelado_por_inmutable';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+--> statement-breakpoint
+CREATE TRIGGER turno_cancelado_por_validar
+  BEFORE INSERT OR UPDATE ON public.turno
+  FOR EACH ROW EXECUTE FUNCTION public.turno_cancelado_por_validar();

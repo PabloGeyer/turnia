@@ -241,6 +241,9 @@ export async function sembrarTurno(
     senaMonto?: number;
     /** `created_at` del turno (por defecto, ahora): inmutable después. */
     creadoAt?: Date;
+    /** Solo con `estado: "cancelado"`: quién canceló y desde qué estado (Fase 6 · T4). */
+    canceladoPor?: "cliente" | "negocio" | "reprogramacion";
+    canceladoEstadoPrevio?: "reservado" | "pendiente_sena";
   },
 ): Promise<string> {
   const estado = opciones.estado ?? "reservado";
@@ -249,10 +252,11 @@ export async function sembrarTurno(
   const sena = opciones.senaMonto ?? (estado === "pendiente_sena" ? 1000 : 0);
   await env.q(
     `insert into turno (id, negocio_id, profesional_id, servicio_id, cliente_nombre, cliente_telefono, inicio, fin,
-                        ocupado_hasta, precio, sena_monto, estado, vence_at, cancelado_at, cliente_id, created_at)
+                        ocupado_hasta, precio, sena_monto, estado, vence_at, cancelado_at, cliente_id, created_at,
+                        cancelado_por, cancelado_estado_previo)
      values ($1, $2, $3, $4, $5, '+5491155550000', $6, $7, $7, $8, $9, $10::text::turno_estado,
              case when $10::text = 'pendiente_sena' then $6::timestamptz + interval '30 minutes' end,
-             case when $10::text = 'cancelado' then $6::timestamptz end, $11, coalesce($12::timestamptz, now()))`,
+             case when $10::text = 'cancelado' then $6::timestamptz end, $11, coalesce($12::timestamptz, now()), $13, $14)`,
     [
       id,
       agenda.negocioId,
@@ -266,6 +270,8 @@ export async function sembrarTurno(
       estado,
       opciones.clienteId ?? null,
       opciones.creadoAt ?? null,
+      opciones.canceladoPor ?? null,
+      opciones.canceladoEstadoPrevio ?? null,
     ],
   );
   return id;

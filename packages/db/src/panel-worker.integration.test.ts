@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { reclamarNotificacion } from "./alertas.js";
+import { getDatabaseUrl } from "./client.js";
 import { turnosParaRecordar } from "./panel.js";
 import {
   asegurarConversacionDeCliente,
@@ -9,14 +16,18 @@ import {
   ultimoMensajeDeTelefono,
 } from "./panel-worker.js";
 import { cancelarTurno, reprogramarTurno } from "./reservas.js";
+import * as schema from "./schema.js";
 import {
+  constraintDe,
   crearEntorno,
   type Entorno,
   sembrarAgenda,
   sembrarCliente,
   sembrarTurno,
+  sqlstate,
   type Tenant,
 } from "./test-harness.js";
+import { tolerateForcedTermination } from "./test-utils.js";
 
 // Fase 6 · T4 (S3, S6, S8): lecturas del worker para las alertas al dueño y los recordatorios.
 
@@ -253,13 +264,13 @@ describe("listarCancelacionesParaAlertar", () => {
     previo: string,
     cuando = ahora,
   ) {
-    const id = await sembrarTurno(env, agenda, { inicio: cuando, clienteId, estado: "cancelado" });
-    await env.q("update turno set cancelado_por = $2, cancelado_estado_previo = $3 where id = $1", [
-      id,
-      por,
-      previo,
-    ]);
-    return id;
+    return sembrarTurno(env, agenda, {
+      inicio: cuando,
+      clienteId,
+      estado: "cancelado",
+      canceladoPor: por as "cliente",
+      canceladoEstadoPrevio: previo as "reservado",
+    });
   }
 
   it("solo cancelaciones de cliente/negocio de un turno reservado, de negocios con la alerta encendida y celular verificado, sin reclamar", async () => {
@@ -443,4 +454,280 @@ describe("ultimoMensajeDeTelefono y asegurarConversacionDeCliente", () => {
       }),
     ).toBeNull();
   });
+});
+
+describe("cancelado_por / cancelado_estado_previo: solo al cancelar, inmutables después", () => {
+  const ahora = new Date("2031-05-01T12:00:00Z");
+  const ctxOwner = (t: Tenant) => ({ usuarioId: t.owner, negocioId: t.negocioId });
+  const INMUTABLE = "turno_cancelado_por_inmutable";
+
+  async function escenario() {
+    const t = await env.crearTenant();
+    const agenda = await sembrarAgenda(env, t);
+    await env.q(
+      "insert into franja_horaria (negocio_id, dia_semana, desde, hasta) select $1, d, '00:00', '24:00' from generate_series(0, 6) d",
+      [t.negocioId],
+    );
+    await env.q("insert into config_turnos (negocio_id) values ($1) on conflict do nothing", [
+      t.negocioId,
+    ]);
+    const c = await sembrarCliente(env, t);
+    const futuro = (h: number) => new Date(ahora.getTime() + h * HORA);
+    return { t, agenda, c, futuro };
+  }
+
+  it("no se pueden poner en un turno reservado (ni con SQL de administrador ni como app)", async () => {
+    const { t, agenda, futuro } = await escenario();
+    const id = await sembrarTurno(env, agenda, { inicio: futuro(48) });
+    const sql =
+      "update turno set cancelado_por = 'cliente', cancelado_estado_previo = 'reservado' where id = $1";
+    expect(await constraintDe(env.q(sql, [id]))).toBe(INMUTABLE);
+    expect(await constraintDe(env.asApp(t.negocioId, t.owner)(sql, [id]))).toBe(INMUTABLE);
+    expect(
+      (await env.q("select cancelado_por from turno where id = $1", [id]))[0]?.cancelado_por,
+    ).toBeNull();
+  });
+
+  it("no se pueden poner al insertar un turno que no está cancelado", async () => {
+    const { agenda, futuro } = await escenario();
+    expect(
+      await constraintDe(
+        sembrarTurno(env, agenda, {
+          inicio: futuro(48),
+          canceladoPor: "cliente",
+          canceladoEstadoPrevio: "reservado",
+        }),
+      ),
+    ).toBe(INMUTABLE);
+  });
+
+  it("se fijan en el UPDATE que cancela; después no se reescriben, ni se borran, ni se agregan a un cancelado viejo", async () => {
+    const { t, agenda, c, futuro } = await escenario();
+    const id = await sembrarTurno(env, agenda, { inicio: futuro(48), clienteId: c.clienteId });
+    await cancelarTurno(env.appDb, ctxOwner(t), { turnoId: id, ahora, quienCancela: "cliente" });
+    expect(
+      (
+        await env.q("select cancelado_por, cancelado_estado_previo from turno where id = $1", [id])
+      )[0],
+    ).toMatchObject({
+      cancelado_por: "cliente",
+      cancelado_estado_previo: "reservado",
+    });
+    for (const sql of [
+      "update turno set cancelado_por = 'negocio' where id = $1",
+      "update turno set cancelado_estado_previo = 'pendiente_sena' where id = $1",
+      "update turno set cancelado_por = null, cancelado_estado_previo = null where id = $1",
+    ]) {
+      expect(await constraintDe(env.q(sql, [id]))).toBe(INMUTABLE);
+      expect(await constraintDe(env.asApp(t.negocioId, t.owner)(sql, [id]))).toBe(INMUTABLE);
+    }
+    // un cancelado anterior a la fase (sin quién) tampoco se puede "completar" después
+    const viejo = await sembrarTurno(env, agenda, { inicio: futuro(60), estado: "cancelado" });
+    expect(
+      await constraintDe(
+        env.q(
+          "update turno set cancelado_por = 'negocio', cancelado_estado_previo = 'reservado' where id = $1",
+          [viejo],
+        ),
+      ),
+    ).toBe(INMUTABLE);
+    expect(
+      (
+        await env.q("select cancelado_por, cancelado_estado_previo from turno where id = $1", [id])
+      )[0],
+    ).toMatchObject({
+      cancelado_por: "cliente",
+      cancelado_estado_previo: "reservado",
+    });
+  });
+
+  it("al cancelar, el estado previo tiene que ser el que tenía el turno", async () => {
+    const { agenda, futuro } = await escenario();
+    const id = await sembrarTurno(env, agenda, { inicio: futuro(48) });
+    expect(
+      await constraintDe(
+        env.q(
+          "update turno set estado = 'cancelado', cancelado_at = $2, cancelado_por = 'cliente', cancelado_estado_previo = 'pendiente_sena' where id = $1",
+          [id, ahora],
+        ),
+      ),
+    ).toBe(INMUTABLE);
+    expect((await env.q("select estado from turno where id = $1", [id]))[0]?.estado).toBe(
+      "reservado",
+    );
+  });
+
+  it("los caminos normales siguen registrándolos: cliente, negocio, pendiente de seña y reprogramación", async () => {
+    const { t, agenda, c, futuro } = await escenario();
+    const mk = (h: number, estado?: "pendiente_sena") =>
+      sembrarTurno(env, agenda, {
+        inicio: futuro(h),
+        clienteId: c.clienteId,
+        ...(estado ? { estado } : {}),
+      });
+    const a = await mk(48);
+    const b = await mk(50);
+    const p = await mk(52, "pendiente_sena");
+    const r = await mk(60);
+    await cancelarTurno(env.appDb, ctxOwner(t), { turnoId: a, ahora, quienCancela: "cliente" });
+    await cancelarTurno(env.appDb, ctxOwner(t), { turnoId: b, ahora, quienCancela: "negocio" });
+    await cancelarTurno(env.appDb, ctxOwner(t), { turnoId: p, ahora, quienCancela: "negocio" });
+    await reprogramarTurno(env.appDb, ctxOwner(t), { turnoId: r, ahora, nuevoInicio: futuro(70) });
+    const filas = await env.q(
+      "select id, cancelado_por, cancelado_estado_previo from turno where id = any($1)",
+      [[a, b, p, r]],
+    );
+    const de = (id: string) => filas.find((f) => f.id === id);
+    expect(de(a)).toMatchObject({ cancelado_por: "cliente", cancelado_estado_previo: "reservado" });
+    expect(de(b)).toMatchObject({ cancelado_por: "negocio", cancelado_estado_previo: "reservado" });
+    expect(de(p)).toMatchObject({
+      cancelado_por: "negocio",
+      cancelado_estado_previo: "pendiente_sena",
+    });
+    expect(de(r)).toMatchObject({
+      cancelado_por: "reprogramacion",
+      cancelado_estado_previo: "reservado",
+    });
+  });
+});
+
+describe("turnia_worker: mínimo privilegio sobre turno (0020)", () => {
+  it("no lee precio ni cliente_telefono y no puede escribir cancelado_por ni cancelado_estado_previo", async () => {
+    const t = await env.crearTenant();
+    const agenda = await sembrarAgenda(env, t);
+    const id = await sembrarTurno(env, agenda, { inicio: new Date("2031-10-01T10:00:00Z") });
+    expect(await sqlstate(env.asWorker("select precio from turno"))).toBe("42501");
+    expect(await sqlstate(env.asWorker("select cliente_telefono from turno"))).toBe("42501");
+    expect(await sqlstate(env.asWorker("select * from turno"))).toBe("42501");
+    expect(
+      await sqlstate(
+        env.asWorker("update turno set cancelado_por = 'cliente' where id = $1", [id]),
+      ),
+    ).toBe("42501");
+    expect(
+      await sqlstate(
+        env.asWorker("update turno set cancelado_estado_previo = 'reservado' where id = $1", [id]),
+      ),
+    ).toBe("42501");
+    // lo que sí lee
+    expect(
+      await env.asWorker(
+        "select created_at, cancelado_por, cancelado_estado_previo from turno where id = $1",
+        [id],
+      ),
+    ).toHaveLength(1);
+  });
+});
+
+describe("mensaje_validar: claves de los avisos del sistema (0020)", () => {
+  const uuid = () => randomUUID();
+  async function insertar(conversacionId: string, negocioId: string, clave: string | null) {
+    return env.q(
+      `insert into mensaje (conversacion_id, negocio_id, direccion, autor, tipo, contenido, estado_envio, clave_envio)
+       values ($1, $2, 'saliente', 'sistema', 'plantilla', 'aviso', 'pendiente', $3) returning id`,
+      [conversacionId, negocioId, clave],
+    );
+  }
+
+  it("acepta link-, confirmacion-, recordatorio- y recordatorio-resp- con un uuid en minúsculas", async () => {
+    const t = await env.crearTenant();
+    const c = await sembrarCliente(env, t);
+    for (const prefijo of ["link", "confirmacion", "recordatorio", "recordatorio-resp"]) {
+      expect(await insertar(c.conversacionId, t.negocioId, `${prefijo}-${uuid()}`)).toHaveLength(1);
+    }
+  });
+
+  it("rechaza claves mal formadas, con mayúsculas, con salto de línea, repetidas o nulas", async () => {
+    const t = await env.crearTenant();
+    const c = await sembrarCliente(env, t);
+    const id = uuid();
+    for (const clave of [
+      "recordatorio-xyz",
+      `recordatorio-${id}\n`,
+      `recordatorio-${id.toUpperCase()}`,
+      `recordatorio-resp-recordatorio-resp-${id}`,
+      `recordatorio-resp-resp-${id}`,
+      `otro-${id}`,
+      `recordatorio-${id}-x`,
+      null,
+    ]) {
+      const claveReal = clave?.replace("\\n", "\n") ?? null;
+      expect(
+        await constraintDe(insertar(c.conversacionId, t.negocioId, claveReal)),
+        String(clave),
+      ).toBe("mensaje_sistema_clave");
+    }
+  });
+});
+
+describe("migración 0019 -> 0020 con datos", () => {
+  it("un turno cancelado anterior a la fase queda con cancelado_por NULL y no cambia nada más", async () => {
+    const adminUrl = getDatabaseUrl();
+    const nombre = `turnia_test_${randomUUID().replace(/-/g, "")}`;
+    const admin = tolerateForcedTermination(new Pool({ connectionString: adminUrl }));
+    await admin.query(`create database "${nombre}"`);
+    const u = new URL(adminUrl);
+    u.pathname = `/${nombre}`;
+    const pool = tolerateForcedTermination(new Pool({ connectionString: u.toString() }));
+    const carpeta = mkdtempSync(path.join(tmpdir(), "turnia-mig-"));
+    try {
+      const drizzleFolder = path.join(
+        path.dirname(new URL(import.meta.url).pathname),
+        "../drizzle",
+      );
+      cpSync(drizzleFolder, carpeta, { recursive: true });
+      const journalPath = path.join(carpeta, "meta/_journal.json");
+      const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+        entries: { tag: string }[];
+      };
+      const completo = JSON.stringify(journal);
+      journal.entries = journal.entries.filter((e) => Number(e.tag.slice(0, 4)) < 20);
+      writeFileSync(journalPath, JSON.stringify(journal));
+      await migrate(drizzle(pool, { schema }), { migrationsFolder: carpeta });
+      const negocio = randomUUID();
+      const servicio = randomUUID();
+      const profesional = randomUUID();
+      await pool.query("insert into negocio (id, nombre, rubro) values ($1, 'N', 'spa')", [
+        negocio,
+      ]);
+      await pool.query(
+        "insert into servicio (id, negocio_id, nombre, clave, duracion_min, precio, margen_min, sena_tipo) values ($1, $2, 'Corte', 'corte', 30, 7000, 0, 'heredar')",
+        [servicio, negocio],
+      );
+      await pool.query(
+        "insert into profesional (id, negocio_id, nombre, clave) values ($1, $2, 'Ana', 'ana')",
+        [profesional, negocio],
+      );
+      await pool.query(
+        "insert into profesional_servicio (negocio_id, profesional_id, servicio_id) values ($1, $2, $3)",
+        [negocio, profesional, servicio],
+      );
+      const turno = randomUUID();
+      await pool.query(
+        `insert into turno (id, negocio_id, profesional_id, servicio_id, cliente_nombre, cliente_telefono, inicio, fin, ocupado_hasta, precio, sena_monto, estado, cancelado_at)
+         values ($1, $2, $3, $4, 'Cecilia', '+5491155550000', '2029-01-01T15:00:00Z', '2029-01-01T15:30:00Z', '2029-01-01T15:30:00Z', 7000, 0, 'cancelado', '2028-12-30T10:00:00Z')`,
+        [turno, negocio, profesional, servicio],
+      );
+      const antes = (await pool.query("select * from turno where id = $1", [turno])).rows[0];
+      writeFileSync(journalPath, completo);
+      await migrate(drizzle(pool, { schema }), { migrationsFolder: carpeta });
+      const despues = (await pool.query("select * from turno where id = $1", [turno])).rows[0];
+      expect(despues.cancelado_por).toBeNull();
+      expect(despues.cancelado_estado_previo).toBeNull();
+      const { cancelado_por: _a, cancelado_estado_previo: _b, ...resto } = despues;
+      expect(resto).toEqual(antes);
+      // y el turno viejo sigue siendo un cancelado que ya no puede recibir un "quién" retroactivo
+      await expect(
+        pool.query(
+          "update turno set cancelado_por = 'cliente', cancelado_estado_previo = 'reservado' where id = $1",
+          [turno],
+        ),
+      ).rejects.toMatchObject({ constraint: "turno_cancelado_por_inmutable" });
+    } finally {
+      await pool.end();
+      await admin.query(`drop database if exists "${nombre}" with (force)`);
+      await admin.end();
+      rmSync(carpeta, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
