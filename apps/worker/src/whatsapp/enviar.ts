@@ -17,6 +17,11 @@ export interface PlantillaEnvio {
   nombre: string | undefined;
   /** Parámetros de texto del cuerpo, en orden. */
   parametros: string[];
+  /**
+   * Fase 6: payloads de los botones de respuesta rápida de la plantilla, en orden (el índice del botón es su posición). El
+   * texto de cada botón lo fija la plantilla aprobada; el payload vuelve en la respuesta del cliente (nunca se confía solo en él).
+   */
+  botones?: string[];
 }
 
 export interface EnvioBot {
@@ -36,6 +41,16 @@ export interface EnvioBot {
   atendidos?: string[];
   /** Señal del candado: abortada = no se guarda ni se envía nada (el siguiente job lo rehace). */
   signal?: AbortSignal;
+  /**
+   * Fase 6: siempre por plantilla, también con la ventana de 24 h abierta (los botones del recordatorio solo existen en la
+   * plantilla). Sin plantilla configurada no se manda nada.
+   */
+  soloPlantilla?: boolean;
+  /**
+   * Fase 6: «a lo sumo una vez». Un fallo del proveedor (red, límite) NO queda `pendiente` para reintentar —un reintento podría
+   * duplicar un mensaje que sí llegó—: el mensaje queda `fallido` y se devuelve el código. Para avisos cuyo envío ya se reclamó.
+   */
+  unaVez?: boolean;
   /** Se llama entre guardar y enviar (p. ej. derivar a una persona: la respuesta ya quedó guardada). */
   despuesDeGuardar?: () => Promise<void>;
 }
@@ -50,7 +65,7 @@ export type ResultadoEnvio =
   | { estado: "fallido"; mensajeId: string; codigo: string };
 
 /** Los parámetros de una plantilla no admiten saltos de línea ni tabulaciones. */
-function parametro(valor: string): string {
+export function parametro(valor: string): string {
   return (
     valor
       .replace(/[\r\n\t]+/g, " ")
@@ -60,12 +75,24 @@ function parametro(valor: string): string {
   );
 }
 
-function componentes(parametros: string[]): ComponentePlantilla[] {
+/** Cuerpo (parámetros de texto) y, si hay, un botón de respuesta rápida por payload. */
+export function componentesPlantilla(
+  parametros: string[],
+  botones: string[] = [],
+): ComponentePlantilla[] {
   return [
     {
       type: "body",
       parameters: parametros.map((p) => ({ type: "text" as const, text: parametro(p) })),
     },
+    ...botones.map(
+      (payload, i): ComponentePlantilla => ({
+        type: "button",
+        sub_type: "quick_reply",
+        index: String(i),
+        parameters: [{ type: "payload", payload }],
+      }),
+    ),
   ];
 }
 
@@ -105,6 +132,13 @@ async function marcar(
   }
 }
 
+/** Fase 6: WhatsApp del negocio inservible (sin cuenta, token ilegible o revocado): el dueño se entera (mejor esfuerzo). */
+function avisarProblema(deps: DepsWhatsapp, negocioId: string): void {
+  void deps.incidente?.({ negocioId, motivo: "whatsapp_desconectado" })?.catch(() => {
+    deps.log("wa.incidente_no_encolado", { motivo: "whatsapp_desconectado" });
+  });
+}
+
 /**
  * Manda por WhatsApp un mensaje YA guardado (`pendiente`): descifra el token del negocio, llama a la Cloud API y
  * deja el estado (`enviado` + id de Meta, o `fallido`). Un error transitorio (red, límite) lo deja `pendiente` y lanza
@@ -114,8 +148,11 @@ export async function completarEnvio(
   deps: DepsWhatsapp,
   conv: ConversacionParaBot,
   mensajeId: string,
-  que: { texto: string } | { plantilla: { nombre: string; parametros: string[] }; idioma: string },
+  que:
+    | { texto: string }
+    | { plantilla: { nombre: string; parametros: string[]; botones?: string[] }; idioma: string },
   signal?: AbortSignal,
+  opciones: { unaVez?: boolean } = {},
 ): Promise<ResultadoEnvio> {
   if (signal?.aborted) throw new CandadoPerdido();
   if (conv.borrado || !conv.telefono) {
@@ -126,6 +163,7 @@ export async function completarEnvio(
   if (!cuenta) {
     await marcar(deps, mensajeId, "fallido");
     deps.log("wa.envio_sin_cuenta", { negocioId: conv.negocioId });
+    avisarProblema(deps, conv.negocioId);
     return { estado: "fallido", mensajeId, codigo: "sin_cuenta" };
   }
   let accessToken: string;
@@ -134,6 +172,7 @@ export async function completarEnvio(
   } catch {
     await marcar(deps, mensajeId, "fallido");
     deps.log("wa.token_ilegible", { negocioId: conv.negocioId });
+    avisarProblema(deps, conv.negocioId);
     return { estado: "fallido", mensajeId, codigo: "token_ilegible" };
   }
   const para = conv.telefono.replace(/^\+/, "");
@@ -153,7 +192,7 @@ export async function completarEnvio(
             para,
             nombre: que.plantilla.nombre,
             idioma: que.idioma,
-            componentes: componentes(que.plantilla.parametros),
+            componentes: componentesPlantilla(que.plantilla.parametros, que.plantilla.botones),
           });
     await marcar(deps, mensajeId, "enviado", r.waMessageId);
     return { estado: "enviado", mensajeId, plantilla: !("texto" in que) };
@@ -166,6 +205,12 @@ export async function completarEnvio(
         codigo: error.codigo,
         ...(error.codigoMeta ? { codigoMeta: error.codigoMeta } : {}),
       });
+      if (error.codigo === "token_invalido") avisarProblema(deps, conv.negocioId);
+      return { estado: "fallido", mensajeId, codigo: error.codigo };
+    }
+    if (opciones.unaVez) {
+      await marcar(deps, mensajeId, "fallido");
+      deps.log("wa.envio_fallido_una_vez", { negocioId: conv.negocioId, codigo: error.codigo });
       return { estado: "fallido", mensajeId, codigo: error.codigo };
     }
     deps.log("wa.envio_reintento", { codigo: error.codigo });
@@ -203,10 +248,12 @@ export async function enviarMensajeBot(
     return r;
   };
 
-  let comoPlantilla = !ventanaAbierta({
-    ultimoMensajeClienteEn: conv.ultimoMensajeClienteAt,
-    ahora: deps.ahora(),
-  });
+  let comoPlantilla =
+    envio.soloPlantilla === true ||
+    !ventanaAbierta({
+      ultimoMensajeClienteEn: conv.ultimoMensajeClienteAt,
+      ahora: deps.ahora(),
+    });
   if (comoPlantilla && !plantillaConfigurada) {
     deps.log("wa.fuera_de_ventana_sin_plantilla", { negocioId: conv.negocioId, tipo: envio.tipo });
     return { estado: "omitido", motivo: "sin_plantilla" };
@@ -235,9 +282,16 @@ export async function enviarMensajeBot(
     conv,
     r.mensajeId,
     comoPlantilla && plantillaConfigurada
-      ? { plantilla: plantillaConfigurada, idioma: deps.plantillas.idioma }
+      ? {
+          plantilla: {
+            ...plantillaConfigurada,
+            ...(envio.plantilla?.botones ? { botones: envio.plantilla.botones } : {}),
+          },
+          idioma: deps.plantillas.idioma,
+        }
       : { texto: envio.texto },
     envio.signal,
+    envio.unaVez ? { unaVez: true } : {},
   );
 }
 

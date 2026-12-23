@@ -6,7 +6,7 @@ import {
 } from "@turnia/db";
 import { ErrorPagos } from "@turnia/pagos";
 import { clasificar } from "./errores.js";
-import { type DepsPagos, obtenerAccessToken } from "./tokens.js";
+import { avisarProblemaMp, type DepsPagos, obtenerAccessToken } from "./tokens.js";
 
 export const JOB_REEMBOLSOS = "reembolsos";
 export const JOB_REINTENTAR_REEMBOLSOS = "reintentar-reembolsos";
@@ -116,6 +116,12 @@ export async function ejecutarReintentos(
   for (const pago of r.agotados) {
     if (agotadosAlertados.has(pago.id)) continue;
     agotadosAlertados.add(pago.id);
+    // S7: el dueño se entera (un aviso por pago; la clave de `notificacion_enviada` lo asegura entre procesos y reinicios).
+    avisarProblemaMp(deps, {
+      negocioId: pago.negocioId,
+      motivo: "reembolso_agotado",
+      referencia: pago.id,
+    });
     deps.log("pago.reembolso_agotado", {
       pagoId: pago.id,
       negocioId: pago.negocioId,
