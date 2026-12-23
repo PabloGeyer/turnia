@@ -1,15 +1,21 @@
 import Link from "next/link";
+import { getAppDb } from "@/server/db";
 import { mensajeErrorNegocio } from "@/server/negocios/activo";
 import { cargarPanel } from "@/server/negocios/panel";
+import { listarPendientesAsistencia, mensajeAsistencia } from "@/server/panel/asistencia";
 import { seleccionarNegocioAction } from "./actions";
 import { NegocioForm } from "./negocio-form";
+import { Vino } from "./vino";
+
+export const dynamic = "force-dynamic";
 
 export default async function PanelPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string }>;
+  searchParams: Promise<{ error?: string; a?: string }>;
 }) {
-  const error = mensajeErrorNegocio((await searchParams).error);
+  const sp = await searchParams;
+  const error = mensajeErrorNegocio(sp.error);
   const { usuario, negocios, activo } = await cargarPanel();
 
   if (!activo) {
@@ -47,12 +53,24 @@ export default async function PanelPage({
         <Link href="/panel/asistente">Asistente</Link> <Link href="/panel/pagos">Pagos</Link>{" "}
         <Link href="/panel/whatsapp">WhatsApp</Link>{" "}
         <Link href="/panel/conversaciones">Conversaciones</Link>{" "}
-        <Link href="/panel/clientes">Clientes</Link>
+        <Link href="/panel/clientes">Clientes</Link>{" "}
+        <Link href="/panel/estadisticas">Estadísticas</Link>{" "}
+        <Link href="/panel/alertas">Alertas</Link>
       </header>
       <h1>{activo.nombre}</h1>
       <p>
         {activo.rubro} · {activo.rol === "owner" ? "Dueño" : "Equipo"}
       </p>
+      <Vino
+        turnos={
+          await listarPendientesAsistencia(
+            getAppDb(),
+            { usuarioId: usuario.id, negocioId: activo.id },
+            new Date(),
+          )
+        }
+        aviso={sp.a ? mensajeAsistencia(sp.a) : null}
+      />
     </main>
   );
 }
