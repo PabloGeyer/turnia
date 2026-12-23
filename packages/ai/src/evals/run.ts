@@ -1,11 +1,13 @@
 /**
- * Punto de entrada: `pnpm --filter @turnia/ai eval [--json ruta] [--caso id] [--bot | --asistente]`.
- * Corre los evals del Asistente y los del Bot del negocio. Sin DEEPSEEK_API_KEY no corre nada y
+ * Punto de entrada: `pnpm --filter @turnia/ai eval [--json ruta] [--caso id] [--bot | --asistente | --resumen]`.
+ * Corre los evals del Asistente, los del Bot del negocio y los del Resumen semanal. Sin DEEPSEEK_API_KEY no corre nada y
  * sale con 0 diciéndolo: jamás informa una tasa que no midió (S6).
  */
 import { CASOS_BOT } from "./bot/casos.js";
 import { correrEvalsBot } from "./bot/runner.js";
 import { CASOS } from "./casos.js";
+import { CASOS_RESUMEN } from "./resumen/casos.js";
+import { correrEvalsResumen } from "./resumen/runner.js";
 import { correrEvals } from "./runner.js";
 
 function valor(args: string[], nombre: string): string | undefined {
@@ -21,16 +23,24 @@ function rutaBot(ruta: string): string {
   return ruta.endsWith(".json") ? `${ruta.slice(0, -5)}.bot.json` : `${ruta}.bot`;
 }
 
+/** `salida.json` → `salida.resumen.json`. */
+function rutaResumen(ruta: string): string {
+  return ruta.endsWith(".json") ? `${ruta.slice(0, -5)}.resumen.json` : `${ruta}.resumen`;
+}
+
 async function main(args: string[]): Promise<number> {
   const filtro = valor(args, "--caso");
   const json = valor(args, "--json");
   const soloBot = args.includes("--bot");
   const soloAsistente = args.includes("--asistente");
+  const soloResumen = args.includes("--resumen");
+  const soloUno = soloBot || soloAsistente || soloResumen;
   const coincide = (ids: readonly string[]) => !filtro || ids.some((id) => id.includes(filtro));
-  const correrAsistente = !soloBot && coincide(CASOS.map((c) => c.id));
-  const correrBot = !soloAsistente && coincide(CASOS_BOT.map((c) => c.id));
+  const correrAsistente = (!soloUno || soloAsistente) && coincide(CASOS.map((c) => c.id));
+  const correrBot = (!soloUno || soloBot) && coincide(CASOS_BOT.map((c) => c.id));
+  const correrResumen = (!soloUno || soloResumen) && coincide(CASOS_RESUMEN.map((c) => c.id));
 
-  if (!correrAsistente && !correrBot) {
+  if (!correrAsistente && !correrBot && !correrResumen) {
     console.error(`Ningún caso coincide con «${filtro}»`);
     return 1;
   }
@@ -47,6 +57,17 @@ async function main(args: string[]): Promise<number> {
         env: process.env,
         ...(filtro ? { caso: filtro } : {}),
         ...(json ? { json: correrAsistente ? rutaBot(json) : json } : {}),
+      }),
+    );
+  }
+  if (correrResumen) {
+    if (correrAsistente || correrBot) console.log("");
+    codigo = Math.max(
+      codigo,
+      await correrEvalsResumen({
+        env: process.env,
+        ...(filtro ? { caso: filtro } : {}),
+        ...(json ? { json: correrAsistente || correrBot ? rutaResumen(json) : json } : {}),
       }),
     );
   }

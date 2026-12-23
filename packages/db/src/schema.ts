@@ -431,6 +431,8 @@ export const turno = pgTable(
       foreignColumns: [servicio.id, servicio.negocioId],
     }),
     index("turno_negocio_inicio_idx").on(table.negocioId, table.inicio),
+    // Fase 6: el autocompletado a las 48 h recorre los reservados por `fin`.
+    index("turno_reservado_fin_idx").on(table.fin).where(sql`${table.estado} = 'reservado'`),
     index("turno_profesional_inicio_idx").on(table.profesionalId, table.inicio),
     check("turno_rango_check", sql`${table.fin} > ${table.inicio}`),
     check("turno_ocupado_check", sql`${table.ocupadoHasta} >= ${table.fin}`),
@@ -751,5 +753,127 @@ export const waCuenta = pgTable(
     check("wa_cuenta_waba_id_check", sql`${table.wabaId} ~ '^[0-9]{1,32}$'`),
     check("wa_cuenta_display_phone_check", sql`length(${table.displayPhone}) BETWEEN 1 AND 32`),
     check("wa_cuenta_token_check", sql`length(${table.accessTokenCifrado}) BETWEEN 1 AND 4096`),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// Fase 6: alertas por WhatsApp al celular del dueño, recordatorios y registro de lo enviado.
+// Ver drizzle/0019_panel_alertas.sql para RLS, grants, triggers y funciones.
+// ---------------------------------------------------------------------------
+
+/**
+ * 1:1 con negocio. Preferencias de alertas + celular del dueño (E.164) y su verificación. Solo owners
+ * leen/escriben la tabla; el staff ve las preferencias por `alertas_preferencias()`. El código de verificación
+ * (hash, vencimiento, intentos, pedido) lo escriben solo las funciones `alertas_pedir_verificacion` (owner: registra el pedido),
+ * `alertas_generar_verificacion` (worker: guarda el hash del código que generó) y `alertas_confirmar_verificacion` (owner):
+ * ningún rol tiene grant sobre esas columnas.
+ */
+export const alertasNegocio = pgTable(
+  "alertas_negocio",
+  {
+    negocioId: uuid("negocio_id")
+      .primaryKey()
+      .references(() => negocio.id, { onDelete: "cascade" }),
+    senaRecibida: boolean("sena_recibida").notNull().default(true),
+    turnoCancelado: boolean("turno_cancelado").notNull().default(true),
+    resumenDiario: boolean("resumen_diario").notNull().default(true),
+    // Hora local del negocio (0-23).
+    resumenDiarioHora: smallint("resumen_diario_hora").notNull().default(8),
+    resumenSemanal: boolean("resumen_semanal").notNull().default(false),
+    // 0 = domingo … 6 = sábado (como franja_horaria.dia_semana).
+    resumenSemanalDia: smallint("resumen_semanal_dia").notNull().default(1),
+    resumenSemanalHora: smallint("resumen_semanal_hora").notNull().default(9),
+    algoAndaMal: boolean("algo_anda_mal").notNull().default(true),
+    // Hora local a la que sale el recordatorio del día anterior (S8: 10:00 por defecto).
+    recordatorioHora: smallint("recordatorio_hora").notNull().default(10),
+    celularDueno: text("celular_dueno"),
+    celularVerificadoAt: timestamp("celular_verificado_at", { withTimezone: true }),
+    // HMAC-SHA256 hex del código de 6 dígitos (nunca el código).
+    codigoHash: text("codigo_hash"),
+    codigoExpiraAt: timestamp("codigo_expira_at", { withTimezone: true }),
+    codigoIntentos: smallint("codigo_intentos").notNull().default(0),
+    codigoPedidoAt: timestamp("codigo_pedido_at", { withTimezone: true }),
+    // Pedido de verificación en curso (lo crea el owner; el worker genera el código para ESE pedido, una sola vez).
+    codigoPedidoId: uuid("codigo_pedido_id"),
+    // Tope diario de pedidos: ventana fija de 24 h desde el primer pedido, máximo 5 (cada pedido cuesta un mensaje).
+    codigoPedidos: smallint("codigo_pedidos").notNull().default(0),
+    codigoPedidosDesde: timestamp("codigo_pedidos_desde", { withTimezone: true }),
+    actualizadoAt: timestamp("actualizado_at", { withTimezone: true })
+      .notNull()
+      .default(sql`now()`),
+  },
+  (table) => [
+    check("alertas_resumen_diario_hora_check", sql`${table.resumenDiarioHora} BETWEEN 0 AND 23`),
+    check("alertas_resumen_semanal_dia_check", sql`${table.resumenSemanalDia} BETWEEN 0 AND 6`),
+    check("alertas_resumen_semanal_hora_check", sql`${table.resumenSemanalHora} BETWEEN 0 AND 23`),
+    check("alertas_recordatorio_hora_check", sql`${table.recordatorioHora} BETWEEN 0 AND 23`),
+    check(
+      "alertas_celular_check",
+      sql`${table.celularDueno} IS NULL OR ${table.celularDueno} ~ '^[+][1-9][0-9]{7,14}$'`,
+    ),
+    check(
+      "alertas_verificado_check",
+      sql`${table.celularVerificadoAt} IS NULL OR ${table.celularDueno} IS NOT NULL`,
+    ),
+    check(
+      "alertas_codigo_check",
+      sql`(${table.codigoHash} IS NULL) = (${table.codigoExpiraAt} IS NULL)
+        AND (${table.codigoHash} IS NULL OR ${table.codigoHash} ~ '^[0-9a-f]{64}$')
+        AND ${table.codigoIntentos} BETWEEN 0 AND 5`,
+    ),
+    check("alertas_pedidos_check", sql`${table.codigoPedidos} BETWEEN 0 AND 5`),
+  ],
+);
+
+export const NOTIFICACION_TIPOS = [
+  "recordatorio",
+  "sena_recibida",
+  "turno_cancelado",
+  "resumen_diario",
+  "resumen_semanal",
+  "algo_anda_mal",
+  "verificacion",
+] as const;
+
+/** Idempotencia de alertas y recordatorios: una fila por (negocio, tipo, clave) = ya se mandó. Solo escribe el worker. */
+export const notificacionEnviada = pgTable(
+  "notificacion_enviada",
+  {
+    id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+    negocioId: uuid("negocio_id")
+      .notNull()
+      .references(() => negocio.id, { onDelete: "cascade" }),
+    tipo: text("tipo").notNull(),
+    // Qué se avisó: id del turno, fecha local del resumen, id del pago, etc.
+    clave: text("clave").notNull(),
+    enviadoAt: timestamp("enviado_at", { withTimezone: true }).notNull().default(sql`now()`),
+  },
+  (table) => [
+    unique("notificacion_enviada_unique").on(table.negocioId, table.tipo, table.clave),
+    check(
+      "notificacion_enviada_tipo_check",
+      sql`${table.tipo} IN ('recordatorio', 'sena_recibida', 'turno_cancelado', 'resumen_diario', 'resumen_semanal', 'algo_anda_mal', 'verificacion')`,
+    ),
+    check("notificacion_enviada_clave_check", sql`length(${table.clave}) BETWEEN 1 AND 200`),
+    index("notificacion_enviada_enviado_idx").on(table.enviadoAt),
+  ],
+);
+
+/** El cliente respondió "Confirmo" al recordatorio de ese turno. Una fila por turno; solo escribe el worker. */
+export const confirmacionTurno = pgTable(
+  "confirmacion_turno",
+  {
+    turnoId: uuid("turno_id").primaryKey(),
+    negocioId: uuid("negocio_id")
+      .notNull()
+      .references(() => negocio.id, { onDelete: "cascade" }),
+    confirmadoAt: timestamp("confirmado_at", { withTimezone: true }).notNull().default(sql`now()`),
+  },
+  (table) => [
+    foreignKey({
+      name: "confirmacion_turno_turno_fk",
+      columns: [table.turnoId, table.negocioId],
+      foreignColumns: [turno.id, turno.negocioId],
+    }).onDelete("cascade"),
   ],
 );

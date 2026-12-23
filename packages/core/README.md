@@ -178,3 +178,41 @@ Piezas puras y compartidas entre el agente (`packages/ai`), el worker y el clien
   `ReprogramarTurnoSchema { turnoId?, nuevoInicio }`, `CancelarTurnoSchema { turnoId? }`,
   `ConsultarInfoSchema { tema? }`, `DerivarAPersonaSchema { motivo ≤ 300 }`; `TOOLS_BOT` las junta por
   nombre. Sin lógica de negocio: las ejecuta el worker, que valida permisos y negocio.
+
+## Panel y alertas (Fase 6) (`panel/`)
+
+Funciones puras (sin I/O ni reloj; `ahora` se inyecta). Los meses son `AAAA-MM` en la zona del
+negocio: `[00:00 del 1, 00:00 del 1 siguiente)` en hora local, seguro con DST (`limitesDelMes`).
+Un turno es de un mes por la fecha local de su `inicio`. «Ocupa agenda» = `reservado`,
+`completado` o `ausente`.
+
+- **`ingresosDelMes`** (S2): plata que el negocio se quedó: `completado` → precio completo (la seña ya
+  está incluida); `ausente`/`cancelado` → solo la seña aprobada no reembolsada; `reservado` y
+  `pendiente_sena` → 0. Devuelve `actual`, `anterior`, `variacion { absoluta, porcentaje }`
+  (`porcentaje: null` si el mes anterior fue 0) y `senasRetenidas`. Enero compara con diciembre.
+- **`turnosYOcupacion`**: conteo por estado y `ocupacion` = minutos de turnos que ocupan agenda /
+  minutos abiertos (`minutosDisponiblesDelMes`: franjas por profesional, menos francos, feriados
+  —salvo `atiendeFeriados`— y bloqueos; en tiempo real, un día de 23 h cuenta 23 h). Tope 1; `null`
+  sin capacidad.
+- **`ausentismo`**: `tasa = ausentes / (completados + ausentes)` (`null` sin turnos cerrados) y
+  `plataPerdida` = suma del precio de los ausentes.
+- **`masPedidos`**: top (3 por defecto) de días de la semana y horas de inicio en hora local;
+  empates: lunes / hora más temprana primero.
+- **`clientesNuevosVsRecurrentes`**: nuevo = su primer turno cae en el mes; recurrente = ya tenía.
+  **`clientesQueDejaronDeVenir`**: ≥ 2 turnos y ninguno (ni futuro) en los últimos N días (60 por
+  defecto; exactamente N días = dejó de venir), el más antiguo primero.
+- **`PreferenciasAlertasSchema`** (S3, S6, S7): `celularDueno?` (se normaliza con
+  `normalizarTelefonoAR`), `celularVerificado` (no puede ser `true` sin celular; cambiar el celular
+  debe volver a pedir la verificación), `senaRecibida`, `turnoCancelado`, `algoAndaMal`,
+  `resumenDiario { activo, hora = "08:00" }`, `resumenSemanal { activo, dia = "lun", hora = "09:00" }`.
+  Todo activo por defecto **salvo el resumen semanal** (usa IA y no es «Recomendado»). Estricto,
+  mensajes en español.
+- **Recordatorio** (S8): `momentoRecordatorio(turnoInicio, zona, hora = "10:00")` = esa hora local del
+  día anterior al día local del turno. `debeEnviarRecordatorio(...)` → `{ enviar, motivo, tipo? }`:
+  antes del momento espera (`todavia_no`, con `cuando`); si el turno se reservó en o después del
+  momento no se manda (`reservado_despues`: acaba de recibir la confirmación); si el momento pasó
+  con el turno reservado antes (worker caído) se manda ya solo si faltan ≥ 3 h (`atrasado`), si no se
+  salta (`demasiado_tarde`). Solo `reservado`. `tipo` sale de la ventana de 24 h:
+  `texto_libre` dentro, `plantilla` fuera. Que se mande una sola vez lo garantiza el registro en la base.
+- **`debeAutocompletar(turno, ahora)`** (S9): `reservado` con `fin + 48 h ≤ ahora` (exactamente 48 h =
+  se completa); cualquier otro estado nunca.
