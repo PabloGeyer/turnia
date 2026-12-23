@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { metricasSemanales, periodoSemanal } from "./semana.js";
+import { metricasSemanales, periodoSemanal, rangoDatosSemanales } from "./semana.js";
 
 const BA = "America/Argentina/Buenos_Aires";
 const d = (s: string) => new Date(`${s}-03:00`);
@@ -93,5 +93,36 @@ describe("metricasSemanales", () => {
     expect(m.masPedidos.dias[0]).toEqual({ etiqueta: "martes", turnos: 1 });
     expect(m.masPedidos.horarios).toEqual([{ etiqueta: "10:00", turnos: 2 }]);
     expect(m.clientes).toMatchObject({ nuevos: 1, recurrentes: 1 });
+  });
+});
+
+describe("rangoDatosSemanales", () => {
+  it("medianoches locales: 120 días atrás hasta 61 días adelante (cabe en los 400 días de leerDatosMetricas)", () => {
+    const r = rangoDatosSemanales(new Date("2030-01-14T12:00:00Z"), BA);
+    expect(r.desde.toISOString()).toBe("2029-09-16T03:00:00.000Z");
+    expect(r.hasta.toISOString()).toBe("2030-03-16T03:00:00.000Z");
+  });
+  it("los turnos sin cliente (clienteId vacío) no cuentan como clientes nuevos", () => {
+    const m = metricasSemanales({
+      periodo: periodoSemanal(new Date("2030-01-14T12:00:00Z"), BA),
+      zonaHoraria: BA,
+      ahora: new Date("2030-01-14T12:00:00Z"),
+      franjas: [],
+      primerTurnoPorCliente: new Map(),
+      pagos: [],
+      turnos: [
+        {
+          id: "t1",
+          estado: "completado",
+          inicio: new Date("2030-01-08T13:00:00Z"),
+          fin: new Date("2030-01-08T13:30:00Z"),
+          precio: 100,
+          clienteId: "",
+          profesionalId: "p",
+        },
+      ],
+    });
+    expect(m.clientes).toEqual({ nuevos: 0, recurrentes: 0, dejaronDeVenir: 0 });
+    expect(m.turnosPorEstado.completados).toBe(1);
   });
 });

@@ -45,12 +45,29 @@ export function periodoSemanal(ahora: Date | number, zonaHoraria: string): Perio
   };
 }
 
+/** Cuántos días de historia y de futuro hacen falta para el resumen (nuevos vs. recurrentes, clientes que dejaron de venir a los 60 días). */
+export const DIAS_ATRAS_RESUMEN = 120;
+export const DIAS_ADELANTE_RESUMEN = 61;
+
+/** `[desde, hasta)` (medianoches locales) de los datos a leer para `metricasSemanales`; cabe en el máximo de `leerDatosMetricas`. */
+export function rangoDatosSemanales(
+  ahora: Date | number,
+  zonaHoraria: string,
+): { desde: Date; hasta: Date } {
+  const hoy = fechaLocalDe(ahora instanceof Date ? ahora.getTime() : ahora, zonaHoraria);
+  return {
+    desde: new Date(inicioDelDia(sumarDias(hoy, -DIAS_ATRAS_RESUMEN), zonaHoraria)),
+    hasta: new Date(inicioDelDia(sumarDias(hoy, DIAS_ADELANTE_RESUMEN), zonaHoraria)),
+  };
+}
+
 export interface EntradaSemanal extends EntradaCapacidad {
   turnos: readonly TurnoPanel[];
   pagos: readonly PagoPanel[];
   periodo: PeriodoSemanal;
   zonaHoraria: string;
   ahora: Date;
+  /** Los turnos sin cliente (cargados a mano) llevan `clienteId: ""`: cuentan en todo menos en los números de clientes. */
   /** Primer turno que ocupa agenda de cada cliente (toda la historia): define nuevos vs. recurrentes. */
   primerTurnoPorCliente: ReadonlyMap<string, Date>;
 }
@@ -123,7 +140,7 @@ export function metricasSemanales(e: EntradaSemanal): MetricasSemanales {
     const h = Math.floor(minutosDelDiaLocal(i, zona) / 60);
     dias.set(d, (dias.get(d) ?? 0) + 1);
     horas.set(h, (horas.get(h) ?? 0) + 1);
-    visitantes.add(t.clienteId);
+    if (t.clienteId !== "") visitantes.add(t.clienteId);
   }
   const disponibles = minutosDisponiblesEnRango({
     ...e,
@@ -168,7 +185,10 @@ export function metricasSemanales(e: EntradaSemanal): MetricasSemanales {
     clientes: {
       nuevos,
       recurrentes,
-      dejaronDeVenir: clientesQueDejaronDeVenir({ turnos: e.turnos, ahora: e.ahora }).length,
+      dejaronDeVenir: clientesQueDejaronDeVenir({
+        turnos: e.turnos.filter((t) => t.clienteId !== ""),
+        ahora: e.ahora,
+      }).length,
     },
   };
 }
