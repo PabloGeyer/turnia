@@ -1,18 +1,16 @@
 import type { TurnoPendiente } from "@/server/panel/asistencia";
+import { formatearFechaHora } from "@/server/panel/formato";
 import { marcarAsistenciaAction } from "./asistencia/actions";
-
-const fecha = new Intl.DateTimeFormat("es-AR", {
-  dateStyle: "medium",
-  timeStyle: "short",
-  timeZone: "America/Argentina/Buenos_Aires",
-});
 
 /** "¿Vino?" (S9): turnos pasados sin marcar. Todo el texto de clientes va como texto de React (se escapa). */
 export function Vino({
   turnos,
+  zonaHoraria,
   aviso,
 }: {
   turnos: TurnoPendiente[];
+  /** Zona horaria del negocio: las horas se muestran en su hora local. */
+  zonaHoraria: string;
   aviso: { tipo: "ok" | "error"; texto: string } | null;
 }) {
   return (
@@ -30,8 +28,8 @@ export function Vino({
           {turnos.map((t) => (
             <li key={t.id}>
               <span>
-                {fecha.format(t.inicio)} · {t.clienteNombre} · {t.servicioNombre} con{" "}
-                {t.profesionalNombre}
+                {formatearFechaHora(t.inicio, zonaHoraria)} · {t.clienteNombre} · {t.servicioNombre}{" "}
+                con {t.profesionalNombre}
               </span>
               <form action={marcarAsistenciaAction}>
                 <input type="hidden" name="turnoId" value={t.id} />

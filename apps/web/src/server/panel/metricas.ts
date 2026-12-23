@@ -23,12 +23,10 @@ import {
   type DatosMetricas,
   leerCliente,
   leerDatosMetricas,
-  schema,
   type TurnoParaMetricas,
-  withTenant,
 } from "@turnia/db";
-import { eq } from "drizzle-orm";
 import { type Ctx, type Db, esUuid } from "../conversaciones/bandeja";
+import { leerZonaNegocio } from "./formato";
 
 /**
  * Estadísticas del panel (S2). Los datos crudos salen de `leerDatosMetricas` (`@turnia/db`, bajo
@@ -224,23 +222,13 @@ export interface MetricasPanel extends Omit<MetricasMes, "dejaronDeVenir"> {
   totalDejaronDeVenir: number;
 }
 
-async function leerZona(db: Db, ctx: Ctx): Promise<string> {
-  const filas = await withTenant(db, ctx, (tx) =>
-    tx
-      .select({ zonaHoraria: schema.configTurnos.zonaHoraria })
-      .from(schema.configTurnos)
-      .where(eq(schema.configTurnos.negocioId, ctx.negocioId)),
-  );
-  return filas[0]?.zonaHoraria ?? ZONA_HORARIA_POR_DEFECTO;
-}
-
 /** Métricas del mes elegido (o el actual) del negocio de la sesión, comparadas con el mes anterior. */
 export async function cargarMetricas(
   db: Db,
   ctx: Ctx,
   entrada: { mes?: unknown; ahora: Date },
 ): Promise<MetricasPanel> {
-  const zona = await leerZona(db, ctx);
+  const zona = await leerZonaNegocio(db, ctx);
   const mes = resolverMes(entrada.mes, entrada.ahora, zona);
   const desde = limitesDelMes(sumarMeses(mes, -1), zona).desde;
   const hasta = limitesDelMes(mes, zona).hasta;

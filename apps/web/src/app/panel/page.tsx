@@ -3,6 +3,7 @@ import { getAppDb } from "@/server/db";
 import { mensajeErrorNegocio } from "@/server/negocios/activo";
 import { cargarPanel } from "@/server/negocios/panel";
 import { listarPendientesAsistencia, mensajeAsistencia } from "@/server/panel/asistencia";
+import { leerZonaNegocio } from "@/server/panel/formato";
 import { seleccionarNegocioAction } from "./actions";
 import { NegocioForm } from "./negocio-form";
 import { Vino } from "./vino";
@@ -68,6 +69,9 @@ export default async function PanelPage({
             { usuarioId: usuario.id, negocioId: activo.id },
             new Date(),
           )
+        }
+        zonaHoraria={
+          await leerZonaNegocio(getAppDb(), { usuarioId: usuario.id, negocioId: activo.id })
         }
         aviso={sp.a ? mensajeAsistencia(sp.a) : null}
       />

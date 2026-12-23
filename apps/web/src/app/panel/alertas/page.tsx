@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { leerAlertasPanel, mensajeAlertas } from "@/server/alertas/panel";
 import { getAppDb } from "@/server/db";
 import { cargarPanel } from "@/server/negocios/panel";
+import { formatearFechaHora, leerZonaNegocio } from "@/server/panel/formato";
 import {
   confirmarCodigoAction,
   guardarCelularAction,
@@ -12,11 +13,6 @@ import {
 
 export const dynamic = "force-dynamic";
 
-const fecha = new Intl.DateTimeFormat("es-AR", {
-  dateStyle: "medium",
-  timeStyle: "short",
-  timeZone: "America/Argentina/Buenos_Aires",
-});
 const DIAS = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
 const HORAS = Array.from({ length: 24 }, (_, h) => h);
 const hora = (h: number) => `${String(h).padStart(2, "0")}:00`;
@@ -57,6 +53,7 @@ export default async function AlertasPage({
   const esOwner = activo.rol === "owner";
   const v = await leerAlertasPanel(getAppDb(), { usuarioId: usuario.id, negocioId: activo.id });
   const p = v.preferencias;
+  const zona = await leerZonaNegocio(getAppDb(), { usuarioId: usuario.id, negocioId: activo.id });
 
   return (
     <main>
@@ -73,7 +70,9 @@ export default async function AlertasPage({
       <ul>
         <li>
           Celular del dueño: {v.celularVerificado ? "verificado" : "sin verificar"}
-          {esOwner && v.celularVerificadoAt ? ` (${fecha.format(v.celularVerificadoAt)})` : ""}
+          {esOwner && v.celularVerificadoAt
+            ? ` (${formatearFechaHora(v.celularVerificadoAt, zona)})`
+            : ""}
         </li>
         <li>
           WhatsApp del negocio:{" "}
