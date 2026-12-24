@@ -34,6 +34,12 @@ variables en el entorno de ejecución.
 (`src/server/db.ts`): en producción tiene que apuntar al rol de login con
 `turnia_app`, nunca al superusuario ni al rol de auth.
 
+## Producción: imagen Docker, healthcheck y validación de arranque
+
+- **Imagen:** `docker build -f apps/web/Dockerfile -t turnia-web .` (contexto = raíz del repo). Next con `output: "standalone"`, multi-stage, usuario no root (`node`), `NODE_ENV=production`, sin source maps ni tipos. Se despliega con `docker-compose.prod.yml` (ver `docs/DEPLOY.md`).
+- **`GET /api/salud`:** liveness para el `HEALTHCHECK` de la imagen y Coolify. Siempre `200 {"status":"ok"}` con `Cache-Control: no-store`, sin datos ni estado de dependencias.
+- **Validación al arrancar** (`src/instrumentation.ts` → `src/server/arranque.ts`, solo con `NODE_ENV=production`, no durante `next build`): revisa de una vez todas las variables obligatorias (`@turnia/core`, `exigirEntornoProduccion("web")`: `DATABASE_URL`, `AUTH_DATABASE_URL`, `REDIS_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL` https, `AUTH_CLIENT_IP_HEADER`, `PAGOS_TOKENS_KEY`, `WHATSAPP_TOKENS_KEY`, `ALERTAS_CODIGO_SECRET`, `RESEND_API_KEY`, `EMAIL_FROM`) y termina con UN mensaje que lista los nombres (nunca valores). Después verifica que los logins de `DATABASE_URL` y `AUTH_DATABASE_URL` no sean superusuario ni `BYPASSRLS` (consulta `pg_roles`) y si lo son no arranca.
+
 ## Negocios y negocio activo (T7)
 
 - `/panel`: si el usuario no tiene negocios, muestra el formulario para crear

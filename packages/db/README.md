@@ -787,6 +787,13 @@ crudo directamente contra la base. El SQL de las migraciones personalizadas
 existe) y no usa `CREATE OR REPLACE` ni un `DO $$ ... $$` de verificación como sí
 hace la creación del rol.
 
+## Producción: roles y migraciones
+
+- **`scripts/bootstrap-roles.sql`** (una vez por base, idempotente; ver `docs/DEPLOY.md` paso 4): lo corre un administrador con psql ≥ 15. Crea los roles de grupo `turnia_app` / `turnia_auth` / `turnia_worker`; los cinco logins (migrador, app, auth, worker y bot; `GRANT` a su grupo; passwords por variables de entorno `TURNIA_*_PASSWORD`, nunca en el archivo); deja a los de runtime sin `SUPERUSER` ni `BYPASSRLS`; pone la base a nombre del migrador (dueño de tablas, tipos enum y funciones, y con `CREATE` para `btree_gist`); `REVOKE TEMPORARY ON DATABASE ... FROM PUBLIC` y `REVOKE CREATE ON SCHEMA public FROM PUBLIC`; y verifica el resultado. Lo cubre `src/bootstrap-roles.integration.test.ts` (corre el script dos veces contra una base `wrk_boot_*`, migra toda la cadena como migrador y comprueba atributos de rol, membresías, TEMPORARY y CREATE; necesita `psql` ≥ 15 en el PATH, si no se omite con un aviso).
+- **El migrador necesita `BYPASSRLS`** (no superusuario): la `0009` inserta los feriados en una tabla con `FORCE ROW LEVEL SECURITY` sin política de escritura, que solo un rol que saltea RLS puede llenar. Nunca es un login de runtime.
+- **`MIGRATOR_DATABASE_URL`:** `src/migrate.ts` la usa; en producción es obligatoria (no cae a `DATABASE_URL`, que es el login de `turnia_app` y no puede migrar). Fuera de producción cae a `DATABASE_URL`. `pnpm --filter @turnia/db db:migrate:prod` corre `node dist/migrate.js` (requiere `pnpm build`).
+- **Arranque:** `verificarLoginsRuntime` (`src/rol-runtime.ts`) consulta `pg_roles` por `current_user` y rechaza logins `SUPERUSER`/`BYPASSRLS`; lo llaman la web y el worker al arrancar en producción.
+
 ## Tests
 
 Tests de integración (Vitest) contra un Postgres real. Cada corrida crea una base de datos

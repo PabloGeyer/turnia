@@ -164,6 +164,10 @@ Todo cuelga del **negocio**, no del usuario. Esto permite varios negocios por cu
 
 SaaS **B2B2C**: Turnia le cobra al comerciante una suscripción mensual **por negocio**; el comerciante cobra a sus clientes por Mercado Pago, directo a su cuenta.
 
+## Despliegue
+
+Imágenes Docker de `web` y `worker`, `docker-compose.prod.yml` para Coolify (Postgres y Redis administrados aparte), bootstrap de roles de Postgres y validación del entorno al arrancar: manual paso a paso en [`docs/DEPLOY.md`](docs/DEPLOY.md).
+
 ## Hoja de ruta
 
 - [ ] **Etapa 1 (MVP):** cuentas con varios negocios, asistente de configuración, bloque de turnos con seña, bot de WhatsApp, panel con ingresos y turnos, alertas de pagos y cancelaciones.

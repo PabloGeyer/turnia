@@ -63,7 +63,12 @@ export {
   registrarEstadoEntrega,
   type SalientePendiente,
 } from "./bot-worker.js";
-export { createDb, getAuthDatabaseUrl, getDatabaseUrl } from "./client.js";
+export {
+  createDb,
+  getAuthDatabaseUrl,
+  getDatabaseUrl,
+  getMigratorDatabaseUrl,
+} from "./client.js";
 export {
   actualizarNombreCliente,
   borrarCliente,
@@ -221,6 +226,11 @@ export {
   type TenantContext,
   type Turno,
 } from "./reservas.js";
+export {
+  type LoginRuntime,
+  RolRuntimePeligrosoError,
+  verificarLoginsRuntime,
+} from "./rol-runtime.js";
 export * as schema from "./schema.js";
 export { assertUuid, withTenant, withUsuario } from "./tenant.js";
 export {
