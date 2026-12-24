@@ -95,3 +95,25 @@ jobs:
         with:
           persist-credentials: false
       - run: semgrep scan --config p/typescript --config p/react --config p/nextjs --config p/owasp-top-ten --error --metrics off
+
+  docker:
+    name: Docker images (build only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Plain `docker build` (BuildKit is the default on the runner): no extra third-party actions to pin, and
+      # nothing is pushed or logged in anywhere. Dependencies install with a frozen lockfile (see the Dockerfiles).
+      - name: Build web image
+        run: docker build -f apps/web/Dockerfile -t turnia-web:ci .
+      - name: Build worker image
+        run: docker build -f apps/worker/Dockerfile -t turnia-worker:ci .
+      - name: Images must not run as root
+        run: |
+          for image in turnia-web:ci turnia-worker:ci; do
+            uid="$(docker run --rm --entrypoint id "$image" -u)"
+            echo "$image runs as uid $uid"
+            test "$uid" != "0"
+          done
