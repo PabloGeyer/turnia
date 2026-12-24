@@ -196,6 +196,15 @@ export {
   turnosParaRecordar,
 } from "./panel.js";
 export {
+  asegurarConversacionDeCliente,
+  type CancelacionParaAlertar,
+  type EstadoPagoAlerta,
+  listarCancelacionesParaAlertar,
+  listarSenasParaAlertar,
+  type SenaParaAlertar,
+  ultimoMensajeDeTelefono,
+} from "./panel-worker.js";
+export {
   type CancelacionTurno,
   type ConsultaDisponibilidad,
   cancelarTurno,

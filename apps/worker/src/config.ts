@@ -179,6 +179,19 @@ export interface PlantillasWa {
   linkSena?: string;
   /** Plantilla aprobada de turno confirmado (parámetros del cuerpo: servicio, día y hora). */
   turnoConfirmado?: string;
+  /**
+   * Fase 6: recordatorio del día anterior, con dos botones de respuesta rápida «Confirmo» y «Cancelar» (en ese orden).
+   * Parámetros del cuerpo: servicio, día y hora, nombre del negocio.
+   */
+  recordatorio?: string;
+  /** Fase 6: código de verificación del celular del dueño (utilidad o autenticación). Parámetro del cuerpo: el código. */
+  verificacion?: string;
+  /** Fase 6: alertas al dueño fuera de la ventana de 24 h. Un solo parámetro de cuerpo: el texto del aviso en una línea. */
+  alertaSena?: string;
+  alertaCancelado?: string;
+  alertaAlgoMal?: string;
+  alertaResumenDiario?: string;
+  alertaResumenSemanal?: string;
   idioma: string;
 }
 
@@ -201,12 +214,20 @@ export function getPlantillasWa(env: NodeJS.ProcessEnv = process.env): Plantilla
   if (!/^[a-z]{2}(_[A-Z]{2})?$/.test(idioma)) {
     throw new Error("WA_TEMPLATE_IDIOMA debe ser un código de idioma de Meta (por ejemplo es_AR)");
   }
-  const linkSena = leer("WA_TEMPLATE_LINK_SENA");
-  const turnoConfirmado = leer("WA_TEMPLATE_TURNO_CONFIRMADO");
+  const nombres = {
+    linkSena: leer("WA_TEMPLATE_LINK_SENA"),
+    turnoConfirmado: leer("WA_TEMPLATE_TURNO_CONFIRMADO"),
+    recordatorio: leer("WA_TEMPLATE_RECORDATORIO"),
+    verificacion: leer("WA_TEMPLATE_VERIFICACION"),
+    alertaSena: leer("WA_TEMPLATE_ALERTA_SENA"),
+    alertaCancelado: leer("WA_TEMPLATE_ALERTA_CANCELADO"),
+    alertaAlgoMal: leer("WA_TEMPLATE_ALERTA_ALGO_MAL"),
+    alertaResumenDiario: leer("WA_TEMPLATE_ALERTA_RESUMEN_DIARIO"),
+    alertaResumenSemanal: leer("WA_TEMPLATE_ALERTA_RESUMEN_SEMANAL"),
+  };
   return {
     idioma,
-    ...(linkSena ? { linkSena } : {}),
-    ...(turnoConfirmado ? { turnoConfirmado } : {}),
+    ...Object.fromEntries(Object.entries(nombres).filter(([, v]) => v !== undefined)),
   };
 }
 
@@ -243,4 +264,77 @@ export function getBotIaTimeoutMs(env: NodeJS.ProcessEnv = process.env): number 
     throw new Error("BOT_IA_TIMEOUT_MS must be an integer between 1000 and 600000");
   }
   return n;
+}
+
+// ---------------------------------------------------------------------------
+// Panel y alertas (Fase 6 · T4)
+// ---------------------------------------------------------------------------
+
+/**
+ * Secreto del HMAC del código de verificación del celular del dueño (`ALERTAS_CODIGO_SECRET`, el MISMO que usa `apps/web` al
+ * confirmar). Mínimo 16 caracteres. Obligatorio en producción (falla cerrado al arrancar); fuera de producción, sin él, el job del
+ * código usa el secreto de desarrollo solo con `NODE_ENV` development o test y si no falla con `secreto_faltante`.
+ */
+export function getAlertasCodigoSecret(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const secreto = env.ALERTAS_CODIGO_SECRET?.trim();
+  if (secreto) {
+    if (secreto.length < 16)
+      throw new Error("ALERTAS_CODIGO_SECRET debe tener al menos 16 caracteres");
+    return secreto;
+  }
+  if (env.NODE_ENV === "production") {
+    throw new Error("ALERTAS_CODIGO_SECRET must be set in production");
+  }
+  return undefined;
+}
+
+export interface ConfigPanel {
+  /** Cada cuánto corre el barrido de recordatorios (ms). Por defecto 5 min. */
+  recordatoriosMs: number;
+  /** Cada cuánto corre el barrido de alertas en el momento (seña y cancelación; ms). Por defecto 30 s. */
+  alertasMs: number;
+  /** Cada cuánto se decide si toca algún resumen (ms). Por defecto 5 min. */
+  resumenesMs: number;
+  /** Cada cuánto corre el autocompletado (ms). Por defecto 5 min. */
+  autocompletarMs: number;
+  /** Un evento (seña, cancelación) más viejo que esto ya no se avisa: llegaría tarde y confundiría (ms). Por defecto 60 min. */
+  ventanaEventosMs: number;
+  /** Mensajes al dueño por negocio y hora; al pasarse se saltean (los resúmenes vuelven a intentar dentro de su gracia). */
+  maxDuenoHora: number;
+  /** Recordatorios por pasada del barrido. */
+  maxRecordatoriosBarrido: number;
+  /** Turnos por transacción del autocompletado. */
+  loteAutocompletar: number;
+}
+
+export const CONFIG_PANEL_POR_DEFECTO: ConfigPanel = {
+  recordatoriosMs: 5 * 60_000,
+  alertasMs: 30_000,
+  resumenesMs: 5 * 60_000,
+  autocompletarMs: 5 * 60_000,
+  ventanaEventosMs: 60 * 60_000,
+  maxDuenoHora: 30,
+  maxRecordatoriosBarrido: 200,
+  loteAutocompletar: 200,
+};
+
+export function getConfigPanel(env: NodeJS.ProcessEnv = process.env): ConfigPanel {
+  const d = CONFIG_PANEL_POR_DEFECTO;
+  return {
+    recordatoriosMs: enteroPositivo(env, "PANEL_RECORDATORIOS_MS", d.recordatoriosMs),
+    alertasMs: enteroPositivo(env, "PANEL_ALERTAS_MS", d.alertasMs),
+    resumenesMs: enteroPositivo(env, "PANEL_RESUMENES_MS", d.resumenesMs),
+    autocompletarMs: enteroPositivo(env, "PANEL_AUTOCOMPLETAR_MS", d.autocompletarMs),
+    ventanaEventosMs: enteroPositivo(env, "PANEL_VENTANA_EVENTOS_MS", d.ventanaEventosMs),
+    maxDuenoHora: enteroPositivo(env, "PANEL_MAX_DUENO_HORA", d.maxDuenoHora),
+    maxRecordatoriosBarrido: enteroPositivo(
+      env,
+      "PANEL_MAX_RECORDATORIOS_BARRIDO",
+      d.maxRecordatoriosBarrido,
+    ),
+    loteAutocompletar: Math.min(
+      enteroPositivo(env, "PANEL_LOTE_AUTOCOMPLETAR", d.loteAutocompletar),
+      1000,
+    ),
+  };
 }

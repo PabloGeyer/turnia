@@ -161,6 +161,11 @@ export interface TurnoParaRecordar {
   /** E.164 del cliente (nunca nulo: los borrados no se recuerdan). */
   telefono: string;
   clienteNombre: string | null;
+  /**
+   * Cuándo quedó confirmada la reserva: el más tardío entre la creación del turno y la aprobación de su seña (un turno
+   * reprogramado hereda la seña vieja, pero nace ahora). Es el `reservadoEn` de `debeEnviarRecordatorio`.
+   */
+  reservadoEn: Date;
   /** `null` si el cliente todavía no tiene conversación (no hay dónde registrar el mensaje). */
   conversacionId: string | null;
   /** Abre la ventana de 24 h: fuera de ella el recordatorio va como plantilla. */
@@ -186,10 +191,20 @@ export function claveRecordatorio(turnoId: string): string {
  */
 export async function turnosParaRecordar(
   db: Db,
-  input: { desde: Date; hasta: Date; limite?: number },
+  input: {
+    desde: Date;
+    hasta: Date;
+    limite?: number;
+    /** Última fila de la página anterior (por `inicio`, `turnoId`): sigue desde ahí. */
+    despues?: { inicio: Date; turnoId: string };
+  },
 ): Promise<TurnoParaRecordar[]> {
   const { desde, hasta } = validarRango(input?.desde, input?.hasta);
   const limite = input.limite === undefined ? 200 : validarLimite(input.limite);
+  const despuesInicio = input.despues
+    ? validarInstante(input.despues.inicio, "despues.inicio")
+    : null;
+  const despuesId = input.despues ? assertUuid(input.despues.turnoId, "despues.turnoId") : null;
   const r = await db.execute<{
     turno_id: string;
     negocio_id: string;
@@ -198,6 +213,7 @@ export async function turnosParaRecordar(
     cliente_id: string;
     telefono: string;
     cliente_nombre: string | null;
+    reservado_en: Date | string;
     conversacion_id: string | null;
     ultimo_mensaje_cliente_at: Date | string | null;
     servicio_nombre: string;
@@ -207,6 +223,9 @@ export async function turnosParaRecordar(
     recordatorio_hora: number | null;
   }>(sql`
     select t.id as turno_id, t.negocio_id, t.inicio, t.fin, c.id as cliente_id, c.telefono, c.nombre as cliente_nombre,
+           greatest(t.created_at, coalesce(
+             (select max(pg.aprobado_at) from pago pg
+               where pg.turno_id = t.id and pg.negocio_id = t.negocio_id and pg.estado = 'aprobado'), t.created_at)) as reservado_en,
            cv.id as conversacion_id, cv.ultimo_mensaje_cliente_at, s.nombre as servicio_nombre,
            p.nombre as profesional_nombre, n.nombre as negocio_nombre, cfg.zona_horaria, al.recordatorio_hora
     from turno t
@@ -222,6 +241,7 @@ export async function turnosParaRecordar(
         select 1 from notificacion_enviada ne
         where ne.negocio_id = t.negocio_id and ne.tipo = 'recordatorio' and ne.clave = t.id::text
       )
+      and (${despuesId}::uuid is null or (t.inicio, t.id) > (${despuesInicio}::timestamptz, ${despuesId}::uuid))
     order by t.inicio, t.id
     limit ${limite}`);
   return r.rows.map((f) => ({
@@ -232,6 +252,7 @@ export async function turnosParaRecordar(
     clienteId: f.cliente_id,
     telefono: f.telefono,
     clienteNombre: f.cliente_nombre,
+    reservadoEn: aFecha(f.reservado_en) as Date,
     conversacionId: f.conversacion_id,
     ultimoMensajeClienteAt: aFecha(f.ultimo_mensaje_cliente_at),
     servicioNombre: f.servicio_nombre,

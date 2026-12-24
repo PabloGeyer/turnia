@@ -2,9 +2,23 @@ import type { ProveedorLLM, ProveedorSTT } from "@turnia/ai";
 import type { PayloadCrearLinkSena } from "@turnia/core";
 import type { ProveedorWhatsApp } from "@turnia/whatsapp";
 import type { Redis } from "ioredis";
-import type { LimitesBot, PlantillasWa } from "../config.js";
+import type { ConfigPanel, LimitesBot, PlantillasWa } from "../config.js";
 import type { WorkerDb } from "../pagos/tokens.js";
 import type { LogBot } from "./log.js";
+
+/** Qué salió mal (S7: «WhatsApp desconectado, Mercado Pago desconectado, reembolso que no se pudo hacer»). */
+export type MotivoIncidente =
+  | "whatsapp_desconectado"
+  | "mp_desconectado"
+  | "mp_token"
+  | "reembolso_agotado";
+
+export interface IncidenteDeNegocio {
+  negocioId: string;
+  motivo: MotivoIncidente;
+  /** Qué incidente es (p. ej. el id del pago de un reembolso agotado): un aviso por referencia; sin referencia, uno por día. */
+  referencia?: string | undefined;
+}
 
 export interface DepsWhatsapp {
   /** Login de `turnia_worker`: conversaciones, mensajes, cuenta de WhatsApp, pagos (sin tenant). */
@@ -28,6 +42,15 @@ export interface DepsWhatsapp {
   esperaLinkMs: number;
   /** Encola `crear-link-sena` en la cola de pagos. */
   encolarLinkSena: (payload: PayloadCrearLinkSena) => Promise<void>;
+  /** Fase 6: secreto del HMAC del código de verificación (`ALERTAS_CODIGO_SECRET`). Sin él se aplica `resolverSecretoCodigo` (falla cerrado). */
+  secretoCodigo?: string;
+  /** Fase 6: tiempos y topes del panel (`getConfigPanel`). */
+  panel?: ConfigPanel;
+  /**
+   * Fase 6: un problema que el dueño debería saber («algo anda mal»). Encola el aviso; NUNCA debe hacer fallar a quien lo
+   * llama (un envío al cliente, un cobro): quien llama ignora el rechazo.
+   */
+  incidente?: (p: IncidenteDeNegocio) => Promise<void>;
   /** Encola `enviar-link-sena` (cola de WhatsApp), con un retardo opcional. */
   encolarAvisoLink: (
     payload: { negocioId: string; pagoId: string },

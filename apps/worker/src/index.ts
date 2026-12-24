@@ -12,8 +12,10 @@ import { crearProveedorPagosDesdeEnv } from "@turnia/pagos";
 import { crearProveedorWhatsAppDesdeEnv } from "@turnia/whatsapp";
 import { Queue } from "bullmq";
 import {
+  getAlertasCodigoSecret,
   getBotDatabaseUrl,
   getBotIaTimeoutMs,
+  getConfigPanel,
   getHealthHost,
   getHealthPort,
   getLimitesBot,
@@ -75,6 +77,13 @@ const whatsapp = (() => {
       "WORKER_DATABASE_URL o BOT_DATABASE_URL no están configuradas: se usa DATABASE_URL, que no limita los permisos de los roles turnia_worker / turnia_app (solo desarrollo).",
     );
   }
+  // Fase 6: el HMAC del código de verificación del celular del dueño (obligatorio en producción: falla cerrado al arrancar).
+  const secretoCodigo = getAlertasCodigoSecret();
+  if (!secretoCodigo && process.env.NODE_ENV !== "development" && process.env.NODE_ENV !== "test") {
+    console.warn(
+      "ALERTAS_CODIGO_SECRET no está configurada: la verificación del celular del dueño falla (secreto_faltante) fuera de NODE_ENV=development/test.",
+    );
+  }
   const wa = crearProveedorWhatsAppDesdeEnv();
   const ia = crearProveedoresDesdeEnv();
   for (const a of [...wa.advertencias, ...ia.advertencias]) console.warn(a);
@@ -100,6 +109,9 @@ const whatsapp = (() => {
       ahora: () => new Date(),
       log: logBot,
       plantillas: getPlantillasWa(),
+      ...(secretoCodigo ? { secretoCodigo } : {}),
+      panel: getConfigPanel(),
+      incidente: (p) => sistema.encolarAlgoAndaMal(p),
       audioMaxBytes: getWaAudioMaxBytes(),
       limites: getLimitesBot(),
       esperaLinkMs: 6000,
@@ -120,6 +132,7 @@ const whatsapp = (() => {
     marcarAtendidos: (input) => marcarMensajesAtendidos(db, input),
     registrarEstado: (input) => registrarEstadoEntrega(db, input),
     encolar: (payload) => sistema.encolarAtender(payload),
+    encolarRespuestaBoton: (payload) => sistema.encolarRespuestaRecordatorio(payload),
     log: logBot,
   });
   return { sistema, pool, poolApp, colaPagos, manejadores, modo: `${wa.modo}/${ia.modo}` };

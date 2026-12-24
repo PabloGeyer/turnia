@@ -10,6 +10,11 @@ import {
   validarTelefonoE164,
 } from "@turnia/db";
 import { type EventoWhatsApp, type MensajeEntrante, parsearWebhook } from "@turnia/whatsapp";
+import {
+  type PayloadResponderRecordatorio,
+  parsearPayloadBoton,
+} from "../panel/respuesta-recordatorio.js";
+import { extraerRespuestasBoton, type RespuestaBoton } from "./botones.js";
 import type { LogBot } from "./log.js";
 
 export const WA_WEBHOOK_PATH = "/webhooks/whatsapp";
@@ -51,6 +56,11 @@ export interface WebhookWaDeps {
     estado: "enviado" | "entregado" | "leido" | "fallido";
   }) => Promise<unknown>;
   encolar: (payload: PayloadAtender) => Promise<void>;
+  /**
+   * Fase 6: la respuesta a un botón del recordatorio («Confirmo» / «Cancelar») no la atiende el bot (no pasa por el modelo): se
+   * encola aparte. Sin esta función el botón se trata como un mensaje que el bot no soporta (comportamiento de la Fase 5).
+   */
+  encolarRespuestaBoton?: (payload: PayloadResponderRecordatorio) => Promise<void>;
   log?: LogBot;
 }
 
@@ -161,9 +171,24 @@ export function crearManejadoresWhatsapp(deps: WebhookWaDeps): {
     responder(res, 200, challenge, { texto: true });
   }
 
-  async function procesarMensaje(e: MensajeEntrante, negocioId: string): Promise<void> {
+  async function procesarMensaje(
+    e: MensajeEntrante,
+    negocioId: string,
+    boton?: RespuestaBoton,
+  ): Promise<void> {
     const telefono = telefonoDeWaId(e.de);
-    const c = contenidoDe(e);
+    // Botón del recordatorio: queda en la conversación como un mensaje de texto con lo que tocó («Confirmo»).
+    const accionBoton =
+      boton && deps.encolarRespuestaBoton ? parsearPayloadBoton(boton.payload) : null;
+    const c = accionBoton
+      ? {
+          tipo: "texto" as const,
+          contenido:
+            sinControl(boton?.texto ?? "", "", false)
+              .trim()
+              .slice(0, 100) || (accionBoton.accion === "confirmo" ? "Confirmo" : "Cancelar"),
+        }
+      : contenidoDe(e);
     if (!telefono || !c) {
       log("wa.mensaje_descartado", { motivo: telefono ? "sin_contenido" : "telefono_invalido" });
       return;
@@ -192,6 +217,24 @@ export function crearManejadoresWhatsapp(deps: WebhookWaDeps): {
       }
       throw error;
     }
+    if (accionBoton && deps.encolarRespuestaBoton) {
+      // No lo atiende el bot: se marca atendido YA (ningún job de conversación lo manda al modelo) y lo responde su propio job,
+      // idempotente por el mensaje (también ante una reentrega, que puede haber perdido el job).
+      await deps.marcarAtendidos({
+        conversacionId: r.conversacionId,
+        mensajeIds: [r.mensajeId],
+        ahora,
+      });
+      await deps.encolarRespuestaBoton({
+        negocioId,
+        conversacionId: r.conversacionId,
+        mensajeId: r.mensajeId,
+        accion: accionBoton.accion,
+        turnoId: accionBoton.turnoId,
+      });
+      log("wa.boton_recibido", { conversacionId: r.conversacionId, accion: accionBoton.accion });
+      return;
+    }
     if (!r.duplicado && !r.debeResponderBot) {
       // En humano: nadie del bot lo va a contestar y no debe quedar "pendiente" para cuando le devuelvan el control.
       await deps.marcarAtendidos({
@@ -218,6 +261,7 @@ export function crearManejadoresWhatsapp(deps: WebhookWaDeps): {
   async function procesarEvento(
     e: EventoWhatsApp,
     negocios: Map<string, string | null>,
+    botones: Map<string, RespuestaBoton>,
   ): Promise<void> {
     let negocioId = negocios.get(e.phoneNumberId);
     if (negocioId === undefined) {
@@ -229,7 +273,7 @@ export function crearManejadoresWhatsapp(deps: WebhookWaDeps): {
       return;
     }
     if (e.tipo === "mensaje") {
-      await procesarMensaje(e, negocioId);
+      await procesarMensaje(e, negocioId, botones.get(e.waMessageId));
       return;
     }
     await deps.registrarEstado({ negocioId, waMessageId: e.waMessageId, estado: e.estado });
@@ -262,8 +306,11 @@ export function crearManejadoresWhatsapp(deps: WebhookWaDeps): {
       return;
     }
     let eventos: EventoWhatsApp[];
+    let botones = new Map<string, RespuestaBoton>();
     try {
-      eventos = parsearWebhook(JSON.parse(lectura.cuerpo.toString("utf8")));
+      const json: unknown = JSON.parse(lectura.cuerpo.toString("utf8"));
+      eventos = parsearWebhook(json);
+      botones = extraerRespuestasBoton(json);
     } catch {
       rechazar(400, "bad_request", "forma_invalida");
       return;
@@ -272,7 +319,7 @@ export function crearManejadoresWhatsapp(deps: WebhookWaDeps): {
     let fallo = false;
     for (const e of eventos) {
       try {
-        await procesarEvento(e, negocios);
+        await procesarEvento(e, negocios, botones);
       } catch {
         fallo = true;
         log("wa.webhook_error", { etapa: "procesar_evento" });

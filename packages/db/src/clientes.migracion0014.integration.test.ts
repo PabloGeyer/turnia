@@ -192,7 +192,10 @@ describe("migración 0014: clientes, conversaciones, mensajes y wa_cuenta", () =
 
       // los datos existentes no cambian; la columna nueva queda nula
       const turnosDespues = (await actualizada.query("select * from turno order by id")).rows;
-      expect(turnosDespues.map(({ cliente_id, ...r }) => r)).toEqual(turnosAntes);
+      // (las columnas de migraciones posteriores, p. ej. 0020 `cancelado_*`, tampoco cuentan)
+      expect(
+        turnosDespues.map(({ cliente_id, cancelado_por, cancelado_estado_previo, ...r }) => r),
+      ).toEqual(turnosAntes);
       expect(turnosDespues.every((r) => r.cliente_id === null)).toBe(true);
       expect((await actualizada.query("select * from pago order by id")).rows).toEqual(pagosAntes);
       expect((await actualizada.query("select count(*)::int as n from mp_cuenta")).rows[0].n).toBe(
@@ -252,6 +255,6 @@ describe("migración 0014: clientes, conversaciones, mensajes y wa_cuenta", () =
     );
     expect(salida).toMatch(/nothing to migrate/i);
     expect(existsSync(path.join(out, "meta/_journal.json"))).toBe(true);
-    expect(readdirSync(out).filter((f) => f.endsWith(".sql")).length).toBe(20);
+    expect(readdirSync(out).filter((f) => f.endsWith(".sql")).length).toBe(21);
   }, 60_000);
 });

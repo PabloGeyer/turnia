@@ -1,6 +1,6 @@
 import { cifrarToken, descifrarToken } from "@turnia/core";
 import { schema } from "@turnia/db";
-import type { ProveedorPagos } from "@turnia/pagos";
+import { ErrorPagos, type ProveedorPagos } from "@turnia/pagos";
 import { asc, eq } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { FalloPermanente } from "./errores.js";
@@ -26,6 +26,33 @@ export interface DepsPagos {
 export interface AvisosDePagos {
   linkCreado(p: { negocioId: string; pagoId: string }): Promise<void>;
   pagoConfirmado(p: { negocioId: string; turnoId: string }): Promise<void>;
+  /**
+   * Fase 6 (S7, «algo anda mal»): un problema de Mercado Pago que el dueño debería saber. `referencia` identifica el incidente
+   * (el id del pago de un reembolso agotado); sin ella, un aviso por día. Opcional y a prueba de fallos: quien llama ignora el rechazo.
+   */
+  algoAndaMal?(p: {
+    negocioId: string;
+    motivo: "mp_desconectado" | "mp_token" | "reembolso_agotado";
+    referencia?: string | undefined;
+  }): Promise<void>;
+}
+
+/** Mejor esfuerzo: un aviso al dueño nunca cambia el resultado de un cobro, un reembolso ni un link. */
+export function avisarProblemaMp(
+  deps: Pick<DepsPagos, "avisos" | "log">,
+  p: {
+    negocioId: string;
+    motivo: "mp_desconectado" | "mp_token" | "reembolso_agotado";
+    referencia?: string;
+  },
+): void {
+  try {
+    void deps.avisos
+      ?.algoAndaMal?.(p)
+      .catch(() => deps.log("pago.aviso_problema_no_encolado", { motivo: p.motivo }));
+  } catch {
+    deps.log("pago.aviso_problema_no_encolado", { motivo: p.motivo });
+  }
 }
 
 /** Refresh the access token when it expires within this margin. */
@@ -61,7 +88,10 @@ export async function obtenerAccessToken(deps: DepsPagos, negocioId: string): Pr
       .from(schema.mpCuenta)
       .where(eq(schema.mpCuenta.negocioId, negocioId))
       .for("update");
-    if (!cuenta) throw new FalloPermanente("cuenta_desconocida");
+    if (!cuenta) {
+      avisarProblemaMp(deps, { negocioId, motivo: "mp_desconectado" });
+      throw new FalloPermanente("cuenta_desconocida");
+    }
     const ahora = deps.ahora();
     try {
       if (cuenta.expiraAt.getTime() - ahora.getTime() > MARGEN_EXPIRACION_MS) {
@@ -83,6 +113,13 @@ export async function obtenerAccessToken(deps: DepsPagos, negocioId: string): Pr
       // Decryption failures (wrong key, tampered data) never reveal anything; ErrorPagos pass through.
       if (error instanceof Error && error.name === "CifradoError") {
         throw new FalloPermanente("tokens_ilegibles");
+      }
+      // The refresh was refused (revoked or expired grant): the seller has to connect again.
+      if (
+        error instanceof ErrorPagos &&
+        (error.codigo === "token_invalido" || error.codigo === "rechazado")
+      ) {
+        avisarProblemaMp(deps, { negocioId, motivo: "mp_token" });
       }
       throw error;
     }

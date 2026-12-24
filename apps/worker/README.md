@@ -2,7 +2,7 @@
 
 Proceso BullMQ de Turnia. Se conecta a Redis, ejecuta los workers de las colas
 la cola de ejemplo `ejemplo` (devuelve `{ recibido: mensaje }`), la cola `pagos`
-(Mercado Pago, ver abajo) y la cola `whatsapp` (el bot, ver "WhatsApp"), y expone un healthcheck HTTP y los webhooks de Mercado Pago y de WhatsApp.
+(Mercado Pago, ver abajo) y la cola `whatsapp` (el bot, ver "WhatsApp", y el panel y las alertas, ver "Panel y alertas"), y expone un healthcheck HTTP y los webhooks de Mercado Pago y de WhatsApp.
 
 ## Variables de entorno
 
@@ -26,6 +26,7 @@ la cola de ejemplo `ejemplo` (devuelve `{ recibido: mensaje }`), la cola `pagos`
 | `WA_TEMPLATE_LINK_SENA` / `WA_TEMPLATE_TURNO_CONFIRMADO` / `WA_TEMPLATE_IDIOMA` | Nombres de las plantillas aprobadas por Meta (y su idioma) para escribirle al cliente **fuera de la ventana de 24 h**. Sin nombre no se manda nada fuera de la ventana (se loguea `wa.fuera_de_ventana_sin_plantilla`): nunca texto libre. Parámetros del cuerpo: link de seña = `{{1}}` monto en pesos, `{{2}}` link; turno confirmado = `{{1}}` servicio, `{{2}}` «viernes 15:30». | idioma `es_AR` |
 | `BOT_IA_TIMEOUT_MS` | Plazo de cada llamada al modelo o a la transcripción (1 s–10 min). | `60000` |
 | `BOT_MAX_TURNOS_HORA_CONVERSACION` / `BOT_MAX_TURNOS_HORA_NEGOCIO` | Turnos del bot por hora. Al pasarse el de la conversación, esta se deriva a una persona (`limite_de_uso`); al pasarse el del negocio, los mensajes esperan (la red de seguridad los retoma). | `20` / `300` |
+| `ALERTAS_CODIGO_SECRET` / `WA_TEMPLATE_RECORDATORIO` / `WA_TEMPLATE_VERIFICACION` / `WA_TEMPLATE_ALERTA_*` / `PANEL_*` | Fase 6: ver «Panel y alertas (Fase 6 · T4)». `ALERTAS_CODIGO_SECRET` es obligatoria en producción. | — |
 | `MP_NOTIFICATION_URL` | URL pública https del webhook (`https://<host>/webhooks/mercadopago`): se manda a MP como `notification_url` de cada link de pago. Obligatoria en producción, donde además debe ser https y terminar en `/webhooks/mercadopago` (un typo dejaría los pagos sin aviso); fuera de producción cae a `http://localhost:<WORKER_HEALTH_PORT>/webhooks/mercadopago`. | — |
 
 ## Healthcheck
@@ -105,6 +106,55 @@ El job lleva **solo ids** (nunca texto, teléfono ni nombre del cliente); un aud
 **Modo simulado**: sin `WA_APP_ID`/`WA_APP_SECRET`, `DEEPSEEK_API_KEY` o `GROQ_API_KEY` se usan los proveedores falsos y se avisa en el arranque (en producción no se arranca con WhatsApp simulado).
 
 **Qué no está probado en vivo**: nada de lo que habla con Meta (sin Business ni número, S10); los tests usan el proveedor simulado.
+
+## Panel y alertas (Fase 6 · T4)
+
+Todo corre en la cola `whatsapp` (mismo Worker, mismos `deps`: WhatsApp del negocio, base `turnia_worker`, base `turnia_app` como usuario Bot, Redis, modelo) y sin `WHATSAPP_TOKENS_KEY` (solo en desarrollo) queda apagado. Código en `src/panel/` (más `src/whatsapp/botones.ts`). Specs: S1, S3, S4, S6–S9.
+
+**Variables nuevas.**
+
+| Variable | Descripción | Por defecto |
+|---|---|---|
+| `ALERTAS_CODIGO_SECRET` | Secreto (≥ 16 caracteres) del HMAC-SHA256 del código de verificación del celular del dueño. **El mismo valor que `apps/web`** (la web confirma; el worker genera). **Obligatorio en producción: el worker no arranca sin él.** Fuera de producción, sin él, el job solo funciona con `NODE_ENV` `development`/`test` (secreto fijo de desarrollo); con otro `NODE_ENV` falla con `secreto_faltante` sin tocar la base. La base nunca lo ve. | — |
+| `WA_TEMPLATE_RECORDATORIO` | Plantilla del recordatorio del día anterior, **con dos botones de respuesta rápida «Confirmo» y «Cancelar» (en ese orden)**. Cuerpo: `{{1}}` servicio, `{{2}}` día y hora («lunes 15:00»), `{{3}}` negocio. Sin ella el recordatorio **no se manda** (ni se reclama). | — |
+| `WA_TEMPLATE_VERIFICACION` | Código de verificación del celular (plantilla de autenticación o utilidad). Cuerpo: `{{1}}` = el código de 6 dígitos. | — |
+| `WA_TEMPLATE_ALERTA_SENA` / `_CANCELADO` / `_ALGO_MAL` / `_RESUMEN_DIARIO` / `_RESUMEN_SEMANAL` | Plantillas de utilidad de cada alerta al dueño, para escribirle **fuera de la ventana de 24 h**. Cuerpo: `{{1}}` = el texto del aviso en una sola línea (los saltos de línea de los resúmenes se vuelven « · »). Dentro de la ventana va texto libre. | — |
+| `PANEL_RECORDATORIOS_MS` / `PANEL_ALERTAS_MS` / `PANEL_RESUMENES_MS` / `PANEL_AUTOCOMPLETAR_MS` | Período de cada barrido (ms). | `300000` / `30000` / `300000` / `300000` |
+| `PANEL_VENTANA_EVENTOS_MS` | Un evento (seña, cancelación) más viejo que esto ya no se avisa: llegaría tarde. | `3600000` |
+| `PANEL_MAX_DUENO_HORA` | Mensajes al dueño por negocio y hora; al pasarse se saltean y quedan para el próximo barrido. | `30` |
+| `PANEL_MAX_RECORDATORIOS_BARRIDO` / `PANEL_LOTE_AUTOCOMPLETAR` | Recordatorios por pasada / turnos por transacción del autocompletado (máx. 1000). | `200` / `200` |
+
+**Jobs** (todos en `whatsapp`):
+
+| Job | Cuándo | Qué hace |
+|---|---|---|
+| `enviar-codigo-verificacion-celular` | lo encola `apps/web` (`{ negocioId, pedidoId }`, `@turnia/core`) | `generarVerificacionCelular` (código de 6 dígitos con CSPRNG; **solo se guarda su HMAC**) → reclama `notificacion_enviada('verificacion', pedidoId)` → lo manda al celular cargado desde el WhatsApp del negocio (texto con la ventana abierta; si no, `WA_TEMPLATE_VERIFICACION`). Idempotente: `ya_generado`/`no_vigente` no mandan nada y un reintento **nunca genera otro código** (si el envío falló el dueño pide otro). Sin plantilla y con la ventana cerrada no genera nada (`sin_plantilla`). El código no se guarda, no se loguea y no viaja por Redis; el `failedReason` es solo el código corto (`secreto_faltante`, `error_base`…). |
+| `barrido-recordatorios` | cada 5 min | Ver «Recordatorio». |
+| `responder-recordatorio` | lo encola el webhook al tocar un botón | Ver «Botones». |
+| `barrido-alertas` | cada 30 s | Seña recibida y turno cancelado de la última hora (ver «Alertas al dueño»). |
+| `alerta-algo-anda-mal` | lo encolan los puntos que detectan el problema | Ver «Alertas al dueño». |
+| `barrido-resumenes` | cada 5 min | Resumen diario y semanal a la hora local de cada negocio. |
+| `autocompletar-turnos` | cada 5 min | S9: `autocompletarVencidos` en lotes (`FOR UPDATE SKIP LOCKED`): `reservado` con `fin + 48 h` cumplido → `completado`. Lo que el negocio marcó («¿Vino?») o canceló no se toca. |
+
+**Recordatorio (S4, S8).** `barrido-recordatorios` mira los `reservado` con cliente que empiezan en las próximas ~50 h y por cada uno corre `debeEnviarRecordatorio` (`@turnia/core`) con la zona del negocio y su `recordatorio_hora` (10:00 por defecto; seguro con horario de verano): a la hora, **atrasado solo con ≥ 3 h de anticipación**, nunca si el turno se reservó **después** del momento (el cliente acaba de recibir la confirmación) ni uno empezado. Por cada uno: candado de la conversación (si lo tiene otro job, espera al próximo barrido) → relee el turno → **`reclamarNotificacion('recordatorio', turnoId)` ANTES de enviar** (varios workers a la vez: manda uno solo) → plantilla con los botones, guardada como mensaje `sistema` (clave `recordatorio-<turnoId>`, que es una segunda barrera de idempotencia). Siempre plantilla (los botones solo existen en ella), también con la ventana abierta. **A lo sumo una vez**: un fallo de WhatsApp deja el mensaje `fallido` y no se reintenta (podría duplicar uno que sí llegó). Un cliente cargado a mano sin conversación recibe igual (se crea la conversación). Si el cliente no contesta, no pasa nada: el turno sigue.
+
+**Botones (S8).** Meta entrega el toque como `type: "button"` (botón de plantilla) o `type: "interactive"`/`button_reply`. `@turnia/whatsapp` todavía no los parsea (los devuelve como «otros»), así que el worker los lee del cuerpo ya verificado (`src/whatsapp/botones.ts`). El payload es `rec:c:<turnoId>` (Confirmo) o `rec:x:<turnoId>` (Cancelar) y **no es una credencial**: el cliente sale siempre de la conversación de donde llegó el toque. El toque queda en la conversación como texto («Confirmo»), marcado atendido (**no pasa por el modelo**), y se encola `responder-recordatorio` (`jobId = recordatorio-resp-<mensaje>`, idempotente por el mensaje):
+- **Confirmo** → `registrarConfirmacionRecordatorio` (exige que el turno sea de ese cliente, `reservado` y no empezado) → «¡Gracias por confirmar! Te esperamos lunes 15:00.».
+- **Cancelar** → el mismo guard que el bot (`listarTurnosDeCliente` del `cliente_id` de la conversación) y `cancelarTurno` como el usuario Bot con `quienCancela: "cliente"` (**regla de seña**: reembolso solo dentro del plazo): «Listo, cancelé tu turno de Corte (lunes 15:00). Te devolvemos la seña de $3.000.» / «…Como faltaban menos de 24 horas para el turno, la seña de $3.000 no se devuelve.» / sin seña, solo la cancelación.
+- Un turno de otro cliente, de otro negocio, inexistente o empezado responde lo mismo: «No encontré ese turno…» (no se revela de quién es); uno ya cancelado, «Tu turno ya estaba cancelado.».
+La migración 0020 amplía las claves del autor `sistema` de la base a `recordatorio-<uuid>` y `recordatorio-resp-<uuid>` (salen aunque una persona tenga la conversación, con la ventana de 24 h y el cliente borrado igual que antes).
+
+**Alertas al dueño (S3, S6, S7).** Cada alerta sale **solo si está encendida Y el celular está verificado** (lo filtran las consultas de la base y se vuelve a comprobar), **una sola vez** (`notificacion_enviada` reclamada antes de enviar) y desde el número de **ese** negocio (`wa_cuenta`) al celular de **ese** dueño. Con la ventana de 24 h del dueño abierta (si él le escribió al número del negocio, existe un cliente con su teléfono) va texto libre; si no, la plantilla `WA_TEMPLATE_ALERTA_*` (sin ella no se manda ni se reclama). Un fallo de WhatsApp después de reclamar **no se reintenta** (se loguea el código). Tope por negocio y hora (`PANEL_MAX_DUENO_HORA`).
+- **Seña recibida** (clave = id del pago) y **turno cancelado** (clave = id del turno): `barrido-alertas` lee la base, así que ve **cualquier origen** (panel, bot, botón «Cancelar», reprogramación excluida) sin que quien lo hizo avise. Quién canceló y desde qué estado lo guarda `cancelarTurno`/`reprogramarTurno` (migración 0020: `turno.cancelado_por`, `cancelado_estado_previo`); no avisan una reprogramación, un `pendiente_sena` ni un vencimiento por falta de pago. El texto dice quién canceló y **qué pasó con la seña** (sin seña / se queda en el negocio / se está devolviendo / ya se devolvió / no se pudo devolver). Solo se avisa lo ocurrido en la última hora.
+- **Algo anda mal** (clave `<motivo>:<día local>`, o `<motivo>:<referencia>`): `whatsapp_desconectado` (un envío sin cuenta, con el token ilegible o rechazado por Meta), `mp_desconectado` (el negocio no tiene cuenta de Mercado Pago al cobrar o devolver), `mp_token` (no se pudo renovar el token de MP), `reembolso_agotado` (5 intentos fallidos; **una vez por pago**). Los motivos con día se avisan **una vez por día local mientras dure**. **Limitación inherente:** si WhatsApp está desconectado, el aviso por WhatsApp tampoco puede salir (se intenta y se loguea `panel.dueno_fallido`/`panel.sin_cuenta`); el panel es el canal para ese caso.
+- **Resumen diario** (clave = fecha local): desde la hora local configurada (`resumen_diario_hora`, 08:00 por defecto) hasta 3 h después (si el worker estuvo caído; nunca un «a primera hora» a la tarde), con los turnos `reservado` del día (hora, cliente, servicio, profesional, ✅ si confirmó) y las señas pendientes. Un día sin turnos no manda nada.
+- **Resumen semanal** (clave = fecha local del día): el día de la semana y la hora configurados (apagado por defecto). Los números salen del código (`metricasSemanales` de `@turnia/core` sobre `leerDatosMetricas`: los 7 días anteriores a hoy vs. los 7 de antes) y `resumenSemanal` de `@turnia/ai` redacta y recomienda **solo con esas cifras**; cualquier cifra inventada, un link o un texto largo lo reemplaza por la **plantilla armada por código**. Sin clave de DeepSeek (modelo falso), con el modelo caído o vencido el plazo, sale la plantilla.
+
+**Dónde quedan los mensajes al dueño.** No son una conversación de cliente: no se guardan como `mensaje` y no aparecen en ninguna bandeja (aunque el dueño sea además un cliente con ese número). La constancia de cada envío es su fila en `notificacion_enviada` (tipo, clave, instante; el worker solo inserta). Los logs llevan solo tipo, id del negocio y códigos cortos: nunca el texto, el celular ni el código.
+
+**Qué no está probado en vivo**: nada de lo que habla con Meta (plantillas con botones, ventana de 24 h con el dueño); los tests usan el proveedor simulado, que registra los componentes enviados.
+
+**Contratos para `apps/web` (T5).** El job `enviar-codigo-verificacion-celular` y su payload viven en `@turnia/core` (`encolarVerificacionCelular`); `recordatorio_hora`, el resumen diario y semanal y los interruptores se leen de `alertas_negocio` en cada barrido (guardarlos desde la web alcanza, sin tocar el worker). El panel puede mostrar `confirmacion_turno` y `notificacion_enviada` (solo lectura).
 
 ## Ejecutar en local
 

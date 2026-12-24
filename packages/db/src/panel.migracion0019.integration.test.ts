@@ -211,9 +211,11 @@ describe("migración 0019: alertas, notificaciones y confirmaciones", () => {
       await migrate(drizzle(actualizada, { schema }), { migrationsFolder: m.carpeta });
 
       // los datos existentes no cambian
-      expect((await actualizada.query("select * from turno order by id")).rows).toEqual(
-        turnosAntes,
-      );
+      expect(
+        (await actualizada.query("select * from turno order by id")).rows.map(
+          ({ cancelado_por, cancelado_estado_previo, ...r }) => r,
+        ),
+      ).toEqual(turnosAntes);
       expect((await actualizada.query("select * from cliente order by id")).rows).toEqual(
         clientesAntes,
       );
@@ -302,6 +304,6 @@ describe("migración 0019: alertas, notificaciones y confirmaciones", () => {
     );
     expect(salida).toMatch(/nothing to migrate/i);
     expect(existsSync(path.join(out, "meta/_journal.json"))).toBe(true);
-    expect(readdirSync(out).filter((f) => f.endsWith(".sql")).length).toBe(20);
+    expect(readdirSync(out).filter((f) => f.endsWith(".sql")).length).toBe(21);
   }, 60_000);
 });

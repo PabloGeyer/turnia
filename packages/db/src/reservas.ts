@@ -747,10 +747,22 @@ async function turnoCancelable(
   return turno;
 }
 
-async function marcarCancelado(tx: Db, turno: Turno, ahora: Date): Promise<Turno> {
+async function marcarCancelado(
+  tx: Db,
+  turno: Turno,
+  ahora: Date,
+  por: "cliente" | "negocio" | "reprogramacion",
+): Promise<Turno> {
   const [fila] = await tx
     .update(schema.turno)
-    .set({ estado: "cancelado", canceladoAt: ahora, venceAt: null })
+    .set({
+      estado: "cancelado",
+      canceladoAt: ahora,
+      venceAt: null,
+      // Fase 6: quién canceló y desde qué estado (el worker lo usa para la alerta al dueño).
+      canceladoPor: por,
+      canceladoEstadoPrevio: turno.estado,
+    })
     .where(and(eq(schema.turno.id, turno.id), eq(schema.turno.estado, turno.estado)))
     .returning();
   if (!fila) throw new ReservaError("turno_ya_cancelado", "El turno ya está cancelado");
@@ -819,7 +831,7 @@ function cancelarEnTx(
       .select({ horas: schema.configTurnos.senaReembolsableHastaHoras })
       .from(schema.configTurnos)
       .where(eq(schema.configTurnos.negocioId, ctx.negocioId));
-    const turno = await marcarCancelado(tx, actual, ahora);
+    const turno = await marcarCancelado(tx, actual, ahora, quien);
     // Every writer of pago locks the turno first (here: turnoCancelable), so the pago row
     // cannot change between this read and the update. (No FOR UPDATE: turnia_app's UPDATE
     // policy hides finished pagos, which a row lock would trip over.)
@@ -912,7 +924,7 @@ export async function reprogramarTurno(
   const nuevoInicio = validarInstante(input.nuevoInicio, "nuevoInicio");
   return conReintentos(db, ctx, async (tx) => {
     const actual = await turnoCancelable(tx, ctx, input.turnoId, ahora);
-    const anterior = await marcarCancelado(tx, actual, ahora);
+    const anterior = await marcarCancelado(tx, actual, ahora, "reprogramacion");
     const nuevo = await reservarEnTx(
       tx,
       ctx,

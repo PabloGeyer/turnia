@@ -222,7 +222,23 @@ export function minutosDisponiblesDelMes(
 ): number {
   const { mes, zonaHoraria: zona } = entrada;
   parsearMes(mes);
+  const ultimo = sumarDias(`${sumarMeses(mes, 1)}-01`, -1);
+  return minutosDisponiblesEnRango({
+    ...entrada,
+    desde: `${mes}-01`,
+    hasta: ultimo,
+    zonaHoraria: zona,
+  });
+}
+
+/** Igual que `minutosDisponiblesDelMes` pero para los días locales `desde`..`hasta` (ambos inclusive). */
+export function minutosDisponiblesEnRango(
+  entrada: EntradaCapacidad & { desde: FechaLocal; hasta: FechaLocal; zonaHoraria: string },
+): number {
+  const { zonaHoraria: zona } = entrada;
   validarZonaHoraria(zona);
+  parsearFecha(entrada.desde, "desde");
+  parsearFecha(entrada.hasta, "hasta");
   const feriados = new Set(entrada.feriados ?? []);
   const profesionales: readonly Profesional[] =
     entrada.profesionales && entrada.profesionales.length > 0
@@ -242,7 +258,7 @@ export function minutosDisponiblesDelMes(
   });
 
   let total = 0;
-  for (let fecha = `${mes}-01`; fecha.startsWith(mes); fecha = sumarDias(fecha, 1)) {
+  for (let fecha = entrada.desde; fecha <= entrada.hasta; fecha = sumarDias(fecha, 1)) {
     if (!entrada.atiendeFeriados && feriados.has(fecha)) continue;
     const dia = diaSemana(fecha);
     const medianoche = parsearFecha(fecha);

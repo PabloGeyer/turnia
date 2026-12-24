@@ -1,8 +1,24 @@
 import { randomUUID } from "node:crypto";
-import { COLA_WHATSAPP, opcionesJobMensajePersona } from "@turnia/core";
-import { listarConversacionesPendientes, listarPersonasPendientes } from "@turnia/db";
+import {
+  COLA_WHATSAPP,
+  JOB_ENVIAR_CODIGO_VERIFICACION,
+  opcionesJobMensajePersona,
+  PayloadVerificacionCelular,
+} from "@turnia/core";
+import { AlertasError, listarConversacionesPendientes, listarPersonasPendientes } from "@turnia/db";
 import { DelayedError, type Job, Queue, UnrecoverableError, Worker } from "bullmq";
 import type { Redis } from "ioredis";
+import { z } from "zod";
+import { CONFIG_PANEL_POR_DEFECTO } from "../config.js";
+import { alertarAlgoAndaMal, barrerAlertasInmediatas, barrerResumenes } from "../panel/alertas.js";
+import { ejecutarAutocompletar } from "../panel/autocompletar.js";
+import { barrerRecordatorios } from "../panel/recordatorio.js";
+import {
+  JOB_RESPONDER_RECORDATORIO,
+  PayloadResponderRecordatorio,
+  responderRecordatorio,
+} from "../panel/respuesta-recordatorio.js";
+import { enviarCodigoVerificacion } from "../panel/verificacion.js";
 import { atenderConversacion, JOB_ATENDER_CONVERSACION, PayloadAtenderSchema } from "./atender.js";
 import {
   type ConCandado,
@@ -16,13 +32,31 @@ import {
   PayloadEnviarLinkSena,
   PayloadEnviarMensajePersona,
 } from "./avisos.js";
-import { CandadoPerdido, type DepsWhatsapp, FalloTransitorio } from "./deps.js";
+import {
+  CandadoPerdido,
+  type DepsWhatsapp,
+  FalloTransitorio,
+  type IncidenteDeNegocio,
+} from "./deps.js";
 import { tomarCandado } from "./redis.js";
 import type { PayloadAtender } from "./webhook.js";
 
 /** Cola de WhatsApp (contrato compartido con `apps/web` en `@turnia/core`). */
 export const QUEUE_WHATSAPP = COLA_WHATSAPP;
 export const JOB_REANUDAR_PENDIENTES = "reanudar-pendientes";
+/** Fase 6 · T4: barridos repetibles y avisos del panel (misma cola `whatsapp`). */
+export const JOB_BARRIDO_RECORDATORIOS = "barrido-recordatorios";
+export const JOB_BARRIDO_ALERTAS = "barrido-alertas";
+export const JOB_BARRIDO_RESUMENES = "barrido-resumenes";
+export const JOB_AUTOCOMPLETAR_TURNOS = "autocompletar-turnos";
+export const JOB_ALERTA_ALGO_ANDA_MAL = "alerta-algo-anda-mal";
+const PayloadAlgoAndaMal = z
+  .object({
+    negocioId: z.uuid(),
+    motivo: z.enum(["whatsapp_desconectado", "mp_desconectado", "mp_token", "reembolso_agotado"]),
+    referencia: z.string().min(1).max(100).optional(),
+  })
+  .strict();
 
 const LOCK_TTL_MS = 120_000;
 const DIA_MS = 86_400_000;
@@ -52,10 +86,19 @@ export interface SistemaWhatsapp {
     retardoMs?: number,
   ): Promise<void>;
   encolarConfirmacion(payload: { negocioId: string; turnoId: string }): Promise<void>;
+  /** Fase 6: «Confirmo» / «Cancelar» del recordatorio (el `jobId` es el mensaje: una reentrega no crea otro). */
+  encolarRespuestaRecordatorio(payload: PayloadResponderRecordatorio): Promise<void>;
+  /** Fase 6: avisarle al dueño que algo anda mal (un aviso por incidente y por día; nunca hace fallar a quien lo pide). */
+  encolarAlgoAndaMal(payload: IncidenteDeNegocio): Promise<void>;
   /** Hooks para el sistema de pagos: avisos al cliente cuando el link se crea y cuando se acredita la seña. */
   avisosDePagos: {
     linkCreado(p: { negocioId: string; pagoId: string }): Promise<void>;
     pagoConfirmado(p: { negocioId: string; turnoId: string }): Promise<void>;
+    algoAndaMal(p: {
+      negocioId: string;
+      motivo: "mp_desconectado" | "mp_token" | "reembolso_agotado";
+      referencia?: string | undefined;
+    }): Promise<void>;
   };
   /** Una pasada de la red de seguridad (también corre sola cada `barridoMs`). */
   barrer(): Promise<{ conversaciones: number; personas: number }>;
@@ -118,6 +161,28 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
     });
   }
 
+  async function encolarRespuestaRecordatorio(
+    payload: PayloadResponderRecordatorio,
+  ): Promise<void> {
+    await queue.add(JOB_RESPONDER_RECORDATORIO, payload, {
+      jobId: `recordatorio-resp-${payload.mensajeId}`,
+      attempts: 6,
+      backoff: { type: "exponential", delay: reintentos.esperaMs },
+      ...retencion,
+    });
+  }
+
+  async function encolarAlgoAndaMal(payload: IncidenteDeNegocio): Promise<void> {
+    const dia = deps.ahora().toISOString().slice(0, 10);
+    await queue.add(JOB_ALERTA_ALGO_ANDA_MAL, payload, {
+      // Un job por incidente y por día UTC (los que se repiten en minutos se colapsan acá); el aviso en sí es una vez por (negocio, motivo, día local o referencia).
+      jobId: `algo-mal-${payload.negocioId}-${payload.motivo}-${payload.referencia ?? "dia"}-${dia}`,
+      attempts: 3,
+      backoff: { type: "exponential", delay: reintentos.esperaMs },
+      ...retencion,
+    });
+  }
+
   async function procesar(job: Job, token?: string): Promise<unknown> {
     const conCandado: ConCandado = async (conversacionId, fn) => {
       const candado = await tomarCandado(
@@ -165,6 +230,29 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
         }
         case JOB_REANUDAR_PENDIENTES:
           return await barrer();
+        case JOB_ENVIAR_CODIGO_VERIFICACION: {
+          const p = PayloadVerificacionCelular.safeParse(job.data);
+          if (!p.success) throw new UnrecoverableError("payload_invalido");
+          return { resultado: await enviarCodigoVerificacion(deps, p.data) };
+        }
+        case JOB_BARRIDO_RECORDATORIOS:
+          return await barrerRecordatorios(deps);
+        case JOB_BARRIDO_ALERTAS:
+          return await barrerAlertasInmediatas(deps);
+        case JOB_BARRIDO_RESUMENES:
+          return await barrerResumenes(deps);
+        case JOB_AUTOCOMPLETAR_TURNOS:
+          return await ejecutarAutocompletar(deps);
+        case JOB_ALERTA_ALGO_ANDA_MAL: {
+          const p = PayloadAlgoAndaMal.safeParse(job.data);
+          if (!p.success) throw new UnrecoverableError("payload_invalido");
+          return { resultado: await alertarAlgoAndaMal(deps, p.data) };
+        }
+        case JOB_RESPONDER_RECORDATORIO: {
+          const p = PayloadResponderRecordatorio.safeParse(job.data);
+          if (!p.success) throw new UnrecoverableError("payload_invalido");
+          return { resultado: await responderRecordatorio(deps, p.data, conCandado) };
+        }
         default:
           throw new UnrecoverableError("job_desconocido");
       }
@@ -174,6 +262,13 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
         throw new Error(error.message);
       }
       if (error instanceof FalloTransitorio) throw new Error(error.codigo);
+      if (error instanceof AlertasError) {
+        // Solo el código corto (nunca el mensaje en español): `secreto_faltante` etc. no se arreglan reintentando.
+        deps.log("wa.job_error", { job: job.name, codigo: error.codigo });
+        throw error.codigo === "error_base"
+          ? new Error(error.codigo)
+          : new UnrecoverableError(error.codigo);
+      }
       if (error instanceof DelayedError) throw error;
       // Nada crudo a Redis ni a los logs: un error inesperado (p. ej. de la base, con sus parámetros: teléfonos, textos)
       // se reduce a un código corto. Los códigos propios (`[a-z0-9_]`) pasan tal cual.
@@ -233,10 +328,13 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
     encolarAtender: (payload) => encolarAtender(payload),
     encolarAvisoLink,
     encolarConfirmacion,
+    encolarRespuestaRecordatorio,
+    encolarAlgoAndaMal,
     barrer,
     avisosDePagos: {
       linkCreado: (p) => encolarAvisoLink(p),
       pagoConfirmado: (p) => encolarConfirmacion(p),
+      algoAndaMal: (p) => encolarAlgoAndaMal(p),
     },
     async programar() {
       await queue.upsertJobScheduler(
@@ -248,6 +346,19 @@ export function crearSistemaWhatsapp(o: OpcionesSistemaWhatsapp): SistemaWhatsap
           opts: { removeOnComplete: true, removeOnFail: { count: 50 } },
         },
       );
+      const p = deps.panel ?? CONFIG_PANEL_POR_DEFECTO;
+      for (const [id, every] of [
+        [JOB_BARRIDO_RECORDATORIOS, p.recordatoriosMs],
+        [JOB_BARRIDO_ALERTAS, p.alertasMs],
+        [JOB_BARRIDO_RESUMENES, p.resumenesMs],
+        [JOB_AUTOCOMPLETAR_TURNOS, p.autocompletarMs],
+      ] as const) {
+        await queue.upsertJobScheduler(
+          id,
+          { every },
+          { name: id, data: {}, opts: { removeOnComplete: true, removeOnFail: { count: 50 } } },
+        );
+      }
     },
     async close(opciones) {
       await worker.close();

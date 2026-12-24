@@ -27,6 +27,7 @@ variables en el entorno de ejecución.
 | `ASISTENTE_RATE_LIMIT_POR_MINUTO` / `REDIS_URL` | No | Turnos por minuto y usuario del asistente (default 10) y Redis opcional para compartir el contador (ver "Asistente"). |
 | `WHATSAPP_TOKENS_KEY` | Sí | Clave propia (32 bytes en base64) para cifrar los tokens de WhatsApp; ver "WhatsApp (Fase 5 · T6)". Sin ella en producción conectar falla cerrado. |
 | `WA_APP_ID` + `WA_APP_SECRET` + `WA_EMBEDDED_SIGNUP_CONFIG_ID` | No | App de Meta (Embedded Signup). Sin `WA_APP_ID`/`WA_APP_SECRET` se usa WhatsApp simulado. |
+| `ALERTAS_CODIGO_SECRET` | Sí | Secreto (mínimo 16 caracteres) del HMAC del código de verificación del celular; el MISMO valor en la web y el worker. Sin él en producción, pedir y confirmar el código falla cerrado (ver "Panel y alertas"). |
 | `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` | No | Credenciales de Google OAuth (T6b). Si falta cualquiera de las dos, el login con Google queda deshabilitado y el botón no se muestra. |
 
 `DATABASE_URL` (ver `packages/db/README.md`) es la conexión de la aplicación
@@ -243,6 +244,38 @@ los turnos; se conservan los turnos, los pagos y los metadatos de los mensajes. 
 Tests: `src/server/whatsapp/*.test.ts` (clave, `state`, mensajes y la integración con base real y proveedor simulado),
 `src/server/conversaciones/*.test.ts`, `src/server/clientes/clientes.integration.test.ts` y `src/app/panel/conversaciones/mensaje.test.tsx`
 (el HTML de un mensaje se ve literal). `vitest.config.ts` transforma JSX para estos tests (el `tsconfig` usa `jsx: preserve`).
+
+## Panel y alertas (Fase 6 · T5)
+
+Todo sale de la SESIÓN (usuario y negocio activo); los ids de los formularios solo nombran la fila y
+la base (RLS) decide. Las cuentas están en `@turnia/core` y las lecturas/escrituras en `@turnia/db`;
+la web solo arma los datos y los muestra como texto (nada de HTML de clientes).
+
+- **`/panel/estadisticas`** (dueño y equipo, S1, S2): selector de mes (`?mes=AAAA-MM`; lo inválido o
+  futuro cae al mes actual; los límites del mes son hora local del negocio). Ingresos del mes contra el
+  anterior (monto y %, o «Sin datos del mes anterior»), turnos por estado y ocupación, ausentismo y plata
+  perdida, días y horarios más pedidos, clientes nuevos vs. recurrentes y los que dejaron de venir (2+
+  turnos y 60 días sin venir, con enlace a `/panel/clientes/[id]`, los 20 que hace más que no vienen).
+  Las barras son `<meter>` (accesibles, sin librerías). Código: `server/panel/metricas.ts`.
+- **«¿Vino?»** en `/panel` (dueño y equipo, S9): los `reservado` que ya empezaron en los últimos 7 días,
+  con «Vino» (`completado`) y «No vino» (`ausente`) vía `marcarAsistencia`. Errores en español
+  (`turno_futuro`, `turno_no_marcable`, turno de otro negocio = inexistente). A las 48 h del fin sin marcar
+  el worker los da por completados. Código: `server/panel/asistencia.ts`, `app/panel/asistencia/actions.ts`.
+- **`/panel/alertas`** (S6, S7): el dueño edita seña recibida, turno cancelado, «algo anda mal», resumen
+  diario (hora), resumen semanal (día y hora) y la hora del recordatorio a clientes. El equipo ve el estado
+  en solo lectura, sin el celular. Solo el dueño escribe: lo corta la acción y lo vuelve a exigir la base.
+  Las alertas solo salen con el celular verificado y el WhatsApp del negocio conectado (la página lo dice).
+- **Verificar el celular** (dueño): se carga el número (argentino, se normaliza a E.164; cambiarlo reinicia
+  la verificación). «Enviar código» llama a `pedirVerificacionCelular` (60 s de espera, 5 por día) y encola
+  `enviar-codigo-verificacion-celular` en la cola de WhatsApp con SOLO `{ negocioId, pedidoId }`; si Redis
+  falla se avisa que reintente. El worker genera el código y lo manda por WhatsApp; «Confirmar código» llama
+  a `confirmarCelular` (5 intentos, vence a los 10 min). El código nunca se muestra, se guarda ni se registra
+  (ni en la URL ni en los logs). `ALERTAS_CODIGO_SECRET` (mínimo 16 caracteres) es obligatoria en producción
+  y debe ser LA MISMA que usa el worker; sin ella pedir y confirmar fallan cerrado.
+  Código: `server/alertas/panel.ts`, `app/panel/alertas/`.
+
+Tests: `server/panel/*.test.ts`, `server/panel/*.integration.test.ts` y `server/alertas/panel.integration.test.ts`
+(base de datos real, cola simulada).
 
 ## Autenticación
 
