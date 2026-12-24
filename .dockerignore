@@ -1,0 +1,29 @@
+# Build context for apps/web/Dockerfile and apps/worker/Dockerfile (repo root is the context).
+# Anything not needed to install and build stays out: secrets, VCS, caches, build output.
+.git
+.github
+.atl
+.turbo
+.vscode
+.idea
+**/node_modules
+**/dist
+**/.next
+**/.turbo
+**/*.tsbuildinfo
+**/coverage
+
+# Environment files and anything that looks like a secret: never part of an image.
+**/.env*
+**/*.pem
+**/*.key
+**/*.p12
+
+# Docs, planning artifacts and local tooling are not needed to build.
+odd
+docs
+**/*.md
+lefthook.yml
+docker-compose*.yml
+**/Dockerfile
+.dockerignore
