@@ -1,0 +1,125 @@
+# Turnia en producción (Coolify, build pack "Docker Compose"). Manual: docs/DEPLOY.md.
+#
+# Postgres y Redis NO están acá: son recursos administrados de Coolify (con backups) y se referencian por
+# variable de entorno (DATABASE_URL, REDIS_URL, ...). Los roles de Postgres se preparan una vez con
+# packages/db/scripts/bootstrap-roles.sql (docs/DEPLOY.md, paso 4).
+#
+# Orden de arranque: `migrate` (job de una sola vez, con el login MIGRADOR) termina bien -> arrancan `web` y
+# `worker`. Si la migración falla, ninguno de los dos arranca y queda el error en los logs de `migrate`.
+#
+# Cada servicio recibe SOLO las variables que usa (nada de `env_file` ni de pasar todo el entorno): el login
+# migrador (dueño del esquema) existe solo en `migrate`, y los logins de runtime no ven las claves de los demás.
+# `${VAR:?}` = obligatoria (el deploy falla con el nombre si falta; Coolify la marca como requerida);
+# `${VAR:-}` = opcional (vacía = módulo en modo simulado / sin configurar).
+# Los dominios (HTTPS) se asignan en la UI de Coolify: `web` -> puerto 3000, `worker` -> puerto 3001.
+
+x-seguridad: &seguridad
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+services:
+  migrate:
+    <<: *seguridad
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+    # Mismo código que el worker; corre las migraciones de Drizzle y termina. Idempotente: si no hay migraciones
+    # nuevas no hace nada, así que puede correr en cada deploy.
+    command: ["node", "node_modules/@turnia/db/dist/migrate.js"]
+    restart: "no"
+    read_only: true
+    tmpfs: [/tmp]
+    # La imagen trae el HEALTHCHECK del worker (no aplica a un job de una sola vez).
+    healthcheck:
+      disable: true
+    environment:
+      NODE_ENV: production
+      MIGRATOR_DATABASE_URL: ${MIGRATOR_DATABASE_URL:?login migrador de Postgres (ver docs/DEPLOY.md)}
+
+  worker:
+    <<: *seguridad
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs: [/tmp]
+    expose: ["3001"]
+    environment:
+      NODE_ENV: production
+      WORKER_HEALTH_PORT: "3001"
+      REDIS_URL: ${REDIS_URL:?}
+      WORKER_DATABASE_URL: ${WORKER_DATABASE_URL:?}
+      BOT_DATABASE_URL: ${BOT_DATABASE_URL:?}
+      PAGOS_TOKENS_KEY: ${PAGOS_TOKENS_KEY:?}
+      WHATSAPP_TOKENS_KEY: ${WHATSAPP_TOKENS_KEY:?}
+      ALERTAS_CODIGO_SECRET: ${ALERTAS_CODIGO_SECRET:?}
+      MP_WEBHOOK_SECRET: ${MP_WEBHOOK_SECRET:?}
+      MP_NOTIFICATION_URL: ${MP_NOTIFICATION_URL:?}
+      WA_APP_ID: ${WA_APP_ID:?}
+      WA_APP_SECRET: ${WA_APP_SECRET:?}
+      WA_VERIFY_TOKEN: ${WA_VERIFY_TOKEN:?}
+      # Opcionales: sin credenciales de Mercado Pago o de IA, esos módulos quedan en modo simulado.
+      MP_CLIENT_ID: ${MP_CLIENT_ID:-}
+      MP_CLIENT_SECRET: ${MP_CLIENT_SECRET:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      WA_GRAPH_VERSION: ${WA_GRAPH_VERSION:-}
+      WA_TEMPLATE_IDIOMA: ${WA_TEMPLATE_IDIOMA:-}
+      WA_TEMPLATE_LINK_SENA: ${WA_TEMPLATE_LINK_SENA:-}
+      WA_TEMPLATE_TURNO_CONFIRMADO: ${WA_TEMPLATE_TURNO_CONFIRMADO:-}
+      WA_TEMPLATE_RECORDATORIO: ${WA_TEMPLATE_RECORDATORIO:-}
+      WA_TEMPLATE_VERIFICACION: ${WA_TEMPLATE_VERIFICACION:-}
+      WA_TEMPLATE_ALERTA_SENA: ${WA_TEMPLATE_ALERTA_SENA:-}
+      WA_TEMPLATE_ALERTA_CANCELADO: ${WA_TEMPLATE_ALERTA_CANCELADO:-}
+      WA_TEMPLATE_ALERTA_ALGO_MAL: ${WA_TEMPLATE_ALERTA_ALGO_MAL:-}
+      WA_TEMPLATE_ALERTA_RESUMEN_DIARIO: ${WA_TEMPLATE_ALERTA_RESUMEN_DIARIO:-}
+      WA_TEMPLATE_ALERTA_RESUMEN_SEMANAL: ${WA_TEMPLATE_ALERTA_RESUMEN_SEMANAL:-}
+
+  web:
+    <<: *seguridad
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    # Next escribe su caché (.next/cache) en tiempo de ejecución: ese directorio y /tmp son lo único escribible.
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/apps/web/.next/cache
+    expose: ["3000"]
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATABASE_URL: ${DATABASE_URL:?}
+      AUTH_DATABASE_URL: ${AUTH_DATABASE_URL:?}
+      REDIS_URL: ${REDIS_URL:?}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:?}
+      AUTH_CLIENT_IP_HEADER: ${AUTH_CLIENT_IP_HEADER:?}
+      PAGOS_TOKENS_KEY: ${PAGOS_TOKENS_KEY:?}
+      WHATSAPP_TOKENS_KEY: ${WHATSAPP_TOKENS_KEY:?}
+      ALERTAS_CODIGO_SECRET: ${ALERTAS_CODIGO_SECRET:?}
+      RESEND_API_KEY: ${RESEND_API_KEY:?}
+      EMAIL_FROM: ${EMAIL_FROM:?}
+      # Opcionales.
+      BETTER_AUTH_TRUSTED_ORIGINS: ${BETTER_AUTH_TRUSTED_ORIGINS:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      MP_CLIENT_ID: ${MP_CLIENT_ID:-}
+      MP_CLIENT_SECRET: ${MP_CLIENT_SECRET:-}
+      MP_REDIRECT_URI: ${MP_REDIRECT_URI:-}
+      WA_APP_ID: ${WA_APP_ID:-}
+      WA_APP_SECRET: ${WA_APP_SECRET:-}
+      WA_EMBEDDED_SIGNUP_CONFIG_ID: ${WA_EMBEDDED_SIGNUP_CONFIG_ID:-}
+      WA_GRAPH_VERSION: ${WA_GRAPH_VERSION:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      ASISTENTE_RATE_LIMIT_POR_MINUTO: ${ASISTENTE_RATE_LIMIT_POR_MINUTO:-}
