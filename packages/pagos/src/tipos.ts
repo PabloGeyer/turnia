@@ -1,19 +1,9 @@
 /** Estados de pago de Turnia (mapeados desde los `status` de Mercado Pago). */
 export type EstadoPago =
-  | "pendiente"
-  | "aprobado"
-  | "rechazado"
-  | "cancelado"
-  | "reembolsado"
-  | "contracargo";
+  "pendiente" | "aprobado" | "rechazado" | "cancelado" | "reembolsado" | "contracargo";
 
 export type CodigoErrorPagos =
-  | "token_invalido"
-  | "no_encontrado"
-  | "rechazado"
-  | "red"
-  | "respuesta_invalida"
-  | "rate_limit";
+  "token_invalido" | "no_encontrado" | "rechazado" | "red" | "respuesta_invalida" | "rate_limit";
 
 /**
  * Error tipado del proveedor de pagos. El mensaje es siempre texto fijo en español:

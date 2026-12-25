@@ -56,12 +56,7 @@ export const TEXTO_NO_SOPORTADO =
   "Por ahora solo puedo leer mensajes de texto y audios. ¿Me contás por escrito qué necesitás?";
 
 export type ResultadoAtencion =
-  | "sin_pendientes"
-  | "humano"
-  | "respondido"
-  | "descartado"
-  | "limite"
-  | "fallo_seguro";
+  "sin_pendientes" | "humano" | "respondido" | "descartado" | "limite" | "fallo_seguro";
 
 /** Un fallo del modelo o de la transcripción que reintentar puede arreglar (red, límite del proveedor, 5xx). */
 function esTransitorioIA(error: unknown): boolean {

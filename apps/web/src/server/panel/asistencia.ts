@@ -65,8 +65,7 @@ export type CodigoAsistencia =
   | "error";
 
 export type ResultadoAsistencia =
-  | { ok: true; cambio: boolean }
-  | { ok: false; codigo: CodigoAsistencia };
+  { ok: true; cambio: boolean } | { ok: false; codigo: CodigoAsistencia };
 
 export async function marcarAsistenciaPanel(
   db: Db,

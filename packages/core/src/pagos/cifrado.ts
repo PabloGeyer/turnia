@@ -6,10 +6,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
  */
 
 export type CodigoCifrado =
-  | "clave_invalida"
-  | "formato_invalido"
-  | "version_desconocida"
-  | "descifrado_fallido";
+  "clave_invalida" | "formato_invalido" | "version_desconocida" | "descifrado_fallido";
 
 export class CifradoError extends Error {
   readonly codigo: CodigoCifrado;

@@ -74,8 +74,7 @@ export function crearRegistroUsados(): RegistroUsados {
 }
 
 export type ResultadoEstado =
-  | { ok: true; codeVerifier: string }
-  | { ok: false; codigo: CodigoEstadoOauth };
+  { ok: true; codeVerifier: string } | { ok: false; codigo: CodigoEstadoOauth };
 
 const invalido = { ok: false, codigo: "estado_invalido" } as const;
 

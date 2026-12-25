@@ -70,8 +70,7 @@ export type CodigoAlertas =
   | "error";
 
 export type ResultadoAlertas =
-  | { ok: true }
-  | { ok: false; codigo: CodigoAlertas; intentosRestantes?: number };
+  { ok: true } | { ok: false; codigo: CodigoAlertas; intentosRestantes?: number };
 
 function aResultado(error: unknown): ResultadoAlertas {
   if (error instanceof AlertasError) {
