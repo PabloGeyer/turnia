@@ -5,13 +5,6 @@
 export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
   if (process.env.NEXT_PHASE === "phase-production-build") return;
-  const { verificarArranque } = await import("./server/arranque");
-  try {
-    await verificarArranque(process.env);
-  } catch (error) {
-    console.error(
-      `turnia web: no se puede arrancar.\n${error instanceof Error ? error.message : error}`,
-    );
-    process.exit(1);
-  }
+  const { verificarArranqueNode } = await import("./instrumentation-node");
+  await verificarArranqueNode();
 }

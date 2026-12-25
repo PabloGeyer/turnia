@@ -20,3 +20,10 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+  # Base images of apps/web/Dockerfile and apps/worker/Dockerfile (pinned by digest).
+  - package-ecosystem: docker
+    directories: [/apps/web, /apps/worker]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

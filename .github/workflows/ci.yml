@@ -117,3 +117,10 @@ jobs:
             echo "$image runs as uid $uid"
             test "$uid" != "0"
           done
+      - name: Images must not ship env files or source maps
+        run: |
+          for image in turnia-web:ci turnia-worker:ci; do
+            found="$(docker run --rm --entrypoint sh "$image" -c 'find /app \( -name ".env*" -o -name "*.map" -o -name "*.pem" -o -name "*.key" \) -not -path "*/node_modules/*" -print')"
+            if [ -n "$found" ]; then echo "$image contains forbidden files:"; echo "$found"; exit 1; fi
+            echo "$image: no env files, source maps or keys"
+          done

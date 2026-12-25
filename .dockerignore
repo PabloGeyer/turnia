@@ -27,3 +27,8 @@ lefthook.yml
 docker-compose*.yml
 **/Dockerfile
 .dockerignore
+# Local databases and data dirs never belong in a build context.
+*.db
+*.sqlite
+*.sqlite3
+data/
