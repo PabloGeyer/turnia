@@ -14,6 +14,21 @@ export function getDatabaseUrl(): string {
 }
 
 /**
+ * Connection string of the migrator login (`pnpm db:migrate`, the `migrate` job of docker-compose.prod.yml):
+ * the role that OWNS the schema (tables, enum types, functions) and may create `btree_gist`, see
+ * scripts/bootstrap-roles.sql. Production never falls back to DATABASE_URL: that login is the app's
+ * (`turnia_app`) and cannot migrate. Outside production it falls back to DATABASE_URL (the local superuser).
+ */
+export function getMigratorDatabaseUrl(env: NodeJS.ProcessEnv = process.env): string {
+  const url = env.MIGRATOR_DATABASE_URL;
+  if (url) return url;
+  if (env.NODE_ENV === "production") {
+    throw new Error("MIGRATOR_DATABASE_URL must be set in production");
+  }
+  return env.DATABASE_URL || DEFAULT_LOCAL_DATABASE_URL;
+}
+
+/**
  * Connection string for the auth server (Better Auth), which runs as the
  * `turnia_auth` role (see packages/db/README.md) instead of `turnia_app`.
  * In development/test it is acceptable to fall back to the local migrator

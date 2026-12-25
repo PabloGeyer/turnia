@@ -29,6 +29,11 @@ la cola de ejemplo `ejemplo` (devuelve `{ recibido: mensaje }`), la cola `pagos`
 | `ALERTAS_CODIGO_SECRET` / `WA_TEMPLATE_RECORDATORIO` / `WA_TEMPLATE_VERIFICACION` / `WA_TEMPLATE_ALERTA_*` / `PANEL_*` | Fase 6: ver «Panel y alertas (Fase 6 · T4)». `ALERTAS_CODIGO_SECRET` es obligatoria en producción. | — |
 | `MP_NOTIFICATION_URL` | URL pública https del webhook (`https://<host>/webhooks/mercadopago`): se manda a MP como `notification_url` de cada link de pago. Obligatoria en producción, donde además debe ser https y terminar en `/webhooks/mercadopago` (un typo dejaría los pagos sin aviso); fuera de producción cae a `http://localhost:<WORKER_HEALTH_PORT>/webhooks/mercadopago`. | — |
 
+## Producción: imagen Docker y validación de arranque
+
+- **Imagen:** `docker build -f apps/worker/Dockerfile -t turnia-worker .` (contexto = raíz del repo): multi-stage, solo dependencias de producción (`pnpm deploy --prod`), usuario no root, `NODE_ENV=production`, `HEALTHCHECK` sobre `/health`. La misma imagen corre el job de migraciones de `docker-compose.prod.yml` (`node node_modules/@turnia/db/dist/migrate.js`, con `MIGRATOR_DATABASE_URL`).
+- **Validación al arrancar** (`src/arranque.ts`, solo con `NODE_ENV=production`): `exigirEntornoProduccion("worker")` revisa de una vez `REDIS_URL`, `WORKER_DATABASE_URL`, `BOT_DATABASE_URL`, `PAGOS_TOKENS_KEY`, `WHATSAPP_TOKENS_KEY` (distinta de la de pagos), `ALERTAS_CODIGO_SECRET`, `MP_WEBHOOK_SECRET`, `MP_NOTIFICATION_URL`, `WA_APP_ID`, `WA_APP_SECRET` y `WA_VERIFY_TOKEN`, y termina con UN mensaje que lista los nombres que faltan o están mal (nunca valores). Después verifica que los logins de `WORKER_DATABASE_URL` y `BOT_DATABASE_URL` no sean superusuario ni `BYPASSRLS` y, si lo son, no arranca. Manual completo: `docs/DEPLOY.md`.
+
 ## Healthcheck
 
 `GET /health` → `200 {"status":"ok","redis":"ok"}` si Redis responde a PING;

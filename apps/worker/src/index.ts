@@ -11,6 +11,7 @@ import {
 import { crearProveedorPagosDesdeEnv } from "@turnia/pagos";
 import { crearProveedorWhatsAppDesdeEnv } from "@turnia/whatsapp";
 import { Queue } from "bullmq";
+import { verificarArranque } from "./arranque.js";
 import {
   getAlertasCodigoSecret,
   getBotDatabaseUrl,
@@ -45,6 +46,16 @@ import { crearShutdown } from "./shutdown.js";
 import { crearSistemaWhatsapp } from "./whatsapp/cola.js";
 import { logBot } from "./whatsapp/log.js";
 import { crearManejadoresWhatsapp } from "./whatsapp/webhook.js";
+
+// Producción: todas las variables obligatorias presentes y logins de base sin SUPERUSER/BYPASSRLS, o no se arranca.
+try {
+  await verificarArranque(process.env);
+} catch (error) {
+  console.error(
+    `turnia worker: no se puede arrancar.\n${error instanceof Error ? error.message : error}`,
+  );
+  process.exit(1);
+}
 
 const url = getRedisUrl();
 const conexion = crearConexionRedis(url);
