@@ -1,11 +1,5 @@
 export type CodigoMp =
-  | "conectado"
-  | "desconectado"
-  | "cancelado"
-  | "estado"
-  | "solo_owner"
-  | "config"
-  | "error";
+  "conectado" | "desconectado" | "cancelado" | "estado" | "solo_owner" | "config" | "error";
 
 const MENSAJES: Record<CodigoMp, { tipo: "ok" | "error"; texto: string }> = {
   conectado: { tipo: "ok", texto: "Mercado Pago quedó conectado." },

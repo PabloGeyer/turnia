@@ -10,10 +10,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
  */
 
 export type MotivoFirmaMeta =
-  | "header_ausente"
-  | "header_malformado"
-  | "secreto_ausente"
-  | "firma_invalida";
+  "header_ausente" | "header_malformado" | "secreto_ausente" | "firma_invalida";
 
 export type ResultadoFirmaMeta = { ok: true } | { ok: false; motivo: MotivoFirmaMeta };
 

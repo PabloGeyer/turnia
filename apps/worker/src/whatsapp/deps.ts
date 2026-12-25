@@ -8,10 +8,7 @@ import type { LogBot } from "./log.js";
 
 /** Qué salió mal (S7: «WhatsApp desconectado, Mercado Pago desconectado, reembolso que no se pudo hacer»). */
 export type MotivoIncidente =
-  | "whatsapp_desconectado"
-  | "mp_desconectado"
-  | "mp_token"
-  | "reembolso_agotado";
+  "whatsapp_desconectado" | "mp_desconectado" | "mp_token" | "reembolso_agotado";
 
 export interface IncidenteDeNegocio {
   negocioId: string;

@@ -62,8 +62,7 @@ export function contarTurnosFuturosActivos(
 export type CodigoBorrado = ClienteCodigo | "sin_confirmacion" | "id_invalido";
 
 export type ResultadoBorrado =
-  | { ok: true; resultado: ClienteBorrado }
-  | { ok: false; codigo: CodigoBorrado };
+  { ok: true; resultado: ClienteBorrado } | { ok: false; codigo: CodigoBorrado };
 
 /**
  * Borra a un cliente a pedido. Exige la confirmación escrita (`BORRAR`) además de ser dueño: la

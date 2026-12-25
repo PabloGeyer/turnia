@@ -40,8 +40,7 @@ export interface RespuestaLLM {
 }
 
 export type EventoLLM =
-  | { tipo: "texto"; delta: string }
-  | { tipo: "llamada"; llamada: LlamadaHerramienta };
+  { tipo: "texto"; delta: string } | { tipo: "llamada"; llamada: LlamadaHerramienta };
 
 export interface ProveedorLLM {
   readonly nombre: string;

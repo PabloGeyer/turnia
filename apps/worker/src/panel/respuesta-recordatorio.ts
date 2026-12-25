@@ -53,11 +53,7 @@ export function parsearPayloadBoton(
 export const TEXTO_NO_ENCONTRADO = "No encontré ese turno. Si necesitás algo, escribinos por acá.";
 
 export type ResultadoRespuestaRecordatorio =
-  | "descartado"
-  | "confirmado"
-  | "cancelado"
-  | "sin_cambios"
-  | "omitido";
+  "descartado" | "confirmado" | "cancelado" | "sin_cambios" | "omitido";
 
 export async function responderRecordatorio(
   deps: DepsWhatsapp,

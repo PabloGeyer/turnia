@@ -43,10 +43,7 @@ export interface LlamadaEjecutada {
 }
 
 export type ErrorBot =
-  | "herramienta_invalida"
-  | "max_pasos"
-  | "sin_respuesta"
-  | "enlace_no_verificado";
+  "herramienta_invalida" | "max_pasos" | "sin_respuesta" | "enlace_no_verificado";
 
 /**
  * Link de seña armado por el CÓDIGO a partir del resultado del motor: el modelo nunca lo ve ni lo escribe.

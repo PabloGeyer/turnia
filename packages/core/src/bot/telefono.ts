@@ -9,8 +9,7 @@
  */
 
 export type ResultadoTelefono =
-  | { ok: true; e164: string }
-  | { ok: false; motivo: "telefono_invalido" };
+  { ok: true; e164: string } | { ok: false; motivo: "telefono_invalido" };
 
 const INVALIDO: ResultadoTelefono = { ok: false, motivo: "telefono_invalido" };
 

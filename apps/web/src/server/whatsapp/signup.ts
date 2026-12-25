@@ -41,8 +41,7 @@ const ESTADOS: Record<CodigoSignup, number> = {
 };
 
 export type ResultadoInicioSignup =
-  | ({ ok: true } & EstadoSignupCreado)
-  | { ok: false; codigo: "solo_owner" };
+  ({ ok: true } & EstadoSignupCreado) | { ok: false; codigo: "solo_owner" };
 
 /** Arma el `state` del flujo ligado al usuario y al negocio activo. Solo owners. */
 export function iniciarSignup(i: {

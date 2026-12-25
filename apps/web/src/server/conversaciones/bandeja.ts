@@ -26,8 +26,7 @@ export type Ctx = { usuarioId: string; negocioId: string };
 export type CodigoBandeja = ConversacionCodigo | "sin_texto" | "texto_largo" | "id_invalido";
 
 export type ResultadoBandeja<T = Record<never, never>> =
-  | ({ ok: true } & T)
-  | { ok: false; codigo: CodigoBandeja };
+  ({ ok: true } & T) | { ok: false; codigo: CodigoBandeja };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const esUuid = (v: unknown): v is string => typeof v === "string" && UUID.test(v);

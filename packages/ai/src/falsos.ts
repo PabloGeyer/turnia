@@ -9,12 +9,10 @@ import type {
 
 /** Un turno guionado del modelo falso: solo texto, o texto y llamadas a herramientas. */
 export type RespuestaFalsa =
-  | string
-  | { texto?: string; llamadas?: { nombre: string; args: unknown }[] };
+  string | { texto?: string; llamadas?: { nombre: string; args: unknown }[] };
 
 export type GuionFalso =
-  | RespuestaFalsa[]
-  | ((solicitud: SolicitudLLM, turno: number) => RespuestaFalsa);
+  RespuestaFalsa[] | ((solicitud: SolicitudLLM, turno: number) => RespuestaFalsa);
 
 export interface ProveedorLLMFalso extends ProveedorLLM {
   readonly modo: "falso";
