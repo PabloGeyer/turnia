@@ -10,12 +10,12 @@ blockExoticSubdeps: true
 trustPolicy: no-downgrade
 
 catalog:
-  "@ai-sdk/openai-compatible": 3.0.109
-  "@biomejs/biome": 2.6.11
+  "@ai-sdk/openai-compatible": 3.0.112
+  "@biomejs/biome": 2.6.12
   "@types/node": 26.6.12
   ai: 7.1.5
-  better-auth: 1.7.31
-  bullmq: 6.7.16
+  better-auth: 1.7.32
+  bullmq: 6.9.2
   "@types/pg": 8.23.1
   "@types/react": 19.3.4
   "@types/react-dom": 19.3.0
